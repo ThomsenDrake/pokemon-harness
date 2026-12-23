@@ -3,8 +3,8 @@
 ## 2026-12-23
 
 ### Added
-- `env/emulator.py` — optional `POKEMON_SAV_PATH` loads a 32 KiB Gen 1 battery save into cartridge RAM through PyBoy `ram_file` before boot. The source file is read into a buffer and never opened for writing. In-game SRAM is written on stop to `POKEMON_SAV_WRITEBACK_PATH`, default `<sav>.live`.
-- `tests/test_battery_save.py` — a known SRAM blob lands in cartridge RAM, the original `.sav` is unchanged, writeback goes to the live path, a boot savestate replaces cartridge RAM, and startup skips `load_state` while `POKEMON_SAV_PATH` is set.
+- `env/emulator.py` — optional `POKEMON_SAV_PATH` loads a 32 KiB Gen 1 battery save into cartridge RAM through PyBoy `ram_file` before boot when the save stem matches the ROM stem. The source file is read into a buffer and never opened for writing. In-game SRAM is written on stop to `POKEMON_SAV_WRITEBACK_PATH`, default `<sav>.live`. Writeback is checked before boot; if it later fails, the emulator still stops so Reset can start a new session.
+- `tests/test_battery_save.py` — a known SRAM blob lands in cartridge RAM, the original `.sav` is unchanged, writeback goes to the live path, a boot savestate replaces cartridge RAM, startup skips `load_state` while `POKEMON_SAV_PATH` is set, a mismatched ROM stem leaves the save unused, and an unwritable writeback still stops the emulator.
 - `deploy/chonk.env.example`, `deploy/README.md`, `deploy/chonk-harness-start.sh` — set `POKEMON_SAV_PATH` to the host `pokeblue.sav`. If the env file omits it and `~/chonk/roms/pokeblue.sav` exists, the start script uses that file.
 
 ### Fixed
@@ -12,6 +12,7 @@
 
 ### Changed
 - `harness/agent.py`, `deploy/chonk_gym_agent.py` — when `POKEMON_SAV_PATH` is set, Play does not load the startup savestate, because that restore would overwrite the battery save. Reset still starts a new emulator, which reloads the original `.sav`.
+- `env/runtime.py` — `stop_run` clears the active session even if emulator stop raises, so a writeback error cannot leave Reset stuck on the old game.
 - `README.md`, `docs/architecture.md`, `docs/streaming.md` — document battery-save load, writeback, and savestate interaction.
 
 ### Added

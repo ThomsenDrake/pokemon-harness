@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from env.app import create_app
@@ -545,3 +546,23 @@ def test_reset_run_clears_frame_thumbnails(client: TestClient, fake_rom: Path, f
     start_fake_run(client, fake_rom, fake_sym)
 
     assert not (frames_dir / f"{press_frame}.png").exists()
+
+
+def test_stop_run_clears_session_when_emulator_stop_fails(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path
+) -> None:
+    class BoomStopEmulator(FakeEmulator):
+        def stop(self) -> None:
+            raise OSError("writeback failed")
+
+    app = create_app(
+        emulator_factory=BoomStopEmulator,
+        trace_store=TraceStore(tmp_path / "runs"),
+        states_dir=tmp_path / "states",
+    )
+    with TestClient(app) as local_client:
+        start_fake_run(local_client, fake_rom, fake_sym)
+        with pytest.raises(OSError, match="writeback failed"):
+            local_client.post("/api/run/stop")
+        assert app.state.manager.session is None
+        start_fake_run(local_client, fake_rom, fake_sym, run_id="after-stop-fail")

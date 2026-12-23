@@ -49,7 +49,7 @@ RAM, which hides CONTINUE even if SRAM was present at boot.
 The original `.sav` is opened read-only. After the emulator stops, cartridge
 RAM is written to `POKEMON_SAV_WRITEBACK_PATH`, default
 `pokeblue.sav.live` next to the source. Restarting the unit reloads the
-original `.sav`, not the `.live` file.
+original `.sav`, not the `.live` file. The save stem must match the ROM stem (`pokeblue.sav` with `pokeblue.gb`); another ROM leaves that file unused.
 
 Leave `POKEMON_LOAD_STATE` empty. A savestate restore (`/api/load-state`,
 including the default `bedroom` checkpoint) replaces cartridge RAM. When

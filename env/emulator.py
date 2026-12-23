@@ -101,11 +101,21 @@ def load_sram_bytes(source: Path) -> bytes:
     return data
 
 
+def ensure_writeback_writable(writeback: Path) -> None:
+    parent = writeback.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if not os.access(parent, os.W_OK):
+        raise PermissionError(f"POKEMON_SAV_WRITEBACK_PATH directory is not writable: {parent}")
+    if writeback.exists() and not os.access(writeback, os.W_OK):
+        raise PermissionError(f"POKEMON_SAV_WRITEBACK_PATH is not writable: {writeback}")
+
+
 class PyBoyEmulator:
     def __init__(self, rom_path: Path, sym_path: Path | None = None):
         from pyboy import PyBoy
 
         self._sav_writeback: Path | None = None
+        self._stopped = False
         pyboy_kwargs: dict[str, object] = {
             "window": "null",
             "log_level": "ERROR",
@@ -114,13 +124,19 @@ class PyBoyEmulator:
         sav_paths = sav_paths_from_env()
         if sav_paths is not None:
             source, writeback = sav_paths
-            if writeback.resolve() == source.resolve():
-                raise ValueError(
-                    "POKEMON_SAV_WRITEBACK_PATH must not be the same file as POKEMON_SAV_PATH"
-                )
-            # Copy into a buffer so PyBoy never opens the original save for writing.
-            pyboy_kwargs["ram_file"] = io.BytesIO(load_sram_bytes(source))
-            self._sav_writeback = writeback
+            # A configured save belongs to one ROM stem (pokeblue.sav with pokeblue.gb).
+            # Switching the UI ROM must not load or overwrite another game's SRAM.
+            if source.stem == Path(rom_path).stem:
+                if writeback.resolve() == source.resolve():
+                    raise ValueError(
+                        "POKEMON_SAV_WRITEBACK_PATH must not be the same file as POKEMON_SAV_PATH"
+                    )
+                ensure_writeback_writable(writeback)
+                # Copy into a buffer so PyBoy never opens the original save for writing.
+                pyboy_kwargs["ram_file"] = io.BytesIO(load_sram_bytes(source))
+                self._sav_writeback = writeback
+            elif not source.is_file():
+                raise FileNotFoundError(f"POKEMON_SAV_PATH not found: {source}")
 
         self.pyboy = PyBoy(str(rom_path), **pyboy_kwargs)
         if hasattr(self.pyboy, "set_emulation_speed"):
@@ -171,12 +187,23 @@ class PyBoyEmulator:
         return int(self.pyboy.memory[address])
 
     def stop(self) -> None:
-        if self._sav_writeback is not None:
-            self._sav_writeback.parent.mkdir(parents=True, exist_ok=True)
-            with self._sav_writeback.open("wb") as handle:
-                self.pyboy.stop(save=True, ram_file=handle)
-            return
-        self.pyboy.stop(save=False)
+        try:
+            if self._sav_writeback is not None:
+                self._sav_writeback.parent.mkdir(parents=True, exist_ok=True)
+                with self._sav_writeback.open("wb") as handle:
+                    self.pyboy.stop(save=True, ram_file=handle)
+            else:
+                self.pyboy.stop(save=False)
+            self._stopped = True
+        except Exception:
+            # Reset must still be able to tear the session down if writeback fails.
+            if not self._stopped:
+                try:
+                    self.pyboy.stop(save=False)
+                    self._stopped = True
+                except Exception:
+                    pass
+            raise
 
 
 GBA_SCREEN_WIDTH = 240

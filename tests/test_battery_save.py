@@ -59,7 +59,7 @@ def test_sav_path_loads_blob_into_cartridge_ram_and_leaves_source_untouched(
 ) -> None:
     rom = tmp_path / "sramtest.gb"
     rom.write_bytes(make_mbc3_ram_rom())
-    sav = tmp_path / "pokeblue.sav"
+    sav = tmp_path / "sramtest.sav"
     blob = known_sram_blob()
     sav.write_bytes(blob)
     before = _sha256(sav)
@@ -85,7 +85,7 @@ def test_sav_writeback_path_override_does_not_touch_source(
 ) -> None:
     rom = tmp_path / "sramtest.gb"
     rom.write_bytes(make_mbc3_ram_rom())
-    sav = tmp_path / "original.sav"
+    sav = tmp_path / "sramtest.sav"
     blob = known_sram_blob()
     sav.write_bytes(blob)
     writeback = tmp_path / "session.sav.live"
@@ -121,7 +121,7 @@ def test_savestate_load_replaces_cartridge_ram(
 ) -> None:
     rom = tmp_path / "sramtest.gb"
     rom.write_bytes(make_mbc3_ram_rom())
-    sav = tmp_path / "pokeblue.sav"
+    sav = tmp_path / "sramtest.sav"
     blob = known_sram_blob()
     sav.write_bytes(blob)
 
@@ -157,3 +157,69 @@ def test_startup_savestate_is_skipped_when_sav_path_is_set(
     warnings = [event for event in client.events if event["type"] == "warning"]
     assert warnings
     assert "POKEMON_SAV_PATH" in warnings[0]["payload"]["message"]
+
+
+def test_sav_is_ignored_when_rom_stem_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blue_rom = tmp_path / "pokeblue.gb"
+    red_rom = tmp_path / "pokered.gb"
+    blue_rom.write_bytes(make_mbc3_ram_rom())
+    red_rom.write_bytes(make_mbc3_ram_rom())
+    sav = tmp_path / "pokeblue.sav"
+    blob = known_sram_blob()
+    sav.write_bytes(blob)
+    live = Path(str(sav) + ".live")
+    live.write_bytes(b"keep-blue-export")
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    monkeypatch.delenv("POKEMON_SAV_WRITEBACK_PATH", raising=False)
+
+    emulator = PyBoyEmulator(red_rom)
+    try:
+        assert read_cartridge_ram(emulator) != blob
+    finally:
+        emulator.stop()
+
+    assert sav.read_bytes() == blob
+    assert live.read_bytes() == b"keep-blue-export"
+
+
+def test_unwritable_writeback_fails_before_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "sramtest.gb"
+    rom.write_bytes(make_mbc3_ram_rom())
+    sav_dir = tmp_path / "readonly"
+    sav_dir.mkdir()
+    sav = sav_dir / "sramtest.sav"
+    sav.write_bytes(known_sram_blob())
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    sav_dir.chmod(0o555)
+    try:
+        with pytest.raises(PermissionError, match="WRITEBACK"):
+            PyBoyEmulator(rom)
+    finally:
+        sav_dir.chmod(0o755)
+    assert sav.read_bytes() == known_sram_blob()
+
+
+def test_stop_halts_emulator_when_writeback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "sramtest.gb"
+    rom.write_bytes(make_mbc3_ram_rom())
+    sav_dir = tmp_path / "saves"
+    sav_dir.mkdir()
+    sav = sav_dir / "sramtest.sav"
+    sav.write_bytes(known_sram_blob())
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+
+    emulator = PyBoyEmulator(rom)
+    sav_dir.chmod(0o555)
+    try:
+        with pytest.raises(OSError):
+            emulator.stop()
+        assert emulator._stopped is True
+    finally:
+        sav_dir.chmod(0o755)
+    assert sav.read_bytes() == known_sram_blob()
