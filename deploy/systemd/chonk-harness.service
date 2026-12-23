@@ -7,25 +7,25 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=dt-admin # pragma: allowlist secret
-Group=dt-admin # pragma: allowlist secret
-WorkingDirectory=/home/dt-admin/chonk/app # pragma: allowlist secret
+User=@CHONK_USER@
+Group=@CHONK_USER@
+WorkingDirectory=@CHONK_HOME@/app
 Environment=PYTHONUNBUFFERED=1
-Environment=CHONK_HOME=/home/dt-admin/chonk # pragma: allowlist secret
+Environment=CHONK_HOME=@CHONK_HOME@
 Environment=POKEMON_LLM_PROVIDER=mistral
 Environment=POKEMON_AGENT_MODEL=mistral-5-flash
 Environment=POKEMON_BUDGET_USD=500
-Environment=POKEMON_ROM_PATH=/home/dt-admin/chonk/roms/pokeblue.gb # pragma: allowlist secret
-Environment=POKEMON_SYM_PATH=/home/dt-admin/chonk/roms/pokeblue.sym # pragma: allowlist secret
+Environment=POKEMON_ROM_PATH=@CHONK_HOME@/roms/pokeblue.gb
+Environment=POKEMON_SYM_PATH=@CHONK_HOME@/roms/pokeblue.sym
 Environment=POKEMON_FRAME_SINK=/run/chonk/pokemon.rgb.fifo
 Environment=POKEMON_AUDIO_SINK=/run/chonk/pokemon.pcm.fifo
 Environment=POKEMON_STREAM_STATUS_PATH=/run/chonk/status.json
-EnvironmentFile=-/home/dt-admin/chonk/chonk.env # pragma: allowlist secret
+EnvironmentFile=-@CHONK_HOME@/chonk.env
 LoadCredentialEncrypted=chonk.mistral_api_key:/etc/credstore.encrypted/chonk.mistral_api_key
 RuntimeDirectory=chonk
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=restart
-ExecStart=/home/dt-admin/chonk/app/deploy/chonk-harness-start.sh # pragma: allowlist secret
+ExecStart=@CHONK_HOME@/app/deploy/chonk-harness-start.sh
 Restart=always
 RestartSec=3
 RestartSteps=4
@@ -38,7 +38,7 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/dt-admin/chonk /run/chonk # pragma: allowlist secret
+ReadWritePaths=@CHONK_HOME@ /run/chonk
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

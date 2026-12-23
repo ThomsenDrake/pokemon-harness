@@ -69,7 +69,10 @@ _ensure_fifo() {
   if [[ -p "$path" ]]; then
     return 0
   fi
-  rm -f "$path"
+  if [[ -e "$path" ]]; then
+    echo "refusing to replace non-FIFO path: $path" >&2
+    exit 1
+  fi
   mkfifo -m 600 "$path"
 }
 

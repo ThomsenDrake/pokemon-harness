@@ -139,12 +139,26 @@ if [[ "$actual_sha1" != "$EXPECTED_SHA1" ]]; then
   echo "warning: $ROM_PATH SHA1 is $actual_sha1 (expected $EXPECTED_SHA1 for pret/US Blue)" >&2
 fi
 
+_render() {
+  local src="$1"
+  local dest="$2"
+  sed -e "s|@CHONK_USER@|${CHONK_USER}|g" -e "s|@CHONK_HOME@|${CHONK_HOME}|g" "$src" > "$dest"
+}
+
 if [[ ! -f "$ENV_FILE" ]]; then
-  _as_chonk install -m 600 "$APP_DIR/deploy/chonk.env.example" "$ENV_FILE"
+  rendered_env="$(_as_chonk mktemp "$CHONK_HOME/chonk.env.XXXXXX")"
+  _render "$APP_DIR/deploy/chonk.env.example" "$rendered_env"
+  _as_chonk install -m 600 "$rendered_env" "$ENV_FILE"
+  rm -f "$rendered_env"
 fi
 
-"${SUDO[@]}" install -m 644 "$APP_DIR/deploy/systemd/chonk-harness.service" "$UNIT_DIR/chonk-harness.service"
-"${SUDO[@]}" install -m 644 "$APP_DIR/deploy/systemd/chonk-stream.service" "$UNIT_DIR/chonk-stream.service"
+rendered_harness="$(mktemp)"
+rendered_stream="$(mktemp)"
+_render "$APP_DIR/deploy/systemd/chonk-harness.service" "$rendered_harness"
+_render "$APP_DIR/deploy/systemd/chonk-stream.service" "$rendered_stream"
+"${SUDO[@]}" install -m 644 "$rendered_harness" "$UNIT_DIR/chonk-harness.service"
+"${SUDO[@]}" install -m 644 "$rendered_stream" "$UNIT_DIR/chonk-stream.service"
+rm -f "$rendered_harness" "$rendered_stream"
 "${SUDO[@]}" systemctl daemon-reload
 "${SUDO[@]}" systemctl enable --now chonk-harness.service
 "${SUDO[@]}" systemctl enable --now chonk-stream.service

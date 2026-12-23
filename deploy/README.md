@@ -92,8 +92,8 @@ install -m 600 /path/to/pokeblue.gb ~/chonk/roms/pokeblue.gb
 
 `install.sh` is idempotent. It creates the venv with `python3 -m venv`,
 installs the package with that venv's pip, fetches `pokeblue.sym` if needed,
-copies only `chonk-*.service` units, runs `daemon-reload`, and
-`enable --now` / restart of those two units.
+writes the `chonk-*.service` units with this host user and `~/chonk` filled
+in, runs `daemon-reload`, and `enable --now` / restart of those two units.
 
 Host packages: `python3.13-venv`, `ffmpeg` with libx264, `curl`, `rsync`.
 No uv and no system-wide pip.

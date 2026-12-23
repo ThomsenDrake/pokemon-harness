@@ -51,7 +51,10 @@ while [[ ! -p "$POKEMON_FRAME_SINK" || ! -p "$POKEMON_AUDIO_SINK" ]]; do
 done
 
 if [[ ! -p "$POKEMON_STREAM_OVERLAY_FIFO" ]]; then
-  rm -f "$POKEMON_STREAM_OVERLAY_FIFO"
+  if [[ -e "$POKEMON_STREAM_OVERLAY_FIFO" ]]; then
+    echo "refusing to replace non-FIFO path: $POKEMON_STREAM_OVERLAY_FIFO" >&2
+    exit 1
+  fi
   mkfifo -m 600 "$POKEMON_STREAM_OVERLAY_FIFO"
 fi
 

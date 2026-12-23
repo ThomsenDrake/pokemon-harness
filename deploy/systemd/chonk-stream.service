@@ -9,20 +9,20 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=dt-admin # pragma: allowlist secret
-Group=dt-admin # pragma: allowlist secret
-WorkingDirectory=/home/dt-admin/chonk/app # pragma: allowlist secret
+User=@CHONK_USER@
+Group=@CHONK_USER@
+WorkingDirectory=@CHONK_HOME@/app
 Environment=PYTHONUNBUFFERED=1
-Environment=CHONK_HOME=/home/dt-admin/chonk # pragma: allowlist secret
+Environment=CHONK_HOME=@CHONK_HOME@
 Environment=POKEMON_FRAME_SINK=/run/chonk/pokemon.rgb.fifo
 Environment=POKEMON_AUDIO_SINK=/run/chonk/pokemon.pcm.fifo
 Environment=POKEMON_STREAM_STATUS_PATH=/run/chonk/status.json
 Environment=POKEMON_STREAM_OVERLAY_FIFO=/run/chonk/hud.rgba.fifo
-Environment=POKEMON_STREAM_PYTHON=/home/dt-admin/chonk/venv/bin/python # pragma: allowlist secret
-EnvironmentFile=-/home/dt-admin/chonk/chonk.env # pragma: allowlist secret
+Environment=POKEMON_STREAM_PYTHON=@CHONK_HOME@/venv/bin/python
+EnvironmentFile=-@CHONK_HOME@/chonk.env
 LoadCredentialEncrypted=chonk.x_rtmp_url:/etc/credstore.encrypted/chonk.x_rtmp_url
 LoadCredentialEncrypted=chonk.x_stream_key:/etc/credstore.encrypted/chonk.x_stream_key
-ExecStart=/home/dt-admin/chonk/app/deploy/chonk-stream-start.sh # pragma: allowlist secret
+ExecStart=@CHONK_HOME@/app/deploy/chonk-stream-start.sh
 Restart=always
 RestartSec=5
 RestartSteps=5
@@ -35,7 +35,7 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/dt-admin/chonk /run/chonk # pragma: allowlist secret
+ReadWritePaths=@CHONK_HOME@ /run/chonk
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
