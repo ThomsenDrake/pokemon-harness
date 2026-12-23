@@ -96,6 +96,12 @@ if [[ -n "$DURATION" ]]; then
   DURATION_ARGS=(-t "$DURATION")
 fi
 
+# Live FIFOs are fully specified by -f/-pix_fmt/-video_size/-ar/-ac. ffmpeg's
+# default audio probe still reads ~5s of PCM before encoding starts; the
+# wall-clock sink then stalls once the reader stops draining, and the RTMP
+# publisher freezes after a couple of seconds. Skip that probe.
+RAW_PROBE=(-probesize 32 -analyzeduration 0)
+
 OVERLAY_PID=""
 FFMPEG_PID=""
 STOPPING=0
@@ -176,20 +182,20 @@ _start_ffmpeg_file() {
   local FFMPEG_OUT=(-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p)
   if [[ -n "$AUDIO_SINK" ]]; then
     ffmpeg -hide_banner -loglevel info -y \
-      -thread_queue_size 512 \
+      "${RAW_PROBE[@]}" -thread_queue_size 512 \
       "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
-      -thread_queue_size 512 \
+      "${RAW_PROBE[@]}" -thread_queue_size 512 \
       -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
-      -thread_queue_size 512 \
+      "${RAW_PROBE[@]}" -thread_queue_size 512 \
       "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
       -filter_complex "$FILTER" -map "[v]" -map 2:a \
       "${FFMPEG_OUT[@]}" -c:a aac -b:a 128k -shortest \
       "$OUT" &
   else
     ffmpeg -hide_banner -loglevel info -y \
-      -thread_queue_size 512 \
+      "${RAW_PROBE[@]}" -thread_queue_size 512 \
       "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
-      -thread_queue_size 512 \
+      "${RAW_PROBE[@]}" -thread_queue_size 512 \
       -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
       -filter_complex "$FILTER" -map "[v]" \
       "${FFMPEG_OUT[@]}" \
@@ -205,11 +211,11 @@ _start_ffmpeg_rtmp() {
   # encoder is blocked on a FIFO open and the wrapper is killed.
   setsid "$PYTHON" -m env.stream_rtmp --with-audio --run-ffmpeg -- \
     ffmpeg -hide_banner -loglevel warning -stats -nostdin -y \
-    -thread_queue_size 512 \
+    "${RAW_PROBE[@]}" -thread_queue_size 512 \
     "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
-    -thread_queue_size 512 \
+    "${RAW_PROBE[@]}" -thread_queue_size 512 \
     -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
-    -thread_queue_size 512 \
+    "${RAW_PROBE[@]}" -thread_queue_size 512 \
     "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
     -filter_complex "$RTMP_FILTER" -map "[v]" -map 2:a &
   FFMPEG_PID=$!
