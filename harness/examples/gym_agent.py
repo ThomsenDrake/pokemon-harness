@@ -61,6 +61,19 @@ BUDGET_USD = _gym_budget_usd()
 MOVE_SETTLE_FRAMES = 24
 MAX_NOTES_CHARS = 1200
 MAX_WALLS_PER_MAP = 200
+# Title/copyright need ~1700 frames before START/A is accepted (scripts/setup.py).
+CONTINUE_TITLE_READY_FRAMES = 1700
+CONTINUE_TITLE_SETTLE_FRAMES = 240
+CONTINUE_MENU_SETTLE_FRAMES = 60
+CONTINUE_OVERWORLD_SETTLE_FRAMES = 120
+CONTINUE_TITLE_ANIMATION_FRAMES = 210
+MAX_CONTINUE_TITLE_PRESSES = 8
+MAX_CONTINUE_MENU_PRESSES = 16
+# PrepareTitleScreen copies this debug name into wPlayerName; a real save replaces it.
+TITLE_DEBUG_PLAYER_NAME = "NINTEN"
+SAVE_MENU_HINT = (
+    "SAVE: a saved game exists. On the main menu, always choose CONTINUE, never NEW GAME."
+)
 
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
@@ -470,6 +483,8 @@ class GymAgent(PokemonAgent):
         lines.append(
             f"MONEY: ₽{status.get('money')} | BADGES: {', '.join(status.get('badges') or []) or 'none'}"
         )
+        if self._battery_save_configured():
+            lines.append(SAVE_MENU_HINT)
         if self._input_locked():
             lines.append(
                 "!! CUTSCENE / SCRIPTED SCENE ACTIVE: movement is locked by the game. "
@@ -992,6 +1007,131 @@ class GymAgent(PokemonAgent):
                 if verdict["rolled_back"]:
                     continue  # state (and our history/notes) were restored
 
+    def _battery_save_configured(self) -> bool:
+        return bool(os.environ.get("POKEMON_SAV_PATH", "").strip())
+
+    def _gen1_rom_loaded(self, state: dict[str, Any]) -> bool:
+        rom = str((state.get("rom") or {}).get("filename") or "")
+        return not rom.lower().endswith(".gba")
+
+    def _save_restored_to_wram(self, state: dict[str, Any]) -> bool:
+        """True after MainMenu has copied a cartridge save into WRAM.
+
+        Title leaves the debug name NINTEN in wPlayerName, so a non-empty name
+        is not enough. A real save restores the trainer name, party, money,
+        play time, or Pokédex count.
+        """
+        status = state.get("status") or {}
+        pokemon = state.get("pokemon") or {}
+        name = str(status.get("player_name") or "")
+        if name and name != TITLE_DEBUG_PLAYER_NAME:
+            return True
+        party_count = pokemon.get("party_count")
+        if isinstance(party_count, int) and party_count > 0:
+            return True
+        money = status.get("money")
+        if isinstance(money, int) and money > 0:
+            return True
+        play_time = status.get("play_time")
+        if isinstance(play_time, str) and play_time not in {"", "0:00"}:
+            return True
+        owned = status.get("pokedex_owned")
+        return isinstance(owned, int) and owned > 0
+
+    def _screen_hash(self, state: dict[str, Any]) -> str | None:
+        value = (state.get("screen") or {}).get("sha256")
+        return value if isinstance(value, str) and value else None
+
+    def _title_screen_animating(self) -> bool:
+        """Title mons scroll; the main menu and continue info screen stay still."""
+        before = self._screen_hash(self.state())
+        if before is None:
+            return True
+        self.sequence([{"type": "wait", "frames": CONTINUE_TITLE_ANIMATION_FRAMES}])
+        after = self._screen_hash(self.state())
+        if after is None:
+            return True
+        return before != after
+
+    def _autoplay_continue_save(self) -> int:
+        """Continue a Gen 1 battery save without spending LLM calls.
+
+        Runs on every Play / process start while POKEMON_SAV_PATH is set.
+        START/A leave the title screen; A is sent on the main menu only when
+        WRAM shows a restored save and the cursor is on CONTINUE (item 0).
+        DOWN is never pressed. Already-started sessions (savestate / overworld)
+        are left alone.
+        """
+        if not self._battery_save_configured():
+            return 0
+        state = self.state()
+        if not self._gen1_rom_loaded(state):
+            return 0
+        status = state.get("status") or {}
+        if status.get("game_started") is not False:
+            return 0
+
+        rounds = 0
+        frame = state.get("frame")
+        if isinstance(frame, int) and frame < CONTINUE_TITLE_READY_FRAMES:
+            self.sequence(
+                [{"type": "wait", "frames": CONTINUE_TITLE_READY_FRAMES - frame}]
+            )
+
+        for _ in range(MAX_CONTINUE_TITLE_PRESSES):
+            if self.should_stop():
+                break
+            state = self.state()
+            status = state.get("status") or {}
+            if status.get("game_started") is True:
+                break
+            if self._save_restored_to_wram(state):
+                break
+            # A still title keeps scrolling mons. A static pre-game screen with
+            # no restored save is the NEW GAME menu — do not confirm it.
+            if not self._title_screen_animating():
+                break
+            self.press("START")
+            self.sequence([{"type": "wait", "frames": CONTINUE_TITLE_SETTLE_FRAMES}])
+            rounds += 1
+
+        for _ in range(MAX_CONTINUE_MENU_PRESSES):
+            if self.should_stop():
+                break
+            state = self.state()
+            status = state.get("status") or {}
+            if status.get("game_started") is True:
+                break
+            if not self._save_restored_to_wram(state):
+                break
+            cursor = (state.get("pokemon") or {}).get("menu_state")
+            if cursor == 0:
+                # CONTINUE on the main menu, then A through the continue info
+                # screen (name / badges / Pokédex / time). START is ignored there.
+                self.press("A")
+            elif isinstance(cursor, int) and cursor > 0:
+                # Move toward CONTINUE. DOWN would walk onto NEW GAME.
+                self.press("UP")
+            else:
+                break
+            self.sequence([{"type": "wait", "frames": CONTINUE_MENU_SETTLE_FRAMES}])
+            rounds += 1
+
+        if self._status().get("game_started") is True:
+            self.sequence(
+                [{"type": "wait", "frames": CONTINUE_OVERWORLD_SETTLE_FRAMES}]
+            )
+        if rounds:
+            self.emit(
+                "lifecycle",
+                {
+                    "status": "continue_save_autoplay",
+                    "rounds": rounds,
+                    "entered": self._status().get("game_started") is True,
+                },
+            )
+        return rounds
+
     def _autoplay_cutscene(self) -> int:
         """Advance scripted scenes without spending LLM calls.
 
@@ -1221,6 +1361,14 @@ class GymAgent(PokemonAgent):
         if self._finish_frlg_lab_departure():
             return True
         if self._enter_frlg_route1_from_pallet():
+            return True
+        self._autoplay_continue_save()
+        # Keep the model off the title/main menu while a battery save is waiting
+        # to Continue. A DOWN here would highlight NEW GAME.
+        if (
+            self._battery_save_configured()
+            and self._status().get("game_started") is False
+        ):
             return True
         self._autoplay_cutscene()
         # Let any in-flight overworld transition (a map-change fade, the tail of a
