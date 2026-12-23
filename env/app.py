@@ -71,6 +71,13 @@ def create_app(
                 await task
             except asyncio.CancelledError:
                 pass
+            if manager.session is not None:
+                try:
+                    await manager.stop_run()
+                except Exception:
+                    logging.getLogger("pokemon_harness.runtime").exception(
+                        "emulator stop during shutdown failed"
+                    )
             agent_manager.shutdown()
 
     api = FastAPI(title="Pokemon Harness Environment", version="0.1.0", lifespan=lifespan)
