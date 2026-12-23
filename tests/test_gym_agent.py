@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from harness.examples.gym_agent import GymAgent, _cached, astar, parse_text_tool_call
+from harness.examples.gym_agent import (
+    SAVE_MENU_HINT,
+    GymAgent,
+    _cached,
+    astar,
+    parse_text_tool_call,
+)
+from harness.llm import LLMCancelledError
 from harness.meta import FRLG_MILESTONES
 
 
@@ -431,3 +438,303 @@ def test_observation_includes_steer_and_visited_maps() -> None:
     assert "HUMAN STEER" in text
     assert "go back south" in text
     assert "VISITED MAPS" in text and "Pallet Town" in text
+
+
+def _pregame_state(
+    *,
+    frame: int = 1800,
+    player_name: str = "NINTEN",
+    money: int = 0,
+    party_count: int = 0,
+    play_time: str = "0:00",
+    pokedex_owned: int = 0,
+    menu_state: int | None = 0,
+    game_started: bool = False,
+    screen: str = "title-0",
+    rom: str = "pokeblue.gb",
+    map_name: str = "title screen",
+) -> dict:
+    return {
+        "frame": frame,
+        "rom": {"filename": rom},
+        "screen": {"sha256": screen},
+        "pokemon": {"menu_state": menu_state, "party_count": party_count, "x": 0, "y": 0},
+        "status": {
+            "game_started": game_started,
+            "player_name": player_name,
+            "money": money,
+            "play_time": play_time,
+            "pokedex_owned": pokedex_owned,
+            "map_id": 0 if not game_started else 38,
+            "map_name": map_name if not game_started else "Reds House 2F",
+            "party": [],
+            "badges": [],
+        },
+    }
+
+
+def test_observation_mentions_continue_when_battery_save_configured(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    status = {"map_id": 0, "map_name": "title screen", "party": [], "badges": [], "money": 0}
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 0, "y": 0}}):
+        text = agent._observation_text(status)
+    assert SAVE_MENU_HINT in text
+    assert "CONTINUE" in text and "NEW GAME" in text
+
+
+def test_observation_omits_continue_hint_without_battery_save(monkeypatch) -> None:
+    monkeypatch.delenv("POKEMON_SAV_PATH", raising=False)
+    agent = make_agent()
+    status = {"map_id": 0, "map_name": "Pallet Town", "party": [], "badges": [], "money": 0}
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 5, "y": 6}}):
+        text = agent._observation_text(status)
+    assert SAVE_MENU_HINT not in text
+
+
+def test_continue_boot_skips_without_sav_path(monkeypatch) -> None:
+    monkeypatch.delenv("POKEMON_SAV_PATH", raising=False)
+    agent = make_agent()
+    with patch.object(agent, "press") as press, patch.object(agent, "state") as state:
+        assert agent._autoplay_continue_save() == 0
+    press.assert_not_called()
+    state.assert_not_called()
+
+
+def test_continue_boot_skips_when_already_in_overworld(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    state = _pregame_state(game_started=True, player_name="BLUE", money=3000, party_count=1)
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press:
+        assert agent._autoplay_continue_save() == 0
+    press.assert_not_called()
+    assert agent._continue_boot_done is True
+
+
+def test_continue_boot_skips_fire_red(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    state = _pregame_state(rom="pokefirered.gba")
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press:
+        assert agent._autoplay_continue_save() == 0
+    press.assert_not_called()
+
+
+def test_continue_boot_selects_continue_and_never_presses_down(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    sim = {"phase": "title", "tick": 0, "cursor": 0}
+    presses: list[str] = []
+
+    def fake_state() -> dict:
+        if sim["phase"] == "title":
+            return _pregame_state(screen=f"title-{sim['tick']}")
+        if sim["phase"] == "menu":
+            return _pregame_state(
+                player_name="BLUE",
+                money=3000,
+                party_count=1,
+                play_time="1:23",
+                menu_state=sim["cursor"],
+                screen="menu",
+            )
+        if sim["phase"] == "info":
+            return _pregame_state(
+                player_name="BLUE",
+                money=3000,
+                party_count=1,
+                play_time="1:23",
+                menu_state=0,
+                screen="info",
+            )
+        return _pregame_state(
+            game_started=True,
+            player_name="BLUE",
+            money=3000,
+            party_count=1,
+            screen="overworld",
+        )
+
+    def fake_press(button: str) -> None:
+        presses.append(button)
+        if sim["phase"] == "title" and button in {"START", "A"}:
+            sim["phase"] = "menu"
+        elif sim["phase"] == "menu" and button == "DOWN":
+            sim["cursor"] = 1
+            sim["phase"] = "new_game_highlighted"
+        elif sim["phase"] == "menu" and button == "A" and sim["cursor"] == 0:
+            sim["phase"] = "info"
+        elif sim["phase"] == "info" and button == "A":
+            sim["phase"] = "overworld"
+
+    def fake_sequence(steps: list) -> None:
+        sim["tick"] += 1
+
+    with patch.object(agent, "state", side_effect=fake_state), \
+         patch.object(agent, "press", side_effect=fake_press), \
+         patch.object(agent, "sequence", side_effect=fake_sequence), \
+         patch.object(agent, "emit") as emit, \
+         patch.object(agent, "should_stop", return_value=False):
+        rounds = agent._autoplay_continue_save()
+
+    assert rounds >= 3
+    assert "DOWN" not in presses
+    assert presses[0] == "START"
+    assert presses[1:] == ["A", "A"]
+    assert sim["phase"] == "overworld"
+    emit.assert_called_once()
+    assert emit.call_args.args[1]["status"] == "continue_save_autoplay"
+    assert emit.call_args.args[1]["entered"] is True
+
+
+def test_continue_boot_moves_cursor_up_onto_continue(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    sim = {"phase": "menu", "cursor": 1}
+    presses: list[str] = []
+
+    def fake_state() -> dict:
+        started = sim["phase"] == "overworld"
+        return _pregame_state(
+            game_started=started,
+            player_name="BLUE",
+            money=3000,
+            party_count=1,
+            menu_state=0 if started else sim["cursor"],
+            screen="overworld" if started else "menu",
+        )
+
+    def fake_press(button: str) -> None:
+        presses.append(button)
+        if button == "UP" and sim["cursor"] > 0:
+            sim["cursor"] -= 1
+        elif button == "A" and sim["phase"] == "menu" and sim["cursor"] == 0:
+            sim["phase"] = "info"
+        elif button == "A" and sim["phase"] == "info":
+            sim["phase"] = "overworld"
+        elif button == "DOWN":
+            sim["cursor"] += 1
+
+    with patch.object(agent, "state", side_effect=fake_state), \
+         patch.object(agent, "press", side_effect=fake_press), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False):
+        agent._autoplay_continue_save()
+
+    assert presses[0] == "UP"
+    assert "DOWN" not in presses
+    assert "A" in presses
+    assert sim["phase"] == "overworld"
+
+
+def test_continue_boot_does_not_confirm_menu_without_restored_save(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    presses: list[str] = []
+    # Static pre-game screen, debug name still NINTEN: NEW GAME menu, no save.
+    state = _pregame_state(screen="new-game-menu")
+
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press", side_effect=lambda button: presses.append(button)), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False):
+        agent._autoplay_continue_save()
+
+    assert presses == []
+    assert "A" not in presses
+    assert "START" not in presses
+    assert "DOWN" not in presses
+
+
+def test_continue_boot_does_not_press_a_when_cursor_unknown(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    state = _pregame_state(
+        player_name="BLUE",
+        money=3000,
+        party_count=1,
+        menu_state=None,
+        screen="menu",
+    )
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press, \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "should_stop", return_value=False):
+        agent._autoplay_continue_save()
+    press.assert_not_called()
+
+
+def test_play_one_turn_holds_model_while_save_menu_is_open(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    with patch.object(agent, "_recover_lab_softlock", return_value=False), \
+         patch.object(agent, "_step_off_frlg_pallet_door", return_value=False), \
+         patch.object(agent, "_advance_frlg_oak_scene", return_value=False), \
+         patch.object(agent, "_finish_frlg_lab_departure", return_value=False), \
+         patch.object(agent, "_enter_frlg_route1_from_pallet", return_value=False), \
+         patch.object(agent, "_autoplay_continue_save", return_value=2) as boot, \
+         patch.object(agent, "_status", return_value={"game_started": False}), \
+         patch.object(agent, "state", return_value={"rom": {"filename": "pokeblue.gb"}}), \
+         patch.object(agent._llm, "chat") as chat:
+        assert agent._play_one_turn() is True
+    boot.assert_called_once()
+    chat.assert_not_called()
+
+
+def test_continue_boot_skips_when_save_stem_does_not_match_rom(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    state = _pregame_state(rom="pokered.gb", screen="new-game-menu")
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press:
+        assert agent._autoplay_continue_save() == 0
+    press.assert_not_called()
+
+
+def test_mismatched_save_does_not_hold_the_model(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    with patch.object(agent, "_recover_lab_softlock", return_value=False), \
+         patch.object(agent, "_step_off_frlg_pallet_door", return_value=False), \
+         patch.object(agent, "_advance_frlg_oak_scene", return_value=False), \
+         patch.object(agent, "_finish_frlg_lab_departure", return_value=False), \
+         patch.object(agent, "_enter_frlg_route1_from_pallet", return_value=False), \
+         patch.object(agent, "_autoplay_continue_save", return_value=0), \
+         patch.object(agent, "_status", return_value={"game_started": False}), \
+         patch.object(agent, "state", return_value={"rom": {"filename": "pokered.gb"}, "pokemon": {}}), \
+         patch.object(agent, "_autoplay_cutscene", return_value=0), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "take_steering", return_value=[]), \
+         patch.object(agent, "_update_world"), \
+         patch.object(agent, "_observation_text", return_value="obs"), \
+         patch.object(agent, "_circuit_breaker", return_value=False), \
+         patch.object(agent, "screenshot_bytes", return_value=b"png"), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "_write_overlay_status"), \
+         patch.object(agent, "_observation_brief", return_value="brief"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent._llm, "chat", side_effect=LLMCancelledError("stop")) as chat:
+        agent._play_one_turn()
+    chat.assert_called()
+
+
+def test_continue_boot_ignores_party_menu_after_overworld(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    agent._continue_boot_done = True
+    # Party menu disables sprites, so game_started reads false even in-game.
+    state = _pregame_state(
+        player_name="BLUE",
+        money=3000,
+        party_count=1,
+        menu_state=0,
+        screen="party-menu",
+    )
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press:
+        assert agent._autoplay_continue_save() == 0
+    press.assert_not_called()
