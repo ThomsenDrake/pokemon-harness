@@ -7,6 +7,8 @@ the overlay FIFO never starves and never stalls the RGB24 game sink.
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import json
 import os
 import signal
@@ -125,7 +127,7 @@ class StatusReader:
             return self.last_good
         try:
             raw = self.path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return self.last_good
         parsed = parse_stream_status(raw)
         self.last_mtime_ns = mtime_ns
@@ -330,7 +332,11 @@ def run_overlay_writer(
         nonlocal current
         last = current
         while not stop.is_set():
-            status = reader.poll()
+            try:
+                status = reader.poll()
+            except Exception:
+                stop.wait(poll_s)
+                continue
             rendered = overlay_rgba_bytes(status, width, height)
             if rendered != last:
                 with buf_lock:
@@ -664,9 +670,15 @@ def _open_fifo_write(path: Path, stop: threading.Event) -> int | None:
     path.parent.mkdir(parents=True, exist_ok=True)
     while not stop.is_set():
         try:
-            return os.open(path, os.O_WRONLY)
-        except OSError:
-            time.sleep(0.05)
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in (errno.ENXIO, errno.ENOENT, errno.EAGAIN, errno.EWOULDBLOCK):
+                stop.wait(0.05)
+                continue
+            raise
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+        return fd
     return None
 
 

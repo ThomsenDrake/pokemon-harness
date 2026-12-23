@@ -31,7 +31,7 @@ Optional nearest-neighbor upscale: `POKEMON_STREAM_SCALE=640:576 ./scripts/strea
 
 ## Overlay compositor
 
-`scripts/stream_compose.sh` reads the RGB24 sink, optional PCM sink, and `POKEMON_STREAM_STATUS_PATH`, then writes a local 1280×720 H.264/AAC file. The Game Boy picture is integer-scaled 4× with nearest-neighbor (640×576) at the sink frame rate (default 59.73). A Python writer (`python -m env.stream_overlay`) redraws an RGBA HUD only when the status JSON changes and repeats the last overlay frame on its FIFO so ffmpeg never waits on Pillow. Missing or malformed status keeps the last good HUD (placeholder before the first valid file).
+`scripts/stream_compose.sh` reads the RGB24 sink, optional PCM sink, and `POKEMON_STREAM_STATUS_PATH`, then writes a local 1280×720 H.264/AAC file. The Game Boy picture is integer-scaled 4× with nearest-neighbor (640×576) at the sink frame rate (default `GB_CGB_FPS`, 59.727500569606, or `POKEMON_FRAME_SINK_FPS` when set). A Python writer (`python -m env.stream_overlay`) redraws an RGBA HUD only when the status JSON changes and repeats the last overlay frame on its FIFO so ffmpeg never waits on Pillow. Missing, malformed, or invalid UTF-8 status keeps the last good HUD (placeholder before the first valid file). The default HUD FIFO is created `0600` inside a private temp directory.
 
 ```bash
 mkfifo /run/pokemon.rgb.fifo /run/pokemon.pcm.fifo
@@ -46,7 +46,7 @@ export POKEMON_STREAM_STATUS_PATH=/run/pokemon_status.json
 
 This script writes a file only. A later change can swap the ffmpeg output for RTMP using `X_RTMP_URL` and `X_STREAM_KEY`; do not log those values.
 
-Real-ROM overlay proof: `uv run python scripts/stream_compose_rom_proof.py` (needs `roms/pokeblue.gbc`).
+Real-ROM overlay proof: `uv run python scripts/stream_compose_rom_proof.py` (needs `roms/pokeblue.gbc` and `roms/pokeblue.sym`). The proof drives scripted buttons through title, Oak intro, and the bedroom. Status JSON location/badges/party HP come from `env.gamestate.read_game_status`; `action` is the button just pressed; `reasoning` is labeled as a scripted placeholder.
 
 ## Overlay status JSON
 

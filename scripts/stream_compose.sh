@@ -13,7 +13,6 @@ STATUS_PATH="${POKEMON_STREAM_STATUS_PATH:-}"
 OVERLAY_FIFO="${POKEMON_STREAM_OVERLAY_FIFO:-}"
 WIDTH="${POKEMON_FRAME_SINK_WIDTH:-160}"
 HEIGHT="${POKEMON_FRAME_SINK_HEIGHT:-144}"
-FPS="${POKEMON_FRAME_SINK_FPS:-59.73}"
 AUDIO_RATE="${POKEMON_AUDIO_SAMPLE_RATE:-48000}"
 OUT_W="${POKEMON_STREAM_WIDTH:-1280}"
 OUT_H="${POKEMON_STREAM_HEIGHT:-720}"
@@ -28,6 +27,9 @@ if [[ -z "$PYTHON" ]]; then
   fi
 fi
 
+# Same cadence as FrameSinkConfig: POKEMON_FRAME_SINK_FPS or GB_CGB_FPS.
+FPS="$("$PYTHON" -c "import os; from env.frame_sink import GB_CGB_FPS; print(os.environ.get('POKEMON_FRAME_SINK_FPS', GB_CGB_FPS))")"
+
 if [[ ! -p "$SINK" && ! -f "$SINK" ]]; then
   echo "Video sink not found: $SINK (create with: mkfifo \"$SINK\")" >&2
   exit 1
@@ -40,12 +42,15 @@ fi
 eval "$("$PYTHON" -m env.stream_overlay --layout-env --width "$OUT_W" --height "$OUT_H")"
 
 CREATED_OVERLAY_FIFO=0
+CREATED_OVERLAY_DIR=""
 if [[ -z "$OVERLAY_FIFO" ]]; then
-  OVERLAY_FIFO="$(mktemp -u "${TMPDIR:-/tmp}/pokemon_overlay.XXXXXX.fifo")"
-  mkfifo "$OVERLAY_FIFO"
+  CREATED_OVERLAY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pokemon_overlay.XXXXXX")"
+  chmod 700 "$CREATED_OVERLAY_DIR"
+  OVERLAY_FIFO="$CREATED_OVERLAY_DIR/hud.rgba.fifo"
+  mkfifo -m 600 "$OVERLAY_FIFO"
   CREATED_OVERLAY_FIFO=1
 elif [[ ! -p "$OVERLAY_FIFO" ]]; then
-  mkfifo "$OVERLAY_FIFO"
+  mkfifo -m 600 "$OVERLAY_FIFO"
 fi
 
 DURATION_ARGS=()
@@ -54,16 +59,36 @@ if [[ -n "$DURATION" ]]; then
 fi
 
 OVERLAY_PID=""
-cleanup() {
-  if [[ -n "$OVERLAY_PID" ]] && kill -0 "$OVERLAY_PID" 2>/dev/null; then
-    kill "$OVERLAY_PID" 2>/dev/null || true
-    wait "$OVERLAY_PID" 2>/dev/null || true
+FFMPEG_PID=""
+_stop_pid() {
+  local pid="$1"
+  if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    return 0
   fi
-  if [[ "$CREATED_OVERLAY_FIFO" -eq 1 ]]; then
+  kill "$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+cleanup() {
+  set +e
+  _stop_pid "$FFMPEG_PID"
+  _stop_pid "$OVERLAY_PID"
+  if [[ -n "$CREATED_OVERLAY_DIR" ]]; then
+    rm -rf "$CREATED_OVERLAY_DIR"
+  elif [[ "$CREATED_OVERLAY_FIFO" -eq 1 ]]; then
     rm -f "$OVERLAY_FIFO"
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Overlay writer repeats the last RGBA HUD; it never touches the game FIFO.
 "$PYTHON" -m env.stream_overlay \
@@ -77,7 +102,7 @@ OVERLAY_PID=$!
 
 # Game is integer-scaled with nearest-neighbor, then the HUD is overlaid.
 # Overlay input is RGBA so the game window can stay transparent.
-FILTER="[0:v]scale=${GAME_W}:${GAME_H}:flags=neighbor,pad=${OVERLAY_W}:${OVERLAY_H}:${GAME_X}:${GAME_Y}:${PAD_COLOR}[base];[1:v]format=rgba[ov];[base][ov]overlay=0:0:format=auto,format=yuv420p[v]"
+FILTER="[0:v]scale=${GAME_W}:${GAME_H}:flags=neighbor,pad=${OVERLAY_W}:${OVERLAY_H}:${GAME_X}:${GAME_Y}:${PAD_COLOR}[base];[1:v]format=rgba[ov];[base][ov]overlay=0:0:format=auto:shortest=1,format=yuv420p[v]"
 
 # Output target: local file for this change. A later RTMP swap belongs here.
 FFMPEG_OUT=(-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p)
@@ -92,7 +117,7 @@ if [[ -n "$AUDIO_SINK" ]]; then
     "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
     -filter_complex "$FILTER" -map "[v]" -map 2:a \
     "${FFMPEG_OUT[@]}" -c:a aac -b:a 128k -shortest \
-    "$OUT"
+    "$OUT" &
 else
   ffmpeg -hide_banner -loglevel info -y \
     -thread_queue_size 512 \
@@ -101,5 +126,8 @@ else
     -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
     -filter_complex "$FILTER" -map "[v]" \
     "${FFMPEG_OUT[@]}" \
-    "$OUT"
+    "$OUT" &
 fi
+FFMPEG_PID=$!
+wait "$FFMPEG_PID"
+exit $?

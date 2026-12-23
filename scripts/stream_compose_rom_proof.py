@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real PyBoy overlay proof: pokeblue frames + stub status JSON → composited MP4."""
+"""Real PyBoy overlay proof: scripted intro to the bedroom, HUD from live RAM."""
 from __future__ import annotations
 
 import json
@@ -7,80 +7,47 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from env.emulator import create_emulator  # noqa: E402
-from env.frame_sink import write_stream_status  # noqa: E402
+from env.frame_sink import GB_CGB_FPS, write_stream_status  # noqa: E402
+from env.gamestate import read_game_status  # noqa: E402
+from env.symbols import parse_sym_file  # noqa: E402
 
+# Same Gen 1 new-game sequence as scripts/setup.py INTRO_STEPS.
+# On Pokemon Blue the first player preset is BLUE, not RED.
+INTRO_STEPS: list[tuple[str, Any]] = [
+    ("wait", 1700),
+    ("press", "A", 12),
+    ("wait", 240),
+    ("press", "A", 12),
+    ("wait", 300),
+    *[item for _ in range(12) for item in (("press", "A", 12), ("wait", 200))],
+    ("press", "A", 12),
+    ("wait", 300),
+    ("press", "DOWN", 12),
+    ("wait", 200),
+    ("press", "A", 12),
+    ("wait", 400),
+    *[item for _ in range(5) for item in (("press", "A", 12), ("wait", 200))],
+    ("press", "A", 12),
+    ("wait", 300),
+    ("press", "DOWN", 12),
+    ("wait", 200),
+    ("press", "A", 12),
+    ("wait", 400),
+    *[item for _ in range(12) for item in (("press", "A", 12), ("wait", 220))],
+    ("wait", 2000),
+]
 
-STATUS_SCRIPT = (
-    {
-        "at": 0.0,
-        "payload": {
-            "location": "Title",
-            "badges": [],
-            "party_hp": [],
-            "action": "boot",
-            "reasoning": "Cold boot. Waiting for the title screen.",
-            "model": "stub",
-        },
-    },
-    {
-        "at": 8.0,
-        "payload": {
-            "location": "Oak intro",
-            "badges": [],
-            "party_hp": [],
-            "action": "press A",
-            "reasoning": "Advance Oak dialogue. Prefer A only while text is on screen.",
-            "model": "stub",
-        },
-    },
-    {
-        "at": 18.0,
-        "payload": {
-            "location": "Pallet Town",
-            "badges": [],
-            "party_hp": [{"name": "Sparky", "hp": 18, "max_hp": 20, "level": 5}],
-            "action": "walk north",
-            "reasoning": "Leave town toward Route 1. Keep HP high before grass.",
-            "model": "stub",
-        },
-    },
-    {
-        "at": 32.0,
-        "payload": {
-            "location": "Route 1",
-            "badges": ["Boulder"],
-            "party_hp": [
-                {"name": "Sparky", "hp": 11, "max_hp": 20, "level": 6},
-                {"name": "Pidgey", "hp": 14, "max_hp": 16, "level": 4},
-            ],
-            "action": "goto Viridian",
-            "reasoning": "Wild encounter drained HP. After this fight, head north and avoid extra grass if anyone is under half.",
-            "model": "stub",
-        },
-    },
-    {
-        "at": 46.0,
-        "payload": {
-            "location": "Viridian City",
-            "badges": ["Boulder", "Cascade"],
-            "party_hp": [
-                {"name": "Sparky", "hp": 20, "max_hp": 22, "level": 8},
-                {"name": "Pidgey", "hp": 9, "max_hp": 18, "level": 6},
-                {"name": "Rattata", "hp": 3, "max_hp": 15, "level": 5},
-            ],
-            "action": "heal at the Pokemon Center",
-            "reasoning": "Two badges is a stub HUD update for the overlay proof. Heal before Pewter. Latest action is the center trip.",
-            "model": "stub",
-        },
-    },
+BEDROCK_MAP_ID = 38
+SCRIPTED_REASONING = (
+    "Scripted placeholder: no LLM. Proof drives buttons through title, Oak intro, and the bedroom."
 )
 
 
@@ -88,10 +55,10 @@ def main() -> None:
     rom = Path(os.environ.get("POKEMON_ROM_PATH", "") or (ROOT / "roms" / "pokeblue.gbc"))
     if not rom.is_file():
         raise SystemExit(f"ROM not found: {rom} (build with scripts/setup_pokered.sh)")
-    if rom.name != "pokeblue.gbc" and "POKEMON_ROM_PATH" not in os.environ:
-        raise SystemExit(f"expected pokeblue.gbc, got {rom}")
+    sym_path = ROOT / "roms" / "pokeblue.sym"
+    if not sym_path.is_file():
+        raise SystemExit(f"SYM not found: {sym_path} (build with scripts/setup_pokered.sh)")
 
-    duration_s = float(os.environ.get("PROOF_DURATION_S", "62"))
     artifacts = Path(os.environ.get("PROOF_ARTIFACT_DIR", "/opt/cursor/artifacts/stream_overlay_proof"))
     artifacts.mkdir(parents=True, exist_ok=True)
 
@@ -116,7 +83,6 @@ def main() -> None:
         "POKEMON_AUDIO_SINK": str(audio_fifo),
         "POKEMON_STREAM_STATUS_PATH": str(status_path),
         "POKEMON_STREAM_OVERLAY_FIFO": str(overlay_fifo),
-        "POKEMON_STREAM_DURATION": str(duration_s),
         "POKEMON_STREAM_WIDTH": os.environ.get("POKEMON_STREAM_WIDTH", "1280"),
         "POKEMON_STREAM_HEIGHT": os.environ.get("POKEMON_STREAM_HEIGHT", "720"),
         "POKEMON_ROM_PATH": str(rom),
@@ -131,6 +97,7 @@ def main() -> None:
 
     compose = ROOT / "scripts" / "stream_compose.sh"
     log_handle = ffmpeg_log.open("w", encoding="utf-8")
+    compose_started = time.monotonic()
     ffmpeg = subprocess.Popen(
         [str(compose), str(video_fifo), str(out_mp4)],
         env=env,
@@ -139,38 +106,139 @@ def main() -> None:
     )
     time.sleep(0.6)
 
-    stop_status = threading.Event()
-    status_thread = threading.Thread(
-        target=_status_loop,
-        args=(status_path, stop_status, duration_s),
-        name="stub-status",
-        daemon=True,
-    )
-    status_thread.start()
-
-    sym = ROOT / "roms" / "pokeblue.sym"
-    emu = create_emulator(rom, sym if sym.is_file() else None)
+    symbols = parse_sym_file(sym_path)
+    emu = create_emulator(rom, sym_path)
     started = time.monotonic()
+    # ffmpeg timestamps from compose launch; sink connect is ~compose_lead later.
+    video_t0 = compose_started
+    last_action = "boot"
+    shots: dict[str, float] = {}
+    snapshots: list[dict[str, Any]] = []
+
+    def publish(action: str) -> dict[str, Any]:
+        game = read_game_status(symbols, emu.read_memory_byte)
+        payload = {
+            "location": game.get("map_name"),
+            "map_id": game.get("map_id"),
+            "badges": game.get("badges") or [],
+            "party_hp": [
+                {
+                    "name": mon.get("nickname"),
+                    "hp": mon.get("hp"),
+                    "max_hp": mon.get("max_hp"),
+                    "level": mon.get("level"),
+                }
+                for mon in (game.get("party") or [])
+            ],
+            "action": action,
+            "reasoning": SCRIPTED_REASONING,
+            "model": "scripted-proof",
+        }
+        write_stream_status(status_path, payload)
+        return payload
+
+    def pace() -> None:
+        target = started + max(emu.frame, 1) / GB_CGB_FPS
+        delay = target - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+    def settle(seconds: float = 0.45) -> None:
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            emu.tick(1)
+            pace()
+
+    def mark(name: str, payload: dict[str, Any]) -> None:
+        # Hold the current picture so the encoder and HUD poller catch the same moment.
+        settle()
+        shots[name] = time.monotonic() - video_t0
+        snapshots.append(
+            {
+                "shot": name,
+                "t": round(shots[name], 3),
+                "frame": emu.frame,
+                "location": payload.get("location"),
+                "map_id": payload.get("map_id"),
+                "badges": payload.get("badges"),
+                "party_hp": payload.get("party_hp"),
+                "action": payload.get("action"),
+            }
+        )
+        (artifacts / f"emu_{name}.png").write_bytes(emu.screenshot_png())
+
     try:
-        while time.monotonic() - started < duration_s:
-            elapsed = time.monotonic() - started
-            if elapsed < 10:
-                emu.tick(1)
-            elif elapsed < 22:
-                emu.press("A", 8)
+        payload = publish(last_action)
+        mark("boot", payload)
+        oak_marked = False
+        bedroom_marked = False
+        title_marked = False
+        for step in INTRO_STEPS:
+            if step[0] == "wait":
+                emu.tick(int(step[1]))
+                last_action = "wait"
             else:
-                emu.press("RIGHT" if int(elapsed) % 2 == 0 else "DOWN", 16)
-            target = started + max(emu.frame, 1) / 59.73
-            delay = target - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+                button = str(step[1])
+                emu.press(button, int(step[2]))
+                last_action = button
+            payload = publish(last_action)
+            pace()
+            if not title_marked and emu.frame >= 1700:
+                mark("title", payload)
+                title_marked = True
+            game_map = payload.get("map_id")
+            if not oak_marked and game_map == BEDROCK_MAP_ID and emu.frame > 2500:
+                mark("oak_intro", payload)
+                oak_marked = True
+            if (
+                not bedroom_marked
+                and game_map == BEDROCK_MAP_ID
+                and emu.frame > 12000
+            ):
+                # Bedroom settle is the last intro wait; mark once free-roam RAM is stable.
+                pass
+        payload = publish(last_action)
+        mark("bedroom", payload)
+        bedroom_marked = True
+
+        # Mid-walk in the bedroom: real movement, HUD still from RAM.
+        for button in ("LEFT", "LEFT", "DOWN", "DOWN", "RIGHT"):
+            emu.press(button, 16)
+            last_action = button
+            payload = publish(last_action)
+            pace()
+        mark("bedroom_walk", payload)
+
+        # Malformed status must not crash the compositor or replace last-good HUD.
+        status_path.write_text("{truncated", encoding="utf-8")
+        shots["malformed"] = time.monotonic() - video_t0
+        hold_until = time.monotonic() + 2.5
+        while time.monotonic() < hold_until:
+            emu.tick(1)
+            pace()
+        mark("malformed_hold", payload)
+
+        payload = publish(last_action)
+        # Keep streaming a little so the restored HUD is visible and total runtime stays >= 60s.
+        restore_until = time.monotonic() + 3.0
+        while time.monotonic() < restore_until:
+            emu.press("UP", 16)
+            last_action = "UP"
+            payload = publish(last_action)
+            pace()
+        mark("restored", payload)
+
+        min_duration = float(os.environ.get("PROOF_DURATION_S", "60"))
+        while time.monotonic() - started < min_duration:
+            emu.tick(1)
+            payload = publish(last_action)
+            pace()
     finally:
         emu.stop()
-        stop_status.set()
-        status_thread.join(timeout=2.0)
 
+    duration_s = time.monotonic() - started
     try:
-        ffmpeg.wait(timeout=20)
+        ffmpeg.wait(timeout=25)
     except subprocess.TimeoutExpired:
         ffmpeg.terminate()
         ffmpeg.wait(timeout=8)
@@ -179,7 +247,7 @@ def main() -> None:
     if ffmpeg.returncode not in (0, None):
         raise SystemExit(f"compose failed rc={ffmpeg.returncode}; see {ffmpeg_log}")
 
-    _extract_frames(out_mp4, artifacts)
+    _extract_frames(out_mp4, artifacts, shots)
     metrics = _probe(out_mp4)
     speed = _parse_speed(ffmpeg_log)
     report = {
@@ -188,41 +256,68 @@ def main() -> None:
         "ffprobe": metrics,
         "encode_speed": speed,
         "ffmpeg_log": str(ffmpeg_log),
+        "shots": snapshots,
+        "shot_times": shots,
+        "compose_lead_s": round(started - compose_started, 3),
+        "bedroom_reached": bedroom_marked,
     }
     report_path = artifacts / "proof_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
 
 
-def _status_loop(path: Path, stop: threading.Event, duration_s: float) -> None:
-    started = time.monotonic()
-    idx = 0
-    malformed_done = False
-    while not stop.is_set():
-        elapsed = time.monotonic() - started
-        while idx < len(STATUS_SCRIPT) and elapsed >= STATUS_SCRIPT[idx]["at"]:
-            write_stream_status(path, STATUS_SCRIPT[idx]["payload"])
-            idx += 1
-        # Mid-run malformed write: compositor must keep last-good HUD.
-        if not malformed_done and elapsed >= 40:
-            path.write_text("{truncated", encoding="utf-8")
-            malformed_done = True
-        if elapsed >= 42 and malformed_done and idx < len(STATUS_SCRIPT):
-            # Next scheduled payload restores valid JSON.
-            pass
-        if elapsed > duration_s + 1:
-            break
-        stop.wait(0.1)
-
-
-def _extract_frames(mp4: Path, artifacts: Path) -> None:
-    shots = {
-        "compose_t12s.png": "12",
-        "compose_t24s.png": "24",
-        "compose_t50s.png": "50",
-    }
+def _extract_frames(mp4: Path, artifacts: Path, shots: dict[str, float]) -> None:
+    duration = float(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                str(mp4),
+            ],
+            text=True,
+        ).strip()
+        or 0
+    )
     for name, ts in shots.items():
-        dest = artifacts / name
+        dest = artifacts / f"compose_{name}.png"
+        emu = artifacts / f"emu_{name}.png"
+        seek = _match_emu_frame(mp4, emu, ts, duration) if emu.is_file() else ts
+        seek = min(max(seek, 0.0), max(duration - 0.05, 0.0))
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(mp4),
+                "-ss",
+                f"{seek:.3f}",
+                "-frames:v",
+                "1",
+                str(dest),
+            ],
+            check=True,
+        )
+        if not dest.is_file():
+            raise SystemExit(f"failed to extract {dest} at t={seek:.3f}")
+
+
+def _match_emu_frame(mp4: Path, emu_png: Path, hint_s: float, duration: float) -> float:
+    """Pick the compose timestamp whose game window best matches the emulator screenshot."""
+    from PIL import Image
+
+    emu = Image.open(emu_png).convert("RGB").resize((640, 576), Image.NEAREST)
+    window_start = max(0.0, hint_s - 3.0)
+    window = min(6.0, max(duration - window_start, 0.1))
+    crop_dir = Path(tempfile.mkdtemp(prefix="overlay_match_"))
+    try:
         subprocess.run(
             [
                 "ffmpeg",
@@ -231,15 +326,44 @@ def _extract_frames(mp4: Path, artifacts: Path) -> None:
                 "error",
                 "-y",
                 "-ss",
-                ts,
+                f"{window_start:.3f}",
+                "-t",
+                f"{window:.3f}",
                 "-i",
                 str(mp4),
-                "-frames:v",
-                "1",
-                str(dest),
+                "-vf",
+                "crop=640:576:24:76,fps=10",
+                str(crop_dir / "c_%04d.png"),
             ],
             check=True,
         )
+        scored: list[tuple[float, float]] = []
+        for i, path in enumerate(sorted(crop_dir.glob("c_*.png"))):
+            frame = Image.open(path).convert("RGB")
+            err = _frame_mse(emu, frame)
+            t = window_start + i / 10.0
+            scored.append((err, t))
+        if not scored:
+            return hint_s
+        best_err = min(err for err, _ in scored)
+        near = [t for err, t in scored if err <= best_err + 1.0]
+        return min(near, key=lambda t: abs(t - hint_s))
+    finally:
+        for path in crop_dir.glob("*"):
+            path.unlink(missing_ok=True)
+        crop_dir.rmdir()
+
+
+def _frame_mse(a: Any, b: Any) -> float:
+    pa = a.tobytes()
+    pb = b.tobytes()
+    n = min(len(pa), len(pb))
+    if n == 0:
+        return float("inf")
+    total = 0
+    for i in range(n):
+        total += (pa[i] - pb[i]) ** 2
+    return total / n
 
 
 def _probe(mp4: Path) -> dict:
