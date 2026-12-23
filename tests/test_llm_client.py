@@ -5,7 +5,20 @@ from typing import Any
 
 import pytest
 
-from harness.llm import LLMCallError, LLMClient, LLMProviderConfig, OpenAIChatProvider, RetryPolicy
+from harness.llm import (
+    LLMCallError,
+    LLMClient,
+    LLMProviderConfig,
+    LLMResponseParseError,
+    OpenAIChatProvider,
+    RetryPolicy,
+    budget_usd_for_model,
+    estimate_cost_usd,
+    extract_reasoning,
+    extract_text,
+    gym_completion_kwargs,
+    gym_system_message,
+)
 
 
 class FakeProvider:
@@ -71,7 +84,7 @@ def test_llm_client_raises_payload_after_retry_exhaustion() -> None:
     err = raised.value
     assert err.provider == "fake"
     assert err.model == "chosen-model"
-    assert err.attempts == 3
+    assert err.attempts == 2
     assert err.retryable is True
     assert err.status_code == 429
     assert err.to_payload()["status_code"] == 429
@@ -112,3 +125,122 @@ def test_openai_provider_uses_env_timeout(monkeypatch: pytest.MonkeyPatch) -> No
     assert captured["api_key"] == "test-key"
     assert captured["base_url"] == "https://example.test/api"
     assert captured["timeout"] == 12.5
+
+
+def _list_content_response() -> Any:
+    content = [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "Need to press A on the title screen."}]},
+        {"type": "text", "text": "press A"},
+    ]
+    msg = SimpleNamespace(content=content, model_extra={})
+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=8, total_tokens=18)
+    return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+
+
+def test_extract_text_joins_mistral_list_chunks() -> None:
+    response = _list_content_response()
+    assert extract_text(response) == "press A"
+    assert extract_reasoning(response) == "Need to press A on the title screen."
+
+
+def test_llm_client_parses_list_content_instead_of_failing() -> None:
+    provider = FakeProvider([_list_content_response()])
+    client = LLMClient(provider, retry_policy=_retry_policy(), sleep_fn=lambda _: None)
+    response = client.chat([{"role": "user", "content": "next?"}])
+    assert response.content == "press A"
+    assert response.reasoning == "Need to press A on the title screen."
+
+
+def test_parse_error_is_not_reported_as_provider_failure() -> None:
+    broken = SimpleNamespace(choices=[])
+    provider = FakeProvider([broken])
+    client = LLMClient(provider, retry_policy=_retry_policy(), sleep_fn=lambda _: None)
+    with pytest.raises(LLMResponseParseError) as raised:
+        client.chat([{"role": "user", "content": "next?"}], model="chosen-model")
+    assert raised.value.model == "chosen-model"
+    assert not isinstance(raised.value, LLMCallError)
+    assert len(provider.calls) == 1
+
+
+class RetryAfterError(RuntimeError):
+    def __init__(self, retry_after: str) -> None:
+        super().__init__("rate limited")
+        self.status_code = 429
+        self.response = SimpleNamespace(headers={"Retry-After": retry_after}, status_code=429)
+
+
+def test_llm_client_honors_retry_after_header() -> None:
+    provider = FakeProvider([RetryAfterError("7"), _response("DOWN")])
+    sleeps: list[float] = []
+    client = LLMClient(provider, retry_policy=_retry_policy(), sleep_fn=sleeps.append)
+    response = client.chat([{"role": "user", "content": "next?"}])
+    assert response.content == "DOWN"
+    assert sleeps == [7.0]
+
+
+def test_llm_client_backs_off_across_rate_limited_turns() -> None:
+    provider = FakeProvider([
+        RetryAfterError("5"),
+        RetryAfterError("5"),
+        _response("UP"),
+    ])
+    sleeps: list[float] = []
+    clock = {"now": 0.0}
+
+    def monotonic() -> float:
+        return clock["now"]
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    client = LLMClient(
+        provider,
+        retry_policy=_retry_policy(),
+        sleep_fn=sleep,
+        monotonic_fn=monotonic,
+    )
+    with pytest.raises(LLMCallError):
+        client.chat([{"role": "user", "content": "turn-1"}])
+    assert len(provider.calls) == 2
+    response = client.chat([{"role": "user", "content": "turn-2"}])
+    assert response.content == "UP"
+    assert sleeps[0] == 5.0
+    assert sleeps[-1] == 5.0
+    assert len(provider.calls) == 3
+
+
+def test_mistral_gym_payload_uses_plain_system_and_reasoning_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "mistral")
+    message = gym_system_message("play")
+    assert message == {"role": "system", "content": "play"}
+    kwargs = gym_completion_kwargs("mistral-5-flash")
+    assert kwargs["reasoning_effort"] == "low"
+    assert "extra_body" not in kwargs
+    assert "cache_control" not in str(message)
+
+
+def test_openrouter_gym_payload_keeps_cache_control_and_extra_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "openrouter")
+    message = gym_system_message("play")
+    assert message["content"][0]["cache_control"] == {"type": "ephemeral"}
+    kwargs = gym_completion_kwargs("openai/gpt-5-nano")
+    assert kwargs["extra_body"] == {"reasoning": {"effort": "low"}}
+    assert "reasoning_effort" not in kwargs
+
+
+def test_mistral_5_flash_cost_uses_published_rates() -> None:
+    # $0.21 / M input, $0.60 / M output.
+    assert estimate_cost_usd("mistral-5-flash", 1_000_000, 1_000_000) == pytest.approx(0.81)
+
+
+def test_unknown_model_disables_usd_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POKEMON_BUDGET_USD", raising=False)
+    assert estimate_cost_usd("totally-unknown-model", 1000, 1000) == 0.0
+    assert budget_usd_for_model("totally-unknown-model") == float("inf")
+
+
+def test_mistral_default_budget_covers_multi_day_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "mistral")
+    monkeypatch.delenv("POKEMON_BUDGET_USD", raising=False)
+    assert budget_usd_for_model("mistral-5-flash") == 100.0
