@@ -27,6 +27,14 @@ BADGE_NAMES = (
     "Earth",
 )
 
+# pret pokered: PrepareTitleScreen zeros wStatusFlags6. SpecialEnterMap sets
+# BIT_GAME_TIMER_COUNTING (bit 0) after New Game (once Oak's speech finishes)
+# and after Continue. Boot/title leave wCurMap at 0, which MAP_NAMES reads as
+# Pallet Town, so map id alone cannot tell pre-game from the overworld.
+# pokeblue.sym: 00:d732 wStatusFlags6.
+BIT_GAME_TIMER_COUNTING = 0
+PREGAME_LOCATION = "title screen"
+
 # Gen 1 text encoding — the subset that appears in names.
 _CHARMAP: dict[int, str] = {0x50: "", 0x7F: " ", 0xBA: "é", 0xE3: "-", 0xE6: "?", 0xE7: "!", 0xE8: "."}
 _CHARMAP.update({0x80 + i: chr(ord("A") + i) for i in range(26)})
@@ -149,7 +157,27 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
 
     out["party"] = _read_party(symbols, read_byte)
     out["battle"] = _read_battle(symbols, read_byte)
+
+    started = _game_session_started(symbols, read_byte)
+    out["game_started"] = started
+    if started is False:
+        # Keep the raw map_id for debugging; hide HUD fields that are not
+        # meaningful until a session is actually running.
+        out["map_name"] = PREGAME_LOCATION
+        out["exits"] = []
+        out["connections"] = {}
+        out["badges"] = []
+        out["party"] = []
+        out["battle"] = None
     return out
+
+
+def _game_session_started(symbols: SymbolMap, read_byte: ReadByte) -> bool | None:
+    """True once SpecialEnterMap has set the play-timer bit; None if unlabeled."""
+    address = symbols.address("wStatusFlags6")
+    if address is None:
+        return None
+    return bool(read_byte(address) & (1 << BIT_GAME_TIMER_COUNTING))
 
 
 def _read_party(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, Any]]:
