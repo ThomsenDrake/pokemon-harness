@@ -2,6 +2,13 @@
 
 ## 2026-12-23
 
+### Fixed
+- `env/frame_sink.py` — idle ticks drain queued game PCM instead of clearing it; audio packets wait under backpressure while video may shed held frames; FIFO writes are interruptible so `stop()` returns with a stuck reader; a lost reader drops the in-flight remainder and unread FIFO bytes so the next reader starts on a packet boundary; no-reader opens back off; unexpected open/write errors are logged and retried. FIFO capacity is raised above one RGB24 frame so a paused reader does not leave a partial frame in the pipe.
+
+### Added
+- `tests/test_frame_sink_transport.py` — live-FIFO coverage for idle PCM drain, audio backpressure, reconnect alignment, stuck-reader `stop()`, no-reader CPU, and directory-open retry.
+- `scripts/frame_sink_rom_proof.py` — live dual-FIFO ROM proof with think pauses, ffmpeg restart, and transport metrics.
+
 ### Changed
 - `env/frame_sink.py` — per-FIFO writer threads with whole-packet writes, nonblocking FIFO open, blocking completion without tearing, and independent A/V transport from one wall-clock thread.
 
