@@ -29,9 +29,42 @@ export POKEMON_AUDIO_SINK=/run/pokemon.pcm.fifo
 
 Optional nearest-neighbor upscale: `POKEMON_STREAM_SCALE=640:576 ./scripts/stream_preview.sh …`
 
+## Overlay compositor
+
+`scripts/stream_compose.sh` reads the RGB24 sink, optional PCM sink, and `POKEMON_STREAM_STATUS_PATH`, then writes a local 1280×720 H.264/AAC file. The Game Boy picture is integer-scaled 4× with nearest-neighbor (640×576) at the sink frame rate (default `GB_CGB_FPS`, 59.727500569606, or `POKEMON_FRAME_SINK_FPS` when set). A Python writer (`python -m env.stream_overlay`) redraws an RGBA HUD only when the status JSON changes and repeats the last overlay frame on its FIFO so ffmpeg never waits on Pillow. Missing, malformed, or invalid UTF-8 status keeps the last good HUD (placeholder before the first valid file). The default HUD FIFO is created `0600` inside a private temp directory.
+
+```bash
+mkfifo /run/pokemon.rgb.fifo /run/pokemon.pcm.fifo
+export POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo
+export POKEMON_AUDIO_SINK=/run/pokemon.pcm.fifo
+export POKEMON_STREAM_STATUS_PATH=/run/pokemon_status.json
+./scripts/dev.sh   # in another terminal
+./scripts/stream_compose.sh /run/pokemon.rgb.fifo /tmp/compose.mp4
+```
+
+`POKEMON_STREAM_WIDTH` / `POKEMON_STREAM_HEIGHT` may be `1920`×`1080` (6× scale). 1280×720 is the default: on this compositor graph, unpaced encode stayed well above realtime at 720p and only ~1.6× at 1080p on a 4-core VM, which is too little headroom for an older t5600 CPU.
+
+This script writes a file only. A later change can swap the ffmpeg output for RTMP using `X_RTMP_URL` and `X_STREAM_KEY`; do not log those values.
+
+Real-ROM overlay proof: `uv run python scripts/stream_compose_rom_proof.py` (needs `roms/pokeblue.gbc` and `roms/pokeblue.sym`). The proof drives scripted buttons through title, Oak intro, and the bedroom. Status JSON location/badges/party HP come from `env.gamestate.read_game_status`; `action` is the button just pressed; `reasoning` is labeled as a scripted placeholder.
+
 ## Overlay status JSON
 
-When `POKEMON_STREAM_STATUS_PATH` is set, the gym agent writes a small JSON file each turn (location, badges, party HP, last action, reasoning snippet).
+When `POKEMON_STREAM_STATUS_PATH` is set, the gym agent writes a small JSON file each turn (location, badges, party HP with optional level, last action, reasoning snippet). Writes use a temp file, `fsync`, and `rename` so readers never see a partial document.
+
+Schema:
+
+```json
+{
+  "location": "Pallet Town",
+  "map_id": 0,
+  "badges": ["Boulder"],
+  "party_hp": [{"name": "Sparky", "hp": 18, "max_hp": 20, "level": 5}],
+  "action": "walk north",
+  "reasoning": "Leave town toward Route 1.",
+  "model": "stub"
+}
+```
 
 ## ROM and `.sym` (retail Blue)
 

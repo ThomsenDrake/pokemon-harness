@@ -10,9 +10,19 @@
 ### Added
 - `tests/test_frame_sink_transport.py` — live-FIFO coverage for idle PCM drain, audio backpressure, reconnect alignment, stuck-reader `stop()`, no-reader CPU, and directory-open retry. Also covers held-only video shedding, distinct-frame delivery with a fast reader, FIFO open without `F_SETPIPE_SZ`, file-sink append retry, and video cadence with no audio reader.
 - `scripts/frame_sink_rom_proof.py` — live dual-FIFO ROM proof with think pauses, ffmpeg restart, and transport metrics.
+- `env/stream_overlay.py` — parse overlay status JSON, wrap/truncate HUD text, render a 1280×720 (or 1920×1080) RGBA overlay, and stream hold-last RGBA frames on a FIFO.
+- `scripts/stream_compose.sh` — nearest-neighbor integer scale of the Game Boy frame, ffmpeg overlay of the HUD, AAC mux; local file output structured for a later RTMP swap.
+- `scripts/stream_compose_rom_proof.py` — pokeblue compose proof that scripts the intro into the bedroom and writes HUD status from live RAM.
+- `tests/test_stream_overlay.py` — status parsing/robustness, wrapping, overlay render, short A/V compose, video-only EOF, UTF-8 last-good, startup cancel, default/override FPS, and private HUD FIFO mode.
 
 ### Changed
+- `env/frame_sink.py` — `write_stream_status()` now uses a unique temp file, `fsync`, and `os.replace`.
 - `env/frame_sink.py` — per-FIFO writer threads with whole-packet writes, nonblocking FIFO open, blocking completion without tearing, and independent A/V transport from one wall-clock thread.
+- `harness/examples/gym_agent.py` — overlay `party_hp` entries include `level` when RAM provides it.
+- `docs/streaming.md` — compositor usage, status schema, 720p default rationale; real-RAM proof notes; default compose FPS is `GB_CGB_FPS`.
+- `scripts/stream_compose.sh` — default FPS comes from `env.frame_sink.GB_CGB_FPS`; overlay `shortest=1` so video-only encodes finish; HUD FIFO is `0600` inside a private `mkdtemp` dir; cancel reaps ffmpeg/HUD writer and removes the FIFO.
+- `env/stream_overlay.py` — invalid UTF-8 keeps last-good HUD; overlay FIFO open is nonblocking so cancel during startup can exit.
+- `scripts/stream_compose_rom_proof.py` — proof HUD is driven by live `pokeblue` RAM instead of a timed stub script.
 
 ### Added
 - `harness/llm.py` — `mistral` provider preset (`MISTRAL_API_KEY`), `POKEMON_LLM_PROVIDER`, `POKEMON_LLM_MAX_TOKENS`, and `gym_agent_llm_turn_budget()` helpers.
