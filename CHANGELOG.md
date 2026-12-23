@@ -5,7 +5,8 @@
 ### Added
 - `env/emulator.py` — on boot, load `POKEMON_SAV_WRITEBACK_PATH` (default `<sav>.live`) when it is a newer valid Gen 1 save (32 KiB, main checksum at `0x3523`); otherwise load `POKEMON_SAV_PATH`. Cartridge RAM is written back atomically (temp file, `fsync`, rename, mode `0600`) every `POKEMON_SAV_WRITEBACK_INTERVAL_SEC` seconds (default 60) and on emulator stop. Unchanged RAM is not rewritten. The source `.sav` is never written.
 - `env/app.py` — FastAPI shutdown stops the active emulator session so a clean process exit persists SRAM.
-- `tests/test_battery_save.py` — writeback selection (valid/invalid/older), atomic write, unchanged-skip, interval persist, boot load of `.live`, and app-shutdown persist.
+- `env/runtime.py` — a wall-clock persist loop writes SRAM even while playback is paused, so an in-game save is not stuck in cartridge RAM until the next tick.
+- `tests/test_battery_save.py` — writeback selection (valid/invalid/older), atomic write, unchanged-skip, interval persist, boot load of `.live`, app-shutdown persist, persist without ticks, paused runtime persist, and refusal to overwrite a valid `.live` with invalid restored SRAM.
 - `harness/examples/gym_agent.py` — when `POKEMON_SAV_PATH` is set, a deterministic boot step Continues the Gen 1 save before the model's first turn: START through the title screen, A only while WRAM shows the restored save and the menu cursor is on CONTINUE, then A through the continue info screen until the overworld. DOWN is never pressed. The step is skipped if the session is already in the overworld. Observations include one line telling the model to choose CONTINUE, never NEW GAME.
 - `tests/test_gym_agent.py` — continue-boot coverage for title→CONTINUE→overworld, skipping when already in-game or when no save is configured, refusing to confirm a NEW GAME menu, moving UP onto CONTINUE, holding the model off the menu, ignoring a mismatched ROM stem, and leaving an in-game party menu alone after Continue.
 - `env/emulator.py` — optional `POKEMON_SAV_PATH` loads a 32 KiB Gen 1 battery save into cartridge RAM through PyBoy `ram_file` before boot when the save stem matches the ROM stem. The source file is read into a buffer and never opened for writing. In-game SRAM is written on stop to `POKEMON_SAV_WRITEBACK_PATH`, default `<sav>.live`. Writeback is checked before boot; if it later fails, the emulator still stops so Reset can start a new session.
@@ -19,6 +20,7 @@
 - `harness/agent.py`, `deploy/chonk_gym_agent.py` — when `POKEMON_SAV_PATH` is set, Play does not load the startup savestate, because that restore would overwrite the battery save. Reset still starts a new emulator, which now uses writeback boot selection.
 - `env/runtime.py` — `stop_run` clears the active session even if emulator stop raises, so a writeback error cannot leave Reset stuck on the old game.
 - `README.md`, `docs/architecture.md`, `docs/streaming.md`, `deploy/README.md`, `deploy/chonk.env.example` — document writeback boot selection, periodic persist, and that Reset reloads the newer valid `.live` file rather than always the original `.sav`.
+- `env/emulator.py` — skip writeback when cartridge RAM is not a valid Gen 1 save and the existing `.live` file is valid, so a savestate restore that wipes SRAM cannot destroy the last good battery save.
 - `README.md`, `docs/architecture.md`, `docs/streaming.md` — document battery-save load, writeback, and savestate interaction.
 
 ### Added

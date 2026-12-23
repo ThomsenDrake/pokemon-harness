@@ -64,6 +64,15 @@ class FrameSinkEmulator:
     def read_memory_byte(self, address: int) -> int:
         return self._inner.read_memory_byte(address)
 
+    @property
+    def sram_writeback_interval(self) -> float:
+        return float(getattr(self._inner, "sram_writeback_interval", 0.0) or 0.0)
+
+    def persist_sram(self, *, force: bool = False) -> None:
+        persist = getattr(self._inner, "persist_sram", None)
+        if persist is not None:
+            persist(force=force)
+
     def stop(self) -> None:
         self._sink.stop()
         self._inner.tick = self._original_tick  # type: ignore[method-assign]

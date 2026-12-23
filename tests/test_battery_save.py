@@ -464,3 +464,103 @@ def test_app_shutdown_persists_writeback(
     assert live.is_file()
     assert live.read_bytes()[0] == 0x5A
     assert stat.S_IMODE(live.stat().st_mode) == 0o600
+
+
+def test_persist_sram_without_tick_writes_mutated_ram(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "sramtest.gb"
+    rom.write_bytes(make_mbc3_ram_rom())
+    sav = tmp_path / "sramtest.sav"
+    blob = valid_gen1_sav(0x66)
+    sav.write_bytes(blob)
+    live = Path(str(sav) + ".live")
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    monkeypatch.setenv("POKEMON_SAV_WRITEBACK_INTERVAL_SEC", "60")
+
+    emulator = PyBoyEmulator(rom)
+    try:
+        emulator.pyboy.memory[0, 0xA000] = 0x5A
+        assert not live.exists()
+        emulator._last_writeback_check = time.monotonic() - 61
+        emulator.persist_sram()
+        assert live.read_bytes()[0] == 0x5A
+    finally:
+        emulator.stop()
+    assert sav.read_bytes() == blob
+
+
+def test_invalid_restored_sram_does_not_clobber_valid_writeback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "sramtest.gb"
+    rom.write_bytes(make_mbc3_ram_rom())
+    sav = tmp_path / "sramtest.sav"
+    blob = valid_gen1_sav(0x77)
+    sav.write_bytes(blob)
+    live = Path(str(sav) + ".live")
+
+    empty = PyBoyEmulator(rom)
+    state = tmp_path / "boot.state"
+    empty.save_state(state)
+    empty.stop()
+
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    emulator = PyBoyEmulator(rom)
+    try:
+        emulator.stop()
+    finally:
+        if not emulator._stopped:
+            emulator.stop()
+    saved_live = live.read_bytes()
+    assert gen1_sram_valid(saved_live)
+
+    emulator = PyBoyEmulator(rom)
+    try:
+        emulator.load_state(state)
+        assert not gen1_sram_valid(dump_cartridge_sram(emulator.pyboy))
+        emulator.persist_sram(force=True)
+        emulator.stop()
+    finally:
+        if not emulator._stopped:
+            emulator.stop()
+
+    assert live.read_bytes() == saved_live
+    assert sav.read_bytes() == blob
+
+
+def test_paused_runtime_persists_without_emulator_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "sramtest.gb"
+    rom.write_bytes(make_mbc3_ram_rom())
+    sav = tmp_path / "sramtest.sav"
+    blob = valid_gen1_sav(0x88)
+    sav.write_bytes(blob)
+    live = Path(str(sav) + ".live")
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    monkeypatch.setenv("POKEMON_SAV_WRITEBACK_INTERVAL_SEC", "0.2")
+
+    app = create_app(
+        trace_store=TraceStore(tmp_path / "runs"),
+        states_dir=tmp_path / "states",
+    )
+    with TestClient(app) as client:
+        started = client.post(
+            "/api/run/start",
+            json={"run_id": "sav-paused", "rom_path": str(rom)},
+        )
+        assert started.status_code == 200, started.text
+        paused = client.post("/api/run/pause")
+        assert paused.status_code == 200, paused.text
+        session = app.state.manager.session
+        assert session is not None
+        session.emulator.pyboy.memory[0, 0xA000] = 0x5A
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not live.exists():
+            time.sleep(0.05)
+        client.post("/api/run/stop")
+
+    assert live.is_file()
+    assert live.read_bytes()[0] == 0x5A
+    assert sav.read_bytes() == blob

@@ -270,6 +270,13 @@ class PyBoyEmulator:
         self.frame = 0
         self._last_writeback_check = time.monotonic()
 
+    @property
+    def sram_writeback_interval(self) -> float:
+        return self._writeback_interval
+
+    def persist_sram(self, *, force: bool = False) -> None:
+        self._maybe_persist_sram(force=force)
+
     def tick(self, frames: int = 1) -> None:
         for _ in range(frames):
             self.pyboy.tick()
@@ -290,6 +297,16 @@ class PyBoyEmulator:
             data = dump_cartridge_sram(self.pyboy)
             if data == self._last_written_sram:
                 return
+            if self._sav_writeback.is_file() and not gen1_sram_valid(data):
+                try:
+                    existing = self._sav_writeback.read_bytes()
+                except OSError:
+                    existing = b""
+                if gen1_sram_valid(existing):
+                    logger.info(
+                        "battery save: skip writeback; cartridge RAM is not a valid Gen 1 save"
+                    )
+                    return
             atomic_write_sram(self._sav_writeback, data)
             self._last_written_sram = data
         except Exception:
@@ -448,6 +465,9 @@ class MGBAEmulator:
     def read_memory_byte(self, address: int) -> int:
         return int(self.core.memory.u8[address])
 
+    def persist_sram(self, *, force: bool = False) -> None:
+        return None
+
     def stop(self) -> None:
         return None
 
@@ -558,6 +578,9 @@ class FakeEmulator:
 
     def read_memory_byte(self, address: int) -> int:
         return int(self.memory.get(address, 0))
+
+    def persist_sram(self, *, force: bool = False) -> None:
+        return None
 
     def stop(self) -> None:
         return None
