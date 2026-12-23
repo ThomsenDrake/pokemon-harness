@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from harness.examples.gym_agent import (
@@ -809,6 +810,9 @@ class FakeIngameSaveGame:
         self.yes_prompts_seen = 0
         self.fingerprint = "before-save"
         self.presses: list[str] = []
+        self.badges: list[str] = []
+        self.dialogue = False
+        self.sram_valid = True
 
     def _save_index(self) -> int:
         return 4 if self.has_dex else 3
@@ -819,11 +823,16 @@ class FakeIngameSaveGame:
     def state(self) -> dict:
         if self.phase == "overworld":
             payload = _safe_overworld_state()
+            payload["status"]["badges"] = list(self.badges)
             payload["sram"] = {
-                "valid": True,
+                "valid": self.sram_valid,
                 "checksum": 17,
                 "fingerprint": self.fingerprint,
             }
+            if self.dialogue:
+                payload["pokemon"]["joy_ignore"] = 0xFF
+                payload["pokemon"]["font_loaded"] = 1
+                payload["pokemon"]["window_y"] = 0x70
             return payload
         pokemon = _safe_overworld_pokemon(
             font_loaded=1,
@@ -845,15 +854,22 @@ class FakeIngameSaveGame:
                 "battle": None,
                 "map_id": 12,
                 "map_name": "Route 1",
-                "badges": [],
+                "badges": list(self.badges),
                 "party": [{"nickname": "SQUIRTLE", "level": 8}],
             },
-            "sram": {"valid": True, "checksum": 17, "fingerprint": self.fingerprint},
+            "sram": {
+                "valid": self.sram_valid,
+                "checksum": 17,
+                "fingerprint": self.fingerprint,
+            },
         }
 
     def press(self, button: str) -> None:
         self.presses.append(button)
         if self.phase == "overworld":
+            if self.dialogue and button in {"A", "B"}:
+                self.dialogue = False
+                return
             if button == "START" and self.start_menu_opens:
                 self.phase = "start"
             return
@@ -1119,4 +1135,75 @@ def test_badge_and_pokecenter_request_a_save(monkeypatch) -> None:
     center["map_name"] = "Viridian Pokecenter"
     agent._update_ingame_save_triggers(center)
     assert agent._pending_event_save is True
+
+
+def test_ingame_save_skipped_when_sram_invalid(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+    game.sram_valid = False
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press") as press, \
+         patch.object(agent, "emit"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        assert agent._autoplay_ingame_save() is False
+    press.assert_not_called()
+    assert game.phase == "overworld"
+    assert game.fingerprint == "before-save"
+
+
+def test_boulder_badge_saves_before_journey_complete(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    monkeypatch.delenv("POKEMON_MAX_TURNS", raising=False)
+    monkeypatch.delenv("POKEMON_STALL_TURNS", raising=False)
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+
+    class _Journey:
+        def __init__(self) -> None:
+            self.complete = False
+            self.state = SimpleNamespace(reached=[])
+            self.config = SimpleNamespace(budget_usd=999.0)
+            self.milestones: list = []
+
+        def current_milestone(self):
+            if self.complete:
+                return None
+            return type("M", (), {"label": "Beat Brock — Boulder Badge", "key": "boulder-badge"})()
+
+        def observe(self, status, _cost):
+            if "Boulder" in (status.get("badges") or []):
+                self.complete = True
+                self.state.reached = ["boulder-badge"]
+            return {"rolled_back": False, "over_budget": False}
+
+    journey = _Journey()
+    agent._meta = journey  # type: ignore[assignment]
+    # Baseline badges as they would be after earlier overworld turns.
+    agent._last_save_badges = ()
+    agent._last_save_map_id = 12
+    agent._ingame_save_clock = 100.0
+
+    def award_boulder() -> bool:
+        game.badges = ["Boulder"]
+        game.dialogue = True
+        return True
+
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent, "_play_one_turn", side_effect=award_boulder), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0):
+        agent.run()
+
+    assert journey.complete is True
+    assert "A" in game.presses
+    assert "START" in game.presses
+    assert game.fingerprint == "after-save"
+    assert game.phase == "overworld"
 

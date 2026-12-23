@@ -5,7 +5,7 @@
 ### Added
 - `harness/examples/gym_agent.py` — deterministic Gen 1 START→SAVE between turns while a matching `POKEMON_SAV_PATH` is loaded. Interval `POKEMON_INGAME_SAVE_INTERVAL_SEC` defaults to 1800s (`0` disables). Also saves after a new badge or a map change into a Pokécenter. Safe-gate uses pret labels (`wIsInBattle`, `wJoyIgnore`, `wStatusFlags3/4/5/6/7`, `wWalkCounter`, `wFontLoaded`, `hWY`, warp/door bits). START menu SAVE is found from `wCurrentMenuItem` and `wMaxMenuItem` (6 without the Pokédex, 7 with it). YES is confirmed from the two-option cursor. SRAM fingerprint change verifies the write; failures back out with B. Observations tell the model saving is automatic.
 - `env/symbols.py`, `env/runtime.py`, `env/emulator.py` — expose the save-gate RAM labels and a Gen 1 SRAM checksum/fingerprint on `/api/state` so the agent can verify a write without dumping cartridge RAM.
-- `tests/test_gym_agent.py` — safe-gating, both START menu layouts, YES confirm, SRAM verification, B back-out, 1800s default interval, disable at 0, and skip without a matching save.
+- `tests/test_gym_agent.py` — safe-gating, both START menu layouts, YES confirm, SRAM verification, B back-out, 1800s default interval, disable at 0, skip without a matching save, skip when cartridge SRAM is invalid, and a Boulder Badge save before journey completion.
 - `deploy/chonk.env.example`, `docs/streaming.md`, `README.md` — document `POKEMON_INGAME_SAVE_INTERVAL_SEC`.
 - `env/emulator.py` — on boot, load `POKEMON_SAV_WRITEBACK_PATH` (default `<sav>.live`) when it is a newer valid Gen 1 save (32 KiB, main checksum at `0x3523`); otherwise load `POKEMON_SAV_PATH`. Cartridge RAM is written back atomically (temp file, `fsync`, rename, mode `0600`) every `POKEMON_SAV_WRITEBACK_INTERVAL_SEC` seconds (default 60) and on emulator stop. Unchanged RAM is not rewritten. The source `.sav` is never written.
 - `env/app.py` — FastAPI shutdown stops the active emulator session so a clean process exit persists SRAM.
@@ -18,6 +18,7 @@
 - `deploy/chonk.env.example`, `deploy/README.md`, `deploy/chonk-harness-start.sh` — set `POKEMON_SAV_PATH` to the host `pokeblue.sav`. If the env file omits it and `~/chonk/roms/pokeblue.sav` exists, the start script uses that file.
 
 ### Fixed
+- `harness/examples/gym_agent.py` — skip START→SAVE when cartridge SRAM is not a valid Gen 1 save, so a blank shared checkpoint cannot be written over a live battery file. Badge and Pokécenter saves also run after the turn and again before journey completion, so Boulder is written even when that fight ends the run.
 - Battery saves named `.sav` never reached cartridge RAM. `PyBoyEmulator` constructed PyBoy without `ram_file`, and PyBoy 2.7 only auto-loads `<rom>.ram` (`pokeblue.gb.ram`), not `pokeblue.sav`. A later `/api/load-state` also replaces cartridge RAM, so a startup savestate could hide CONTINUE even after SRAM was present.
 
 ### Changed

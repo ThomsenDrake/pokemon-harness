@@ -84,6 +84,7 @@ INGAME_SAVE_WRITE_WAIT_FRAMES = 240
 MAX_INGAME_SAVE_MENU_STEPS = 10
 MAX_INGAME_SAVE_BACKOUT_PRESSES = 12
 MAX_INGAME_SAVE_POLLS = 8
+MAX_INGAME_SAVE_FLUSH_ROUNDS = 8
 # pret DrawStartMenu: first item at (11,2). wMaxMenuItem is 6 without the
 # Pokédex and 7 with it; SAVE sits at cursor 3 or 4 respectively.
 START_MENU_TOP_X = 0x0B
@@ -1029,10 +1030,15 @@ class GymAgent(PokemonAgent):
             # rollback restores backwards (meta.serialize carries `turns`), so a model
             # that keeps rolling back would otherwise never hit either cap.
             if self._max_turns and self._turn_counter >= self._max_turns:
+                self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "max_turns_reached", "turns": self._turn_counter})
                 return
             milestone = self._meta.current_milestone()
             if milestone is None:
+                # Boulder is the last milestone, so the awarding turn never
+                # reaches another start-of-turn save. Flush leftover dialogue
+                # and write the badge before the run exits.
+                self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "all_milestones_complete"})
                 return
             # Stall abort: reset the clock whenever a new milestone lands; bail if it's
@@ -1042,6 +1048,7 @@ class GymAgent(PokemonAgent):
                 self._last_ms_count = reached
                 self._stall_base_turn = self._turn_counter
             elif self._stall_turns and (self._turn_counter - self._stall_base_turn) >= self._stall_turns:
+                self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {
                     "status": "stalled",
                     "turns_since_milestone": self._turn_counter - self._stall_base_turn,
@@ -1058,6 +1065,9 @@ class GymAgent(PokemonAgent):
 
                 try:
                     counted_turn = self._play_one_turn()
+                    # Catch a badge or Pokécenter entered during this turn.
+                    # Start-of-turn save cannot see progress the model just made.
+                    self._autoplay_ingame_save()
                     # Meta supervision: milestones, rollback, budget.
                     if counted_turn:
                         verdict = self._meta.observe(self._status(), self._run_cost)
@@ -1071,6 +1081,7 @@ class GymAgent(PokemonAgent):
                         self._client.set_speed(restore_speed)
 
                 if verdict["over_budget"]:
+                    self._flush_ingame_save_before_exit()
                     self.emit("budget_exceeded", {
                         "run_cost_usd": self._run_cost,
                         "limit_usd": self._meta.config.budget_usd,
@@ -1488,6 +1499,16 @@ class GymAgent(PokemonAgent):
         state = self.state()
         if not self._battery_save_for_run(state) or not self._gen1_rom_loaded(state):
             return False
+        # A shared checkpoint can restore blank cartridge RAM. Saving then would
+        # make SRAM valid and let writeback replace the live battery file.
+        if not self._sram_valid(state):
+            if not self._unsafe_save_logged:
+                self.emit(
+                    "lifecycle",
+                    {"status": "ingame_save", "result": "skipped", "reason": "sram_invalid"},
+                )
+                self._unsafe_save_logged = True
+            return False
         status = state.get("status") or {}
         self._update_ingame_save_triggers(status)
         now = time.monotonic()
@@ -1513,6 +1534,27 @@ class GymAgent(PokemonAgent):
         self._ingame_save_clock = time.monotonic()
         self._pending_event_save = False
         return result == "saved"
+
+    def _flush_ingame_save_before_exit(self) -> None:
+        """Finish a pending badge/center save after the last model turn.
+
+        Journey completion, the turn cap, a stall, and the budget stop all
+        return without another `_play_one_turn`. Leftover reward dialogue is
+        flushed with the same A-tap cutscene helper, then START→SAVE runs if
+        the overworld is safe.
+        """
+        if self._ingame_save_interval_sec() <= 0 or not self._battery_save_configured():
+            return
+        for _ in range(MAX_INGAME_SAVE_FLUSH_ROUNDS):
+            if self.should_stop():
+                return
+            self._autoplay_cutscene()
+            if self._autoplay_ingame_save():
+                return
+            safe, _reason = self._safe_to_ingame_save(self.state())
+            if safe and not self._pending_event_save:
+                return
+            self.sequence([{"type": "wait", "frames": INGAME_SAVE_MENU_SETTLE_FRAMES}])
 
     def _autoplay_cutscene(self) -> int:
         """Advance scripted scenes without spending LLM calls.
