@@ -1,34 +1,29 @@
 """Optional wall-clock media sinks for live A/V pipelines.
 
-When ``POKEMON_FRAME_SINK`` and/or ``POKEMON_AUDIO_SINK`` is set, a background
-thread emits at a fixed wall-clock rate (default ~59.73 Hz). Video **holds the
-last RGB24 frame** while the emulator is idle; audio **emits silence** in those
-periods. A fractional sample accumulator keeps PCM aligned with the video cadence
-over long runs. The emulator only updates in-memory buffers on ``tick()``; it
-never blocks on I/O.
-
-If no FIFO reader is connected yet, output is skipped (lazy open). The sink
-thread may block on ``write()`` when ffmpeg is slow; the emulator never waits on
-I/O. Each video frame and each audio period is written atomically (dropped if
-the pipe returns ``EAGAIN`` before completion).
+One **clock thread** defines the shared timeline (~59.73 Hz): each period emits one
+whole RGB24 frame (hold-last while idle) and one whole signed-8 stereo PCM chunk
+(silence while idle). **Per-output writer threads** own transport: nonblocking FIFO
+open (``ENXIO`` = no reader yet), blocking completion of each packet without tearing,
+``EPIPE`` closes and lazy-reopens. The emulator only updates in-memory buffers; it
+never waits on I/O.
 """
 from __future__ import annotations
 
 import errno
+import fcntl
 import os
+import queue
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
 
 
 GB_CGB_FPS = 59.727500569606
-
-
 DEFAULT_SAMPLE_RATE = 48_000
-# Cap queued PCM (~2 s stereo s8) so a fast max-speed burst cannot grow without bound.
+# Cap queued PCM from emulation (~2 s stereo s8).
 _MAX_PENDING_PCM_BYTES = DEFAULT_SAMPLE_RATE * 2 * 2 * 2
+_WRITER_QUEUE_DEPTH = 2
 
 
 @dataclass(frozen=True)
@@ -56,8 +51,188 @@ def frame_sink_config_from_env() -> FrameSinkConfig | None:
     )
 
 
+class _PacketWriter:
+    """Writes whole packets to a file or FIFO on a dedicated thread."""
+
+    def __init__(self, path: Path, *, is_fifo: bool, name: str) -> None:
+        self._path = path
+        self._is_fifo = is_fifo
+        self._name = name
+        self._stop = threading.Event()
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=_WRITER_QUEUE_DEPTH)
+        self._thread: threading.Thread | None = None
+        self._fd: int | None = None
+        self._file = None
+        self._inflight: tuple[memoryview, int] | None = None
+        self.packets_written = 0
+        self.packets_dropped = 0
+        self.bytes_written = 0
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        if not self._is_fifo:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread = threading.Thread(target=self._run, name=f"sink-{self._name}", daemon=True)
+        self._thread.start()
+
+    def submit(self, packet: bytes) -> None:
+        if not packet:
+            return
+        try:
+            self._queue.put_nowait(packet)
+            return
+        except queue.Full:
+            pass
+        try:
+            self._queue.get_nowait()
+            self.packets_dropped += 1
+        except queue.Empty:
+            pass
+        try:
+            self._queue.put_nowait(packet)
+        except queue.Full:
+            self.packets_dropped += 1
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._close_transport()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def _close_transport(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        if self._file is not None:
+            try:
+                self._file.close()
+            except OSError:
+                pass
+            self._file = None
+
+    def _try_open_fifo(self) -> bool:
+        if self._fd is not None:
+            return True
+        try:
+            fd = os.open(self._path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in (errno.ENXIO, errno.ENOENT, errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            raise
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+        self._fd = fd
+        return True
+
+    def _ensure_file_open(self) -> bool:
+        if self._file is not None:
+            return True
+        self._file = self._path.open("wb", buffering=0)
+        return True
+
+    def _write_all_fd(self, data: memoryview, offset: int) -> tuple[int, bool]:
+        """Returns (new_offset, transport_ok). transport_ok False => EPIPE, reopen."""
+        assert self._fd is not None
+        while offset < len(data):
+            if self._stop.is_set():
+                return offset, True
+            try:
+                wrote = os.write(self._fd, data[offset:])
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    time.sleep(0.002)
+                    continue
+                if exc.errno == errno.EPIPE:
+                    self._close_transport()
+                    return offset, False
+                raise
+            if wrote <= 0:
+                self._close_transport()
+                return offset, False
+            offset += wrote
+        return offset, True
+
+    def _write_all_file(self, data: memoryview, offset: int) -> tuple[int, bool]:
+        assert self._file is not None
+        fd = self._file.fileno()
+        while offset < len(data):
+            if self._stop.is_set():
+                return offset, True
+            try:
+                wrote = os.write(fd, data[offset:])
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                if exc.errno == errno.EPIPE:
+                    self._close_transport()
+                    return offset, False
+                raise
+            if wrote <= 0:
+                return offset, False
+            offset += wrote
+        return offset, True
+
+    def _flush_inflight(self) -> bool:
+        if self._inflight is None:
+            return True
+        data, offset = self._inflight
+        if self._is_fifo:
+            if not self._try_open_fifo():
+                return True
+            offset, ok = self._write_all_fd(data, offset)
+        else:
+            if not self._ensure_file_open():
+                return False
+            offset, ok = self._write_all_file(data, offset)
+        if offset >= len(data):
+            self.packets_written += 1
+            self.bytes_written += len(data)
+            self._inflight = None
+            return ok
+        self._inflight = (data, offset)
+        return ok
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if self._inflight is not None:
+                if not self._flush_inflight():
+                    time.sleep(0.01)
+                continue
+            try:
+                packet = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if packet is None:
+                break
+            self._inflight = (memoryview(packet), 0)
+            while self._inflight is not None and not self._stop.is_set():
+                if not self._flush_inflight():
+                    time.sleep(0.01)
+        while self._inflight is not None and not self._stop.is_set():
+            if not self._flush_inflight():
+                break
+
+
 class FrameSink:
-    """Wall-clock emitter for optional RGB24 video and/or signed 8-bit stereo PCM."""
+    """Wall-clock emitter for optional RGB24 video and/or signed-8 stereo PCM."""
 
     def __init__(self, config: FrameSinkConfig) -> None:
         self._config = config
@@ -70,10 +245,16 @@ class FrameSink:
         self._silence_chunk = b""
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._sink: BinaryIO | None = None
-        self._fifo_lazy = False
-        self._audio_sink: BinaryIO | None = None
-        self._audio_fifo_lazy = False
+        self._video_writer: _PacketWriter | None = None
+        self._audio_writer: _PacketWriter | None = None
+        if config.path is not None:
+            self._video_writer = _PacketWriter(config.path, is_fifo=_is_fifo(config.path), name="video")
+        if config.audio_path is not None:
+            self._audio_writer = _PacketWriter(
+                config.audio_path,
+                is_fifo=_is_fifo(config.audio_path),
+                name="audio",
+            )
         self.frames_submitted = 0
         self.frames_emitted = 0
         self.frames_dropped = 0
@@ -88,11 +269,11 @@ class FrameSink:
     def start(self) -> None:
         if self._thread is not None:
             return
-        if self._config.path is not None:
-            self._open_video_sink()
-        if self._config.audio_path is not None:
-            self._open_audio_sink()
-        self._thread = threading.Thread(target=self._run, name="frame-sink", daemon=True)
+        if self._video_writer is not None:
+            self._video_writer.start()
+        if self._audio_writer is not None:
+            self._audio_writer.start()
+        self._thread = threading.Thread(target=self._run, name="frame-sink-clock", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -100,16 +281,10 @@ class FrameSink:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
-        for attr, clear_fd in (("_sink", "_sink_fd"), ("_audio_sink", "_audio_sink_fd")):
-            sink = getattr(self, attr, None)
-            if sink is not None:
-                try:
-                    sink.close()
-                except OSError:
-                    pass
-                setattr(self, attr, None)
-            if hasattr(self, clear_fd):
-                delattr(self, clear_fd)
+        if self._video_writer is not None:
+            self._video_writer.stop()
+        if self._audio_writer is not None:
+            self._audio_writer.stop()
 
     def submit_rgb24(self, data: bytes) -> None:
         if self._config.path is None:
@@ -123,7 +298,6 @@ class FrameSink:
             self.frames_submitted += 1
 
     def submit_pcm_s8(self, data: bytes) -> None:
-        """Append interleaved stereo signed-8 PCM from one emulated frame."""
         if self._config.audio_path is None or not data:
             return
         with self._lock:
@@ -134,86 +308,6 @@ class FrameSink:
             if overflow > 0:
                 del self._pending_pcm[:overflow]
                 self.pcm_dropped_bytes += overflow
-
-    def _open_video_sink(self) -> None:
-        path = self._config.path
-        assert path is not None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if _is_fifo(path):
-            self._fifo_lazy = True
-            self._sink = None
-        else:
-            self._sink = path.open("wb", buffering=0)
-
-    def _open_audio_sink(self) -> None:
-        path = self._config.audio_path
-        assert path is not None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if _is_fifo(path):
-            self._audio_fifo_lazy = True
-            self._audio_sink = None
-        else:
-            self._audio_sink = path.open("wb", buffering=0)
-
-    def _ensure_fifo_open(self, *, video: bool) -> bool:
-        if video:
-            if not self._fifo_lazy or self._sink is not None:
-                return self._sink is not None
-            path = self._config.path
-            fd_attr = "_sink_fd"
-            sink_attr = "_sink"
-            lazy = self._fifo_lazy
-        else:
-            if not self._audio_fifo_lazy or self._audio_sink is not None:
-                return self._audio_sink is not None
-            path = self._config.audio_path
-            fd_attr = "_audio_sink_fd"
-            sink_attr = "_audio_sink"
-            lazy = self._audio_fifo_lazy
-        assert path is not None
-        if not lazy:
-            return getattr(self, sink_attr) is not None
-        try:
-            fd = os.open(path, os.O_WRONLY)
-        except OSError as exc:
-            if exc.errno == errno.ENXIO:
-                return False
-            raise
-        setattr(self, fd_attr, fd)
-        setattr(self, sink_attr, os.fdopen(fd, "wb", buffering=0))
-        return True
-
-    def _write_blob(self, data: bytes, *, video: bool) -> bool:
-        if video:
-            if self._fifo_lazy and not self._ensure_fifo_open(video=True):
-                return False
-            sink = self._sink
-            fd = getattr(self, "_sink_fd", None)
-        else:
-            if self._audio_fifo_lazy and not self._ensure_fifo_open(video=False):
-                return False
-            sink = self._audio_sink
-            fd = getattr(self, "_audio_sink_fd", None)
-        if sink is None:
-            return False
-        if fd is None:
-            try:
-                sink.write(data)
-                return True
-            except OSError:
-                return False
-        offset = 0
-        while offset < len(data):
-            try:
-                wrote = os.write(fd, data[offset:])
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    return False
-                raise
-            if wrote == 0:
-                return False
-            offset += wrote
-        return True
 
     def _pcm_bytes_for_tick(self) -> int:
         self._audio_sample_accum += self._config.sample_rate / self._config.fps
@@ -250,21 +344,28 @@ class FrameSink:
                 time.sleep(min(next_at - now, interval))
                 continue
             next_at += interval
-            if self._config.path is not None:
+            if self._video_writer is not None:
                 with self._lock:
                     frame = self._latest
                 if frame is not None and self._frame_size != 0:
-                    if not self._write_blob(frame, video=True):
-                        self.frames_dropped += 1
-                    else:
-                        self.frames_emitted += 1
-            if self._config.audio_path is not None:
+                    dropped_before = self._video_writer.packets_dropped
+                    self._video_writer.submit(frame)
+                    if self._video_writer.packets_dropped > dropped_before:
+                        self.frames_dropped += self._video_writer.packets_dropped - dropped_before
+                    self.frames_emitted = self._video_writer.packets_written
+            if self._audio_writer is not None:
                 pcm_n = self._pcm_bytes_for_tick()
                 pcm = self._take_pcm_emit_buffer(pcm_n)
-                if not self._write_blob(pcm, video=False):
-                    self.pcm_dropped_bytes += len(pcm)
-                else:
-                    self.pcm_emitted_bytes += len(pcm)
+                self._audio_writer.submit(pcm)
+                self.pcm_emitted_bytes += len(pcm)
+
+    @property
+    def video_writer(self) -> _PacketWriter | None:
+        return self._video_writer
+
+    @property
+    def audio_writer(self) -> _PacketWriter | None:
+        return self._audio_writer
 
 
 def _is_fifo(path: Path) -> bool:

@@ -77,8 +77,12 @@ def test_frame_sink_audio_drains_pcm_per_tick(tmp_path: Path) -> None:
         time.sleep(0.25)
     finally:
         sink.stop()
-    assert sink.pcm_emitted_bytes > 0
-    assert out.stat().st_size == sink.pcm_emitted_bytes
+    assert sink.audio_writer is not None
+    deadline = time.monotonic() + 2.0
+    while sink.audio_writer.bytes_written == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sink.audio_writer.bytes_written > 0
+    assert out.stat().st_size == sink.audio_writer.bytes_written
 
 
 def test_create_emulator_wraps_when_audio_env_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

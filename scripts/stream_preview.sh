@@ -35,7 +35,9 @@ fi
 
 if [[ -n "$AUDIO_SINK" ]]; then
   exec ffmpeg -hide_banner -loglevel warning -y \
+    -thread_queue_size 512 \
     "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
+    -thread_queue_size 512 \
     "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
     "${FFMPEG_VF[@]}" -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p \
     -c:a aac -b:a 128k -shortest \

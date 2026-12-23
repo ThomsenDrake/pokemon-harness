@@ -11,7 +11,7 @@ export POKEMON_FRAME_SINK_FPS=59.73                # default: Game Boy ~59.73 Hz
 export POKEMON_AUDIO_SAMPLE_RATE=48000             # PyBoy default
 ```
 
-The backend wraps the emulator in `FrameSinkEmulator` when either variable is set. One background thread emits at a fixed wall-clock rate. The emulator only pushes the latest framebuffer and PCM chunks on each `tick()`; it never blocks on I/O. If no FIFO reader is attached yet, output is skipped. While the agent is thinking and the emulator is idle, video **holds the last frame** and audio **emits silence** at that cadence.
+The backend wraps the emulator in `FrameSinkEmulator` when either variable is set. One **clock thread** emits at a fixed wall-clock rate; separate **writer threads** own each FIFO/file, complete whole packets without tearing, open FIFOs with `O_NONBLOCK` (`ENXIO` = no reader yet), and reopen after `EPIPE`. The emulator only pushes the latest framebuffer and PCM chunks on each `tick()`; it never blocks on I/O. While the agent is thinking and the emulator is idle, video **holds the last frame** and audio **emits silence** at that cadence.
 
 PyBoy 2.x (`sound_emulated=True`, 48 kHz): each `tick()` appends that frame's `sound.ndarray` (signed 8-bit stereo). A fractional sample accumulator matches PCM duration to the video frame rate over long runs; excess PCM from max-speed bursts is dropped from the front of the queue.
 

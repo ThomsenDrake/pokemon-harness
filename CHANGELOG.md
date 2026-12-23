@@ -2,6 +2,9 @@
 
 ## 2026-12-23
 
+### Changed
+- `env/frame_sink.py` — per-FIFO writer threads with whole-packet writes, nonblocking FIFO open, blocking completion without tearing, and independent A/V transport from one wall-clock thread.
+
 ### Added
 - `harness/llm.py` — `mistral` provider preset (`MISTRAL_API_KEY`), `POKEMON_LLM_PROVIDER`, `POKEMON_LLM_MAX_TOKENS`, and `gym_agent_llm_turn_budget()` helpers.
 - `env/frame_sink.py`, `env/frame_sink_emulator.py` — opt-in RGB24 frame sink (`POKEMON_FRAME_SINK`) and signed-8 stereo PCM (`POKEMON_AUDIO_SINK`) on one wall-clock thread (video hold-last-frame, audio silence while idle, bounded PCM drop-on-overflow).
