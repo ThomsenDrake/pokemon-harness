@@ -3,6 +3,18 @@
 ## 2026-12-23
 
 ### Added
+- `env/emulator.py` — optional `POKEMON_SAV_PATH` loads a 32 KiB Gen 1 battery save into cartridge RAM through PyBoy `ram_file` before boot. The source file is read into a buffer and never opened for writing. In-game SRAM is written on stop to `POKEMON_SAV_WRITEBACK_PATH`, default `<sav>.live`.
+- `tests/test_battery_save.py` — a known SRAM blob lands in cartridge RAM, the original `.sav` is unchanged, writeback goes to the live path, a boot savestate replaces cartridge RAM, and startup skips `load_state` while `POKEMON_SAV_PATH` is set.
+- `deploy/chonk.env.example`, `deploy/README.md`, `deploy/chonk-harness-start.sh` — set `POKEMON_SAV_PATH` to the host `pokeblue.sav`. If the env file omits it and `~/chonk/roms/pokeblue.sav` exists, the start script uses that file.
+
+### Fixed
+- Battery saves named `.sav` never reached cartridge RAM. `PyBoyEmulator` constructed PyBoy without `ram_file`, and PyBoy 2.7 only auto-loads `<rom>.ram` (`pokeblue.gb.ram`), not `pokeblue.sav`. A later `/api/load-state` also replaces cartridge RAM, so a startup savestate could hide CONTINUE even after SRAM was present.
+
+### Changed
+- `harness/agent.py`, `deploy/chonk_gym_agent.py` — when `POKEMON_SAV_PATH` is set, Play does not load the startup savestate, because that restore would overwrite the battery save. Reset still starts a new emulator, which reloads the original `.sav`.
+- `README.md`, `docs/architecture.md`, `docs/streaming.md` — document battery-save load, writeback, and savestate interaction.
+
+### Added
 - `deploy/` — systemd units `chonk-harness.service` and `chonk-stream.service`, start scripts, `install.sh`, and README so the harness and RTMP stream run as `dt-admin` on Debian 13, survive reboot, and load `MISTRAL_API_KEY` / `X_RTMP_URL` / `X_STREAM_KEY` from `LoadCredentialEncrypted`. Default `POKEMON_BUDGET_USD=500` lives in non-secret `~/chonk/chonk.env`. <!-- pragma: allowlist secret -->
 
 ### Fixed

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from typing import Protocol
 
@@ -13,6 +14,7 @@ from env.models import Button
 
 SCREEN_WIDTH = 160
 SCREEN_HEIGHT = 144
+GEN1_SRAM_SIZE = 32 * 1024
 
 BUTTON_TO_PYBOY = {
     "A": "a",
@@ -76,16 +78,51 @@ def png_sha256(png: bytes) -> str:
     return hashlib.sha256(png).hexdigest()
 
 
+def sav_paths_from_env() -> tuple[Path, Path] | None:
+    """Return (source sav, writeback path) when POKEMON_SAV_PATH is set."""
+    raw = os.environ.get("POKEMON_SAV_PATH", "").strip()
+    if not raw:
+        return None
+    source = Path(raw)
+    writeback_raw = os.environ.get("POKEMON_SAV_WRITEBACK_PATH", "").strip()
+    writeback = Path(writeback_raw) if writeback_raw else Path(str(source) + ".live")
+    return source, writeback
+
+
+def load_sram_bytes(source: Path) -> bytes:
+    if not source.is_file():
+        raise FileNotFoundError(f"POKEMON_SAV_PATH not found: {source}")
+    data = source.read_bytes()
+    if len(data) != GEN1_SRAM_SIZE:
+        raise ValueError(
+            f"POKEMON_SAV_PATH must be a {GEN1_SRAM_SIZE}-byte Gen 1 SRAM dump, "
+            f"got {len(data)} bytes: {source}"
+        )
+    return data
+
+
 class PyBoyEmulator:
     def __init__(self, rom_path: Path, sym_path: Path | None = None):
         from pyboy import PyBoy
 
-        self.pyboy = PyBoy(
-            str(rom_path),
-            window="null",
-            log_level="ERROR",
-            sound_emulated=True,
-        )
+        self._sav_writeback: Path | None = None
+        pyboy_kwargs: dict[str, object] = {
+            "window": "null",
+            "log_level": "ERROR",
+            "sound_emulated": True,
+        }
+        sav_paths = sav_paths_from_env()
+        if sav_paths is not None:
+            source, writeback = sav_paths
+            if writeback.resolve() == source.resolve():
+                raise ValueError(
+                    "POKEMON_SAV_WRITEBACK_PATH must not be the same file as POKEMON_SAV_PATH"
+                )
+            # Copy into a buffer so PyBoy never opens the original save for writing.
+            pyboy_kwargs["ram_file"] = io.BytesIO(load_sram_bytes(source))
+            self._sav_writeback = writeback
+
+        self.pyboy = PyBoy(str(rom_path), **pyboy_kwargs)
         if hasattr(self.pyboy, "set_emulation_speed"):
             self.pyboy.set_emulation_speed(0)
         self.frame = 0
@@ -134,6 +171,11 @@ class PyBoyEmulator:
         return int(self.pyboy.memory[address])
 
     def stop(self) -> None:
+        if self._sav_writeback is not None:
+            self._sav_writeback.parent.mkdir(parents=True, exist_ok=True)
+            with self._sav_writeback.open("wb") as handle:
+                self.pyboy.stop(save=True, ram_file=handle)
+            return
         self.pyboy.stop(save=False)
 
 

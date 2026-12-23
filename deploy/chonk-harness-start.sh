@@ -51,6 +51,16 @@ export POKEMON_FRAME_SINK="${POKEMON_FRAME_SINK:-$RUNTIME_DIR/pokemon.rgb.fifo}"
 export POKEMON_AUDIO_SINK="${POKEMON_AUDIO_SINK:-$RUNTIME_DIR/pokemon.pcm.fifo}"
 export POKEMON_STREAM_STATUS_PATH="${POKEMON_STREAM_STATUS_PATH:-$RUNTIME_DIR/status.json}"
 export POKEMON_LOAD_STATE="${POKEMON_LOAD_STATE:-}"
+if [[ -z "${POKEMON_SAV_PATH:-}" && -f "$CHONK_HOME/roms/pokeblue.sav" ]]; then
+  POKEMON_SAV_PATH="$CHONK_HOME/roms/pokeblue.sav"
+fi
+export POKEMON_SAV_PATH="${POKEMON_SAV_PATH:-}"
+export POKEMON_SAV_WRITEBACK_PATH="${POKEMON_SAV_WRITEBACK_PATH:-}"
+
+if [[ -n "$POKEMON_SAV_PATH" && ! -f "$POKEMON_SAV_PATH" ]]; then
+  echo "battery save not found: $POKEMON_SAV_PATH" >&2
+  exit 1
+fi
 
 if [[ ! -f "$POKEMON_ROM_PATH" ]]; then
   echo "ROM not found: $POKEMON_ROM_PATH" >&2

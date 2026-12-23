@@ -95,6 +95,8 @@ Schema:
 |---|---|
 | `POKEMON_ROM_PATH` | Absolute path to Drake's retail ROM (not committed) |
 | `POKEMON_SYM_PATH` | Absolute path to the label file (e.g. pret's `pokeblue.sym`) |
+| `POKEMON_SAV_PATH` | Optional 32 KiB Gen 1 battery save loaded into cartridge RAM before boot |
+| `POKEMON_SAV_WRITEBACK_PATH` | Where in-game SRAM is written on emulator stop (default `<sav>.live`) |
 
 pret's `pokeblue.sym` matches ROMs that pass `make compare` in [pret/pokered](https://github.com/pret/pokered) — i.e. the US retail **Pokemon Blue Version 1.0** SHA1:
 

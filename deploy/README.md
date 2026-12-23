@@ -11,7 +11,8 @@ This tree is installed by you on the host. Layout:
 | `/home/dt-admin/chonk/app` | git checkout | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/venv` | `python3 -m venv` + pip | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.gb` | ROM, mode 600 | <!-- pragma: allowlist secret -->
-| `/home/dt-admin/chonk/roms/pokeblue.sav` | battery save next to the ROM | <!-- pragma: allowlist secret -->
+| `/home/dt-admin/chonk/roms/pokeblue.sav` | Gen 1 battery save (`POKEMON_SAV_PATH`) | <!-- pragma: allowlist secret -->
+| `/home/dt-admin/chonk/roms/pokeblue.sav.live` | in-game SRAM writeback; original `.sav` stays unchanged | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.sym` | pret RAM labels (`POKEMON_SYM_PATH`) | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/chonk.env` | non-secret settings, including `POKEMON_BUDGET_USD` | <!-- pragma: allowlist secret -->
 | `/run/chonk/` | runtime FIFOs and overlay status, mode 0700 |
@@ -38,8 +39,24 @@ The matching ROM is US Pokemon Blue, SHA1
 `d7037c83e1ae5b39bde3c30787637ba1d4c48ce2`. Copy your dump to
 `~/chonk/roms/pokeblue.gb` (`chmod 600`). Install never downloads a ROM.
 
-PyBoy loads `pokeblue.sav` from the same directory. Leave `POKEMON_LOAD_STATE`
-empty so the game boots and Continue can use that battery save.
+Set `POKEMON_SAV_PATH=/home/[REDACTED]/chonk/roms/pokeblue.sav` in `chonk.env`. <!-- pragma: allowlist secret -->
+The harness reads that 32 KiB file into cartridge RAM before boot. PyBoy does
+not load a `.sav` beside the ROM: with no `ram_file`, it only auto-loads
+`<rom>.ram` (`pokeblue.gb.ram` here). The backend never passed `ram_file`, so
+`pokeblue.sav` was ignored. A later savestate load also replaces cartridge
+RAM, which hides CONTINUE even if SRAM was present at boot.
+
+The original `.sav` is opened read-only. After the emulator stops, cartridge
+RAM is written to `POKEMON_SAV_WRITEBACK_PATH`, default
+`pokeblue.sav.live` next to the source. Restarting the unit reloads the
+original `.sav`, not the `.live` file.
+
+Leave `POKEMON_LOAD_STATE` empty. A savestate restore (`/api/load-state`,
+including the default `bedroom` checkpoint) replaces cartridge RAM. When
+`POKEMON_SAV_PATH` is set, startup skips that checkpoint so CONTINUE still
+sees the battery save. Reset stops the run; the next Play constructs a new
+emulator and loads `POKEMON_SAV_PATH` again. An explicit later checkpoint
+load still restores that savestate's RAM.
 
 ## One-time credentials
 
@@ -83,7 +100,7 @@ git clone --branch pokemon-harness <repo-url> ~/chonk/app   # or copy an existin
 # ROM (never fetched by install)
 install -d -m 700 ~/chonk/roms
 install -m 600 /path/to/pokeblue.gb ~/chonk/roms/pokeblue.gb
-# optional battery save:
+# battery save used by POKEMON_SAV_PATH:
 # install -m 600 /path/to/pokeblue.sav ~/chonk/roms/pokeblue.sav
 
 # credentials (see above), then:

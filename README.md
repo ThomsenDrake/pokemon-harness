@@ -119,6 +119,8 @@ Built-in presets: `openrouter` (`OPENROUTER_API_KEY`, the default path), `openai
 
 Retail ROM + RAM labels: `POKEMON_ROM_PATH` and `POKEMON_SYM_PATH` (see [docs/streaming.md](docs/streaming.md)). Live raw video sink: `POKEMON_FRAME_SINK` and `scripts/stream_preview.sh`.
 
+Gen 1 battery save: set `POKEMON_SAV_PATH` to a 32 KiB `.sav`. The emulator loads it into cartridge RAM before boot so the main menu can show CONTINUE. The source file is left unchanged; in-game SRAM is written to `POKEMON_SAV_WRITEBACK_PATH` (default `<sav>.live`). Loading a savestate replaces cartridge RAM, so a startup checkpoint is skipped while `POKEMON_SAV_PATH` is set. Reset starts a new emulator and reloads the original `.sav`.
+
 Debian 13 host install (systemd units, credentials, reboot survival): [deploy/README.md](deploy/README.md).
 
 ## Pokemon Fire Red (optional)

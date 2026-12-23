@@ -17,6 +17,7 @@ Generated ROMs, save states, traces, and cloned upstream source are local-only a
 - `runs/<run_id>/frames/<frame>.png` stores deduplicated thumbnails used by the trace UI and frame scrubber.
 - `states/<run_id>/<name>.state` stores run-local checkpoints; matching `<name>.agent.json` sidecars store agent history when supplied.
 - `states/shared/bedroom.state` is the default shared starting point created by `scripts/setup.sh`.
+- `POKEMON_SAV_PATH` loads a 32 KiB Gen 1 battery save into cartridge RAM at emulator start. Savestate loads replace that RAM; startup skips the checkpoint while the env var is set. Writeback goes to `POKEMON_SAV_WRITEBACK_PATH` or `<sav>.live`.
 
 ## API Shape
 
