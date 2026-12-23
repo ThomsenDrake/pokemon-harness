@@ -62,3 +62,23 @@ export POKEMON_LLM_MAX_TOKENS=512                 # default cap per completion
 ```
 
 Gym agent turn budget (see `harness.llm.gym_agent_llm_turn_budget()`): up to 10 history turns (text), **one PNG screenshot** per turn, tools attached, `max_tokens` default 512, `reasoning.effort=low` when supported.
+
+## Headless gym agent (systemd / Chonk)
+
+The UI sends `POST /api/harness/{id}/play`; the agent process is `python -m harness.examples.gym_agent` (see `agents.yaml`). With `POKEMON_ROM_PATH` set, **omit** `rom` on play so the backend uses the configured ROM even when other ROMs exist under `roms/`.
+
+```bash
+# Example unit `ExecStart` + one-shot play (backend already on :8000):
+export POKEMON_ROM_PATH=/path/to/pokeblue.gbc
+export POKEMON_SYM_PATH=/path/to/pokeblue.sym
+export POKEMON_LLM_PROVIDER=mistral
+export MISTRAL_API_KEY=...
+export POKEMON_AGENT_MODEL=<mistral-model-id>
+
+python -m harness.examples.gym_agent
+# After the agent registers, trigger play (no ROM in body → configured default):
+curl -s -X POST "http://127.0.0.1:8000/api/harness/${HARNESS_ID}/play" \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+To pin the configured ROM explicitly from the launcher API, pass `"rom": "@configured"`.

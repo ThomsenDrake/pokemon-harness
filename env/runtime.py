@@ -23,7 +23,15 @@ from env.models import (
     StartRunRequest,
     StepRequest,
 )
-from env.paths import ROMS_DIR, RUNS_DIR, STATES_DIR, default_rom_path, resolve_sym_path
+from env.paths import (
+    ROMS_DIR,
+    RUNS_DIR,
+    STATES_DIR,
+    infer_rom_selection,
+    resolve_rom_for_resume,
+    resolve_rom_path,
+    resolve_sym_path,
+)
 from env.symbols import SymbolMap, parse_sym_file, read_pokemon_labels
 from env.trace import TraceStore, ensure_safe_name, now_iso
 
@@ -302,7 +310,7 @@ class RuntimeManager:
         if self.session is not None:
             await self.stop_run()
 
-        rom_path = Path(request.rom_path) if request.rom_path else default_rom_path()
+        rom_path = resolve_rom_path(request.rom_path)
         if rom_path is None or not rom_path.exists():
             raise HTTPException(
                 status_code=400,
@@ -324,7 +332,13 @@ class RuntimeManager:
         )
         self.session = session
         session.playback_task = asyncio.create_task(self._playback_loop(session))
-        self._write_meta(session, agent_info=agent_info, start_state=request.start_state)
+        rom_selection = request.rom_path or infer_rom_selection(rom_path)
+        self._write_meta(
+            session,
+            agent_info=agent_info,
+            start_state=request.start_state,
+            rom_selection=rom_selection,
+        )
         await session.emit_env("run_started", {"rom": session.rom_metadata})
         return session.state_payload()
 
@@ -401,12 +415,23 @@ class RuntimeManager:
             await self.stop_run()
 
         rom_meta = source_meta.get("rom") or {}
-        rom_filename = rom_meta.get("filename") if isinstance(rom_meta, dict) else None
-        rom_path = (default_rom_path() if not rom_filename else ROMS_DIR / rom_filename)
-        if rom_path is None or not rom_path.exists():
-            rom_path = default_rom_path()
+        if not isinstance(rom_meta, dict):
+            rom_meta = {}
+        rom_path = resolve_rom_for_resume(
+            selection=rom_meta.get("selection"),
+            path=rom_meta.get("path"),
+            sha1=rom_meta.get("sha1"),
+            filename=rom_meta.get("filename"),
+        )
         if rom_path is None or not rom_path.exists():
             raise HTTPException(status_code=400, detail="No ROM available to resume run.")
+        recorded_sha = rom_meta.get("sha1")
+        if isinstance(recorded_sha, str) and recorded_sha:
+            if file_sha1(rom_path) != recorded_sha:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Resolved ROM does not match the run's recorded checksum.",
+                )
         sym_path = resolve_sym_path(rom_path, None)
         self.trace_store.reset_run(new_run_id)
         symbols = parse_sym_file(sym_path)
@@ -428,7 +453,12 @@ class RuntimeManager:
             state_payload = session.state_payload()
 
         # Write new run meta with parent linking.
-        self._write_meta(session, agent_info=agent_info, start_state=None)
+        self._write_meta(
+            session,
+            agent_info=agent_info,
+            start_state=None,
+            rom_selection=rom_meta.get("selection"),
+        )
         self._patch_meta(
             new_run_id,
             {
@@ -817,6 +847,7 @@ class RuntimeManager:
         *,
         agent_info: dict[str, Any] | None = None,
         start_state: str | None = None,
+        rom_selection: str | None = None,
     ) -> None:
         rom = session.rom_metadata
         meta: dict[str, Any] = {
@@ -830,6 +861,8 @@ class RuntimeManager:
                 "filename": rom.get("filename"),
                 "sha1": rom.get("sha1"),
                 "title": rom.get("title"),
+                "path": rom.get("path"),
+                "selection": rom_selection,
             },
             "start_state": start_state,
             "last_turn_summary": None,

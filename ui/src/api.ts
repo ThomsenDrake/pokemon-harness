@@ -161,11 +161,13 @@ export function playHarness(id: string, rom?: string | null): Promise<{ ok: bool
 }
 
 export interface RomInfo {
+  id: string;
   filename: string;
   title: string | null;
   sha1: string;
   kind: "gb" | "gba";
   default: boolean;
+  configured?: boolean;
 }
 
 export function listRoms(): Promise<RomInfo[]> {

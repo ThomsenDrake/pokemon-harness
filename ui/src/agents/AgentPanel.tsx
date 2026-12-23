@@ -138,8 +138,9 @@ export function AgentPanel({
           aria-label="Game ROM"
         >
           {roms.map((rom) => (
-            <option key={rom.filename} value={rom.filename}>
+            <option key={rom.id} value={rom.id}>
               {rom.title ?? rom.filename}
+              {rom.configured ? " (configured)" : ""}
             </option>
           ))}
         </select>

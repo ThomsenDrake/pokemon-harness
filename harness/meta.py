@@ -250,17 +250,40 @@ FRLG_MILESTONES: list[Milestone] = [
 ]
 
 
+def default_escalation_model(overworld_model: str) -> str:
+    """OpenRouter keeps a stronger fallback; other providers stay on the start model."""
+    explicit = os.environ.get("POKEMON_ESCALATION_MODEL", "").strip()
+    if explicit:
+        return explicit
+    # Lazy import: meta is imported early from agents; llm reads env at call time.
+    from harness.llm import llm_provider_name_from_env
+
+    if llm_provider_name_from_env() == "openrouter":
+        return "openai/gpt-5-mini"
+    return overworld_model
+
+
 @dataclass
 class MetaConfig:
     budget_usd: float = 3.0
-    overworld_model: str = os.environ.get("POKEMON_AGENT_MODEL") or "openai/gpt-5-nano"
-    escalation_model: str = os.environ.get("POKEMON_ESCALATION_MODEL") or "openai/gpt-5-mini"
+    overworld_model: str = field(
+        default_factory=lambda: os.environ.get("POKEMON_AGENT_MODEL") or "openai/gpt-5-nano"
+    )
+    escalation_model: str | None = None
     # Turns on the same map with no milestone before escalating the model.
     escalate_after_turns: int = 30
     # Turns of no progress before rolling back to the last checkpoint.
     rollback_after_turns: int = 70
     max_rollbacks_per_milestone: int = 2
     auto_rollback: bool = True
+
+    def __post_init__(self) -> None:
+        if self.escalation_model is None:
+            object.__setattr__(
+                self,
+                "escalation_model",
+                default_escalation_model(self.overworld_model),
+            )
 
 
 @dataclass
