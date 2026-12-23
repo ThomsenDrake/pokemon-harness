@@ -20,6 +20,8 @@ RTMP_VIDEO_BITRATE = "4000k"
 RTMP_VIDEO_BUFSIZE = "8000k"
 RTMP_AUDIO_BITRATE = "128k"
 RTMP_AUDIO_RATE = "48000"
+# Bound RTMP/RTMPS socket IO so a stalled ingest handshake becomes a failed attempt.
+RTMP_IO_TIMEOUT_US = 8_000_000
 REDACTED = "[redacted]"
 
 
@@ -44,6 +46,14 @@ def require_rtmp_env(
 
 def join_rtmp_url(url: str, key: str) -> str:
     return f"{url.rstrip('/')}/{key}"
+
+
+def publish_protocol_args(url: str) -> list[str]:
+    """FFmpeg protocol flags. Keep these off the URL so the join stays url/key."""
+    args = ["-rw_timeout", str(RTMP_IO_TIMEOUT_US)]
+    if url.lower().startswith("rtmps://"):
+        args.extend(["-tls_verify", "1"])
+    return args
 
 
 def secret_values(url: str, key: str) -> tuple[str, ...]:
@@ -111,8 +121,13 @@ def rtmp_output_args(*, with_audio: bool) -> list[str]:
     return args
 
 
-def redacted_publish_args(*, with_audio: bool) -> list[str]:
-    return [*rtmp_output_args(with_audio=with_audio), f"{REDACTED}/{REDACTED}"]
+def redacted_publish_args(*, with_audio: bool, url: str | None = None) -> list[str]:
+    raw_url = os.environ.get("X_RTMP_URL", "") if url is None else url
+    return [
+        *rtmp_output_args(with_audio=with_audio),
+        *publish_protocol_args(raw_url),
+        f"{REDACTED}/{REDACTED}",
+    ]
 
 
 class _StreamRedactor:
@@ -153,7 +168,10 @@ def run_ffmpeg(ffmpeg_argv: Sequence[str], *, url: str, key: str, with_audio: bo
     if not ffmpeg_argv:
         raise SystemExit("ffmpeg arguments are required")
     publish = join_rtmp_url(url, key)
-    cmd = [*ffmpeg_argv, *rtmp_output_args(with_audio=with_audio), publish]
+    cmd = [*ffmpeg_argv, *rtmp_output_args(with_audio=with_audio)]
+    # Protocol options must sit immediately before the output URL.
+    cmd.extend(publish_protocol_args(url))
+    cmd.append(publish)
     redactor = _StreamRedactor(secret_values(url, key))
     proc = subprocess.Popen(
         cmd,
@@ -162,9 +180,18 @@ def run_ffmpeg(ffmpeg_argv: Sequence[str], *, url: str, key: str, with_audio: bo
         stderr=subprocess.PIPE,
     )
 
+    def _stop_ffmpeg() -> None:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1.0)
+
     def _forward(signum: int, _frame: object) -> None:
-        if proc.poll() is None:
-            proc.send_signal(signum)
+        _stop_ffmpeg()
 
     previous_int = signal.signal(signal.SIGINT, _forward)
     previous_term = signal.signal(signal.SIGTERM, _forward)
@@ -187,8 +214,7 @@ def run_ffmpeg(ffmpeg_argv: Sequence[str], *, url: str, key: str, with_audio: bo
         signal.signal(signal.SIGINT, previous_int)
         signal.signal(signal.SIGTERM, previous_term)
         if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            _stop_ffmpeg()
 
 
 def main(argv: list[str] | None = None) -> int:

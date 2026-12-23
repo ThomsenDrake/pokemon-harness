@@ -10,7 +10,9 @@ from env.frame_sink import FrameSink, FrameSinkConfig, write_stream_status
 from env.stream_rtmp import (
     RTMP_FPS,
     RTMP_GOP,
+    RTMP_IO_TIMEOUT_US,
     join_rtmp_url,
+    publish_protocol_args,
     redact_text,
     redacted_publish_args,
     require_rtmp_env,
@@ -25,6 +27,16 @@ DUMMY_URL = "rtmp://127.0.0.1:1/live/"
 def test_join_rtmp_url_strips_trailing_slash() -> None:
     assert join_rtmp_url("rtmps://ingest.example/app/", "abc") == "rtmps://ingest.example/app/abc"
     assert join_rtmp_url("rtmps://ingest.example/app", "abc") == "rtmps://ingest.example/app/abc"
+
+
+def test_publish_protocol_args_timeout_and_rtmps_verify() -> None:
+    rtmp = publish_protocol_args("rtmp://127.0.0.1/live")
+    assert rtmp == ["-rw_timeout", str(RTMP_IO_TIMEOUT_US)]
+    rtmps = publish_protocol_args("rtmps://ingest.example/app/")
+    assert rtmps == ["-rw_timeout", str(RTMP_IO_TIMEOUT_US), "-tls_verify", "1"]
+    joined = join_rtmp_url("rtmps://ingest.example/app/", "abc")
+    assert joined == "rtmps://ingest.example/app/abc"
+    assert "?" not in joined
 
 
 def test_require_rtmp_env_names_missing_variable_only() -> None:
@@ -65,6 +77,10 @@ def test_rtmp_output_args_match_x_encode_settings() -> None:
     assert "flv" in args
     assert "0" in args  # scenecut / sc_threshold
     assert DUMMY_KEY not in joined
+    printed = redacted_publish_args(with_audio=True, url=DUMMY_URL)
+    assert "-rw_timeout" in printed
+    assert str(RTMP_IO_TIMEOUT_US) in printed
+    assert "-tls_verify" not in printed
 
 
 def _compose_env(**extra: str) -> dict[str, str]:
@@ -96,7 +112,7 @@ def test_print_args_never_include_stream_key() -> None:
     assert "flv" in proc.stdout
     assert "aac" in proc.stdout
     printed = [line for line in proc.stdout.splitlines() if line]
-    assert printed == redacted_publish_args(with_audio=True)
+    assert printed == redacted_publish_args(with_audio=True, url=DUMMY_URL)
 
 
 def test_missing_rtmp_url_names_variable_without_value() -> None:
@@ -207,3 +223,140 @@ def test_failed_rtmp_push_redacts_key_and_exits_nonzero(tmp_path: Path) -> None:
     assert str(tmp_path) not in leftover.stdout
     leftover_py = subprocess.run(["pgrep", "-af", "env.stream_rtmp"], capture_output=True, text=True)
     assert str(tmp_path) not in leftover_py.stdout
+
+
+def test_rtmp_cancel_before_frames_reaps_ffmpeg(tmp_path: Path) -> None:
+    video_fifo = tmp_path / "v.rgb.fifo"
+    audio_fifo = tmp_path / "a.pcm.fifo"
+    overlay_fifo = tmp_path / "o.rgba.fifo"
+    status_path = tmp_path / "status.json"
+    os.mkfifo(video_fifo)
+    os.mkfifo(audio_fifo)
+    os.mkfifo(overlay_fifo)
+    write_stream_status(status_path, {"location": "Pallet Town", "action": "wait", "reasoning": "hold"})
+    env = _compose_env(
+        POKEMON_AUDIO_SINK=str(audio_fifo),
+        POKEMON_STREAM_STATUS_PATH=str(status_path),
+        POKEMON_STREAM_OVERLAY_FIFO=str(overlay_fifo),
+        POKEMON_FRAME_SINK_FPS="30",
+        TMPDIR=str(tmp_path),
+    )
+    proc = subprocess.Popen(
+        [str(ROOT / "scripts" / "stream_compose.sh"), str(video_fifo), "rtmp"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        ffmpeg_seen = False
+        while time.monotonic() < deadline:
+            leftover = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True)
+            if str(video_fifo) in leftover.stdout:
+                ffmpeg_seen = True
+                break
+            time.sleep(0.05)
+        assert ffmpeg_seen, "ffmpeg did not attach to the gameplay FIFO"
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    leftover = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True)
+    assert str(video_fifo) not in leftover.stdout
+    leftover_py = subprocess.run(["pgrep", "-af", "env.stream_rtmp"], capture_output=True, text=True)
+    assert str(video_fifo) not in leftover_py.stdout
+
+
+def test_stalled_rtmp_handshake_times_out(tmp_path: Path) -> None:
+    import socket
+    import threading
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(5)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def _stall() -> None:
+        server.settimeout(0.5)
+        conns: list[socket.socket] = []
+        try:
+            while not stop.is_set():
+                try:
+                    conn, _addr = server.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conn.settimeout(0.5)
+                conns.append(conn)
+                try:
+                    conn.recv(16)
+                except OSError:
+                    pass
+        finally:
+            for conn in conns:
+                conn.close()
+
+    thread = threading.Thread(target=_stall, daemon=True)
+    thread.start()
+
+    video_fifo = tmp_path / "v.rgb.fifo"
+    audio_fifo = tmp_path / "a.pcm.fifo"
+    overlay_fifo = tmp_path / "o.rgba.fifo"
+    status_path = tmp_path / "status.json"
+    os.mkfifo(video_fifo)
+    os.mkfifo(audio_fifo)
+    os.mkfifo(overlay_fifo)
+    write_stream_status(status_path, {"location": "Pallet Town", "action": "wait", "reasoning": "hold"})
+    env = _compose_env(
+        X_RTMP_URL=f"rtmp://127.0.0.1:{port}/live",
+        POKEMON_AUDIO_SINK=str(audio_fifo),
+        POKEMON_STREAM_STATUS_PATH=str(status_path),
+        POKEMON_STREAM_OVERLAY_FIFO=str(overlay_fifo),
+        POKEMON_FRAME_SINK_FPS="30",
+        POKEMON_AUDIO_SAMPLE_RATE="4800",
+        TMPDIR=str(tmp_path),
+    )
+    proc = subprocess.Popen(
+        [str(ROOT / "scripts" / "stream_compose.sh"), str(video_fifo), "rtmp"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    sink = FrameSink(
+        FrameSinkConfig(
+            path=video_fifo,
+            fps=30.0,
+            enabled=True,
+            audio_path=audio_fifo,
+            sample_rate=4800,
+        )
+    )
+    frame = bytes([40, 80, 160] * 160 * 144)
+    sink.start()
+    try:
+        deadline = time.monotonic() + 120
+        while proc.poll() is None and time.monotonic() < deadline:
+            sink.submit_rgb24(frame)
+            sink.submit_pcm_s8(b"\x10\x10" * 160)
+            time.sleep(0.05)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=5)
+            raise AssertionError("stalled RTMP handshake did not time out")
+        stdout, stderr = proc.communicate(timeout=5)
+    finally:
+        sink.stop()
+        stop.set()
+        server.close()
+        thread.join(timeout=2)
+    combined = (stdout or "") + (stderr or "")
+    assert proc.returncode not in (0, None)
+    assert DUMMY_KEY not in combined

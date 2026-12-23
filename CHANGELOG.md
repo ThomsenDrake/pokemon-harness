@@ -4,7 +4,7 @@
 
 ### Added
 - `scripts/stream_compose.sh`, `scripts/stream_rtmp.sh`, `env/stream_rtmp.py` — publish the 720p compositor to RTMP using `X_RTMP_URL` and `X_STREAM_KEY`. Output is 60 fps H.264 veryfast, 4000 kbps, AAC 48 kHz, FLV, keyframe every 2 s. The key and joined URL are redacted; missing vars fail by name only. File-output mode is unchanged.
-- `tests/test_stream_rtmp.py` — URL join, missing-env messages, print-args, `bash -x` redaction, and a failed local push that must not leak the dummy key.
+- `tests/test_stream_rtmp.py` — URL join, missing-env messages, print-args, `bash -x` redaction, a failed local push that must not leak the dummy key, publisher cancel before frames, and a stalled RTMP handshake that must time out.
 - `tests/test_stream_overlay.py` — overlay writer reopens the HUD FIFO after the reader disconnects so an RTMP reconnect can attach again.
 
 ### Changed
@@ -12,6 +12,7 @@
 - `env/stream_overlay.py` — HUD FIFO writer reopens after the reader goes away instead of exiting, so a dropped RTMP publisher can resume without restarting the overlay process.
 
 ### Fixed
+- `scripts/stream_compose.sh`, `env/stream_rtmp.py` — RTMP publisher shutdown reaps the ffmpeg child even when it is blocked on FIFO open; stalled ingest sockets time out after 8s; the reconnect loop counts those timeouts as failures (reset only after a 20s stay-up); `rtmps://` publish enables TLS peer verification.
 - `env/gamestate.py` — boot and title leave `wCurMap` at 0, which the reader named Pallet Town. Location stays `title screen` until `wStatusFlags6` bit 0 (`BIT_GAME_TIMER_COUNTING`, pokeblue.sym `00:d732`) is set and a map is actually entered (`wUpdateSpritesEnabled` is 1, or `wIsInBattle` is set). Cartridge saves restore the timer bit on the main menu, so the timer bit alone is not enough. Pre-game party, badges, and battle are blanked.
 - `harness/examples/gym_agent.py` — skip world-map discovery while `game_started` is false so a title-screen turn cannot rename Pallet Town to `title screen`.
 - `env/frame_sink.py` — idle ticks drain queued game PCM instead of clearing it; audio packets wait under backpressure while video may shed held frames; FIFO writes are interruptible so `stop()` returns with a stuck reader; a lost reader drops the in-flight remainder and unread FIFO bytes so the next reader starts on a packet boundary; no-reader opens back off; unexpected open/write errors are logged and retried. FIFO capacity is raised above one RGB24 frame so a paused reader does not leave a partial frame in the pipe.

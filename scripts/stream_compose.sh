@@ -115,10 +115,30 @@ _stop_pid() {
   kill -9 "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
 }
+_stop_group() {
+  local pid="$1"
+  if [[ -z "$pid" ]]; then
+    return 0
+  fi
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$pid" 2>/dev/null && ! kill -0 -- "-$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
 cleanup() {
   set +e
   STOPPING=1
-  _stop_pid "$FFMPEG_PID"
+  if [[ "$MODE" == "rtmp" ]]; then
+    _stop_group "$FFMPEG_PID"
+  else
+    _stop_pid "$FFMPEG_PID"
+  fi
   _stop_pid "$OVERLAY_PID"
   if [[ -n "$CREATED_OVERLAY_DIR" ]]; then
     rm -rf "$CREATED_OVERLAY_DIR"
@@ -181,7 +201,9 @@ _start_ffmpeg_file() {
 _start_ffmpeg_rtmp() {
   # Encode settings and the publish URL are appended by env.stream_rtmp so this
   # shell never expands X_STREAM_KEY onto an ffmpeg argv that xtrace could print.
-  "$PYTHON" -m env.stream_rtmp --with-audio --run-ffmpeg -- \
+  # New session so cleanup can reap the wrapper and ffmpeg together if the
+  # encoder is blocked on a FIFO open and the wrapper is killed.
+  setsid "$PYTHON" -m env.stream_rtmp --with-audio --run-ffmpeg -- \
     ffmpeg -hide_banner -loglevel warning -stats -nostdin -y \
     -thread_queue_size 512 \
     "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
@@ -206,6 +228,9 @@ fi
 # repeated failures that never stay up, exit nonzero so a supervisor can restart
 # this script. Cleanup always reaps ffmpeg/overlay so FIFO readers are not left wedged.
 MAX_FAILURES=5
+# Handshake IO timeout is 8s, so a stalled attempt lasts longer than that.
+# Reset the failure count only after a publish that stayed up past startup+timeout.
+STAY_UP_SECONDS=20
 failures=0
 backoff=1
 while true; do
@@ -227,7 +252,7 @@ while true; do
     exit 0
   fi
   elapsed=$(( $(date +%s) - started_at ))
-  if [[ "$elapsed" -ge 8 ]]; then
+  if [[ "$elapsed" -ge "$STAY_UP_SECONDS" ]]; then
     failures=0
     backoff=1
   else
