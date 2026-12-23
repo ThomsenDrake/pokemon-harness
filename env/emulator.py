@@ -35,6 +35,8 @@ class Emulator(Protocol):
 
     def screenshot_png(self) -> bytes: ...
 
+    def screen_rgb24(self) -> bytes: ...
+
     def save_state(self, path: Path) -> None: ...
 
     def load_state(self, path: Path) -> None: ...
@@ -100,6 +102,12 @@ class PyBoyEmulator:
         with io.BytesIO() as handle:
             image.save(handle, format="PNG")
             return handle.getvalue()
+
+    def screen_rgb24(self) -> bytes:
+        image = self.pyboy.screen.image
+        if image is None:
+            raise RuntimeError("PyBoy did not return a screen image")
+        return image.convert("RGB").tobytes()
 
     def save_state(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -194,6 +202,9 @@ class MGBAEmulator:
             image.save(handle, format="PNG")
             return handle.getvalue()
 
+    def screen_rgb24(self) -> bytes:
+        return self._image.to_pil().convert("RGB").tobytes()
+
     def save_state(self, path: Path) -> None:
         from mgba._pylib import ffi  # type: ignore[import-not-found]
 
@@ -217,8 +228,16 @@ class MGBAEmulator:
 def create_emulator(rom_path: Path, sym_path: Path | None = None):
     """Pick the emulator backend by ROM type: .gba -> mGBA, else PyBoy."""
     if rom_path.suffix.lower() == ".gba":
-        return MGBAEmulator(rom_path, sym_path)
-    return PyBoyEmulator(rom_path, sym_path)
+        emulator = MGBAEmulator(rom_path, sym_path)
+    else:
+        emulator = PyBoyEmulator(rom_path, sym_path)
+    from env.frame_sink import frame_sink_config_from_env
+    from env.frame_sink_emulator import FrameSinkEmulator
+
+    sink_config = frame_sink_config_from_env()
+    if sink_config is not None:
+        emulator = FrameSinkEmulator(emulator, sink_config)
+    return emulator
 
 
 class FakeEmulator:
@@ -264,6 +283,11 @@ class FakeEmulator:
             self.party_count = 1
         self._sync_memory()
         self.tick(frames)
+
+    def screen_rgb24(self) -> bytes:
+        color = ((self.frame * 3) % 255, (80 + self.x * 13) % 255, (120 + self.y * 9) % 255)
+        image = Image.new("RGB", (SCREEN_WIDTH, SCREEN_HEIGHT), color)
+        return image.tobytes()
 
     def screenshot_png(self) -> bytes:
         color = ((self.frame * 3) % 255, (80 + self.x * 13) % 255, (120 + self.y * 9) % 255)

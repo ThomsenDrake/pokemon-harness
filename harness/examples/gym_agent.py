@@ -29,7 +29,12 @@ from typing import Any
 from dotenv import load_dotenv
 
 from harness import PokemonAgent
-from harness.llm import LLMCallError, LLMClient, provider_from_env
+from harness.llm import (
+    LLMCallError,
+    LLMClient,
+    chat_completion_caps_from_env,
+    provider_from_env,
+)
 from harness.meta import FRLG_MILESTONES, MetaConfig, MetaHarness
 
 load_dotenv()
@@ -306,7 +311,7 @@ class GymAgent(PokemonAgent):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._llm = LLMClient(provider_from_env("openrouter"))
+        self._llm = LLMClient(provider_from_env())
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._notes: str = ""
@@ -1208,6 +1213,7 @@ class GymAgent(PokemonAgent):
 
         model = self._meta.model()
         actions: list[dict[str, Any]] = []
+        last_response = None
         for _ in range(MAX_TOOL_CALLS_PER_TURN):
             if self.should_stop():
                 break
@@ -1217,6 +1223,7 @@ class GymAgent(PokemonAgent):
                     model=model,
                     tools=TOOLS,
                     tool_choice="auto",
+                    **chat_completion_caps_from_env(),
                     # Keep reasoning models snappy: navigation turns don't need
                     # deep thinking, and effort dominates latency and cost.
                     extra_body={"reasoning": {"effort": "low"}},
@@ -1224,6 +1231,7 @@ class GymAgent(PokemonAgent):
             except LLMCallError as exc:
                 self.emit("llm_error", exc.to_payload())
                 raise
+            last_response = response
             self._run_cost += response.cost_usd
             raw_msg = response.raw_response.choices[0].message
             tool_calls = raw_msg.tool_calls or []
@@ -1290,6 +1298,7 @@ class GymAgent(PokemonAgent):
             for a in actions
         ) or "(no action)"
         self.emit("actions", {"tool_calls": actions, "summary": summary})
+        self._write_overlay_status(status, last_response, summary)
 
         # Cross-turn history: text-only observation + action summary.
         with self._lock:
@@ -1306,6 +1315,36 @@ class GymAgent(PokemonAgent):
             max_msgs = 1 + MAX_HISTORY_TURNS * 2
             if len(self._history) > max_msgs:
                 self._history = [self._history[0]] + self._history[-(MAX_HISTORY_TURNS * 2):]
+
+    def _write_overlay_status(
+        self,
+        status: dict[str, Any],
+        response: Any,
+        summary: str,
+    ) -> None:
+        from pathlib import Path
+
+        from env.frame_sink import write_stream_status
+
+        path_raw = os.environ.get("POKEMON_STREAM_STATUS_PATH", "").strip()
+        if not path_raw:
+            return
+        party = status.get("party") or []
+        write_stream_status(
+            Path(path_raw),
+            {
+                "location": status.get("map_name"),
+                "map_id": status.get("map_id"),
+                "badges": status.get("badges") or [],
+                "party_hp": [
+                    {"name": mon.get("nickname"), "hp": mon.get("hp"), "max_hp": mon.get("max_hp")}
+                    for mon in party
+                ],
+                "action": summary,
+                "reasoning": getattr(response, "reasoning", None) if response else None,
+                "model": getattr(response, "model", None) if response else self._meta.model(),
+            },
+        )
 
     def _observation_brief(self, status: dict[str, Any]) -> str:
         state = self.state()
