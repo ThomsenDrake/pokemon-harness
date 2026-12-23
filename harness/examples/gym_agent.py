@@ -31,17 +31,30 @@ from dotenv import load_dotenv
 from harness import PokemonAgent
 from harness.llm import (
     LLMCallError,
+    LLMCancelledError,
     LLMClient,
-    chat_completion_caps_from_env,
+    LLMResponseParseError,
+    budget_usd_for_models,
+    gym_completion_kwargs,
+    gym_history_assistant_message,
+    gym_system_message,
     provider_from_env,
+    resolve_agent_model,
 )
-from harness.meta import FRLG_MILESTONES, MetaConfig, MetaHarness
+from harness.meta import FRLG_MILESTONES, MetaConfig, MetaHarness, default_escalation_model
 
 load_dotenv()
 
 MAX_TOOL_CALLS_PER_TURN = 6
 MAX_HISTORY_TURNS = 10
-BUDGET_USD = float(os.environ.get("POKEMON_BUDGET_USD", "2.0"))
+
+
+def _gym_budget_usd() -> float:
+    start = resolve_agent_model()
+    return budget_usd_for_models(start, default_escalation_model(start))
+
+
+BUDGET_USD = _gym_budget_usd()
 # A Gen 1 step takes ~16 frames AFTER the input registers, and pressing a
 # direction you are not facing spends ~8 frames just turning. Read position
 # only after the step animation has fully committed.
@@ -302,16 +315,35 @@ def _strip_image_urls(value: Any) -> Any:
 
 
 def _cached(text: str) -> dict[str, Any]:
-    return {"role": "system", "content": [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]}
+    return gym_system_message(text)
+
+
+def _replay_assistant_content(content: Any) -> Any:
+    """Keep Mistral thinking chunks replayable; coerce SDK objects to plain data."""
+    if content is None or isinstance(content, str):
+        return content or ""
+    if isinstance(content, list):
+        out: list[Any] = []
+        for chunk in content:
+            if isinstance(chunk, dict):
+                out.append(chunk)
+            elif hasattr(chunk, "model_dump"):
+                out.append(chunk.model_dump())
+            else:
+                out.append(chunk)
+        return out
+    if hasattr(content, "model_dump"):
+        return content.model_dump()
+    return content
 
 
 class GymAgent(PokemonAgent):
     name = "Gym Agent"
-    model = os.environ.get("POKEMON_AGENT_MODEL") or "openai/gpt-5-nano"
+    model = resolve_agent_model()
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._llm = LLMClient(provider_from_env())
+        self._llm = LLMClient(provider_from_env(), cancel_fn=self.should_stop)
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._notes: str = ""
@@ -341,7 +373,10 @@ class GymAgent(PokemonAgent):
             emit=self.emit,
             save_checkpoint=self.save_state,
             load_checkpoint=self.load_state,
-            config=MetaConfig(budget_usd=BUDGET_USD),
+            config=MetaConfig(
+                budget_usd=_gym_budget_usd(),
+                overworld_model=resolve_agent_model(),
+            ),
         )
 
     # ── checkpoint round-trip (includes meta progress + notes + walls) ──
@@ -1231,11 +1266,15 @@ class GymAgent(PokemonAgent):
                     model=model,
                     tools=TOOLS,
                     tool_choice="auto",
-                    **chat_completion_caps_from_env(),
-                    # Keep reasoning models snappy: navigation turns don't need
-                    # deep thinking, and effort dominates latency and cost.
-                    extra_body={"reasoning": {"effort": "low"}},
+                    **gym_completion_kwargs(model),
                 )
+            except LLMCancelledError:
+                llm_failed = True
+                break
+            except LLMResponseParseError as exc:
+                self.emit("llm_parse_error", exc.to_payload())
+                llm_failed = True
+                break
             except LLMCallError as exc:
                 self.emit("llm_error", exc.to_payload())
                 # Keep the agent loop alive for long streams (e.g. Mistral): skip the turn.
@@ -1284,7 +1323,7 @@ class GymAgent(PokemonAgent):
 
             messages.append({
                 "role": "assistant",
-                "content": raw_msg.content,
+                "content": _replay_assistant_content(raw_msg.content),
                 "tool_calls": [
                     {"id": tc.id, "type": "function",
                      "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
@@ -1316,12 +1355,10 @@ class GymAgent(PokemonAgent):
                 self._history[-1]["content"] = [
                     {k: v for k, v in b.items() if k != "cache_control"}
                     for b in self._history[-1]["content"]
+                    if isinstance(b, dict)
                 ]
             self._history.append({"role": "user", "content": self._observation_brief(status)})
-            self._history.append({
-                "role": "assistant",
-                "content": [{"type": "text", "text": summary, "cache_control": {"type": "ephemeral"}}],
-            })
+            self._history.append(gym_history_assistant_message(summary))
             max_msgs = 1 + MAX_HISTORY_TURNS * 2
             if len(self._history) > max_msgs:
                 self._history = [self._history[0]] + self._history[-(MAX_HISTORY_TURNS * 2):]
