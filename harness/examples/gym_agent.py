@@ -1349,7 +1349,12 @@ class GymAgent(PokemonAgent):
                 "map_id": status.get("map_id"),
                 "badges": status.get("badges") or [],
                 "party_hp": [
-                    {"name": mon.get("nickname"), "hp": mon.get("hp"), "max_hp": mon.get("max_hp")}
+                    {
+                        "name": mon.get("nickname"),
+                        "hp": mon.get("hp"),
+                        "max_hp": mon.get("max_hp"),
+                        "level": mon.get("level"),
+                    }
                     for mon in party
                 ],
                 "action": summary,
