@@ -378,6 +378,9 @@ class GymAgent(PokemonAgent):
         self._stall_turns = int(os.environ.get("POKEMON_STALL_TURNS", "0")) or None
         self._last_ms_count = 0
         self._stall_base_turn = 0
+        # Set after Continue (or an already-started overworld) so later in-game
+        # menus that disable sprites cannot retrigger the boot sequence.
+        self._continue_boot_done = False
         # Softlock recovery: track how long the player has been frozen on one tile, to
         # escape the known-hard Oak's-lab rival cutscene via the post-starter checkpoint.
         self._frozen_xy: tuple[Any, Any, Any] | None = None
@@ -483,7 +486,7 @@ class GymAgent(PokemonAgent):
         lines.append(
             f"MONEY: ₽{status.get('money')} | BADGES: {', '.join(status.get('badges') or []) or 'none'}"
         )
-        if self._battery_save_configured():
+        if self._battery_save_for_run(state):
             lines.append(SAVE_MENU_HINT)
         if self._input_locked():
             lines.append(
@@ -940,6 +943,7 @@ class GymAgent(PokemonAgent):
             if not self._history:
                 self._history = [_cached(SYSTEM_PROMPT)]
         self._run_cost = 0.0
+        self._continue_boot_done = False
 
         # Pick the milestone journey for the loaded game: Fire Red (.gba) uses FRLG map ids.
         try:
@@ -1010,6 +1014,24 @@ class GymAgent(PokemonAgent):
     def _battery_save_configured(self) -> bool:
         return bool(os.environ.get("POKEMON_SAV_PATH", "").strip())
 
+    def _battery_save_for_run(self, state: dict[str, Any] | None = None) -> bool:
+        """True when POKEMON_SAV_PATH is set and its stem matches the loaded ROM.
+
+        The emulator ignores a mismatched save (pokeblue.sav with pokered.gb),
+        so Continue must not run and the model must still be allowed to start
+        a new game.
+        """
+        raw = os.environ.get("POKEMON_SAV_PATH", "").strip()
+        if not raw:
+            return False
+        state = state if state is not None else self.state()
+        rom = str((state.get("rom") or {}).get("filename") or "")
+        if not rom:
+            return True
+        sav_stem = os.path.splitext(os.path.basename(raw))[0]
+        rom_stem = os.path.splitext(os.path.basename(rom))[0]
+        return sav_stem == rom_stem
+
     def _gen1_rom_loaded(self, state: dict[str, Any]) -> bool:
         rom = str((state.get("rom") or {}).get("filename") or "")
         return not rom.lower().endswith(".gba")
@@ -1062,12 +1084,19 @@ class GymAgent(PokemonAgent):
         DOWN is never pressed. Already-started sessions (savestate / overworld)
         are left alone.
         """
+        if self._continue_boot_done:
+            return 0
         if not self._battery_save_configured():
             return 0
         state = self.state()
+        if not self._battery_save_for_run(state):
+            return 0
         if not self._gen1_rom_loaded(state):
             return 0
         status = state.get("status") or {}
+        if status.get("game_started") is True:
+            self._continue_boot_done = True
+            return 0
         if status.get("game_started") is not False:
             return 0
 
@@ -1118,6 +1147,7 @@ class GymAgent(PokemonAgent):
             rounds += 1
 
         if self._status().get("game_started") is True:
+            self._continue_boot_done = True
             self.sequence(
                 [{"type": "wait", "frames": CONTINUE_OVERWORLD_SETTLE_FRAMES}]
             )
@@ -1366,7 +1396,8 @@ class GymAgent(PokemonAgent):
         # Keep the model off the title/main menu while a battery save is waiting
         # to Continue. A DOWN here would highlight NEW GAME.
         if (
-            self._battery_save_configured()
+            not self._continue_boot_done
+            and self._battery_save_for_run()
             and self._status().get("game_started") is False
         ):
             return True

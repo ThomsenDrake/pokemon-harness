@@ -9,6 +9,7 @@ from harness.examples.gym_agent import (
     astar,
     parse_text_tool_call,
 )
+from harness.llm import LLMCancelledError
 from harness.meta import FRLG_MILESTONES
 
 
@@ -508,6 +509,7 @@ def test_continue_boot_skips_when_already_in_overworld(monkeypatch) -> None:
          patch.object(agent, "press") as press:
         assert agent._autoplay_continue_save() == 0
     press.assert_not_called()
+    assert agent._continue_boot_done is True
 
 
 def test_continue_boot_skips_fire_red(monkeypatch) -> None:
@@ -676,7 +678,63 @@ def test_play_one_turn_holds_model_while_save_menu_is_open(monkeypatch) -> None:
          patch.object(agent, "_enter_frlg_route1_from_pallet", return_value=False), \
          patch.object(agent, "_autoplay_continue_save", return_value=2) as boot, \
          patch.object(agent, "_status", return_value={"game_started": False}), \
+         patch.object(agent, "state", return_value={"rom": {"filename": "pokeblue.gb"}}), \
          patch.object(agent._llm, "chat") as chat:
         assert agent._play_one_turn() is True
     boot.assert_called_once()
     chat.assert_not_called()
+
+
+def test_continue_boot_skips_when_save_stem_does_not_match_rom(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    state = _pregame_state(rom="pokered.gb", screen="new-game-menu")
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press:
+        assert agent._autoplay_continue_save() == 0
+    press.assert_not_called()
+
+
+def test_mismatched_save_does_not_hold_the_model(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    with patch.object(agent, "_recover_lab_softlock", return_value=False), \
+         patch.object(agent, "_step_off_frlg_pallet_door", return_value=False), \
+         patch.object(agent, "_advance_frlg_oak_scene", return_value=False), \
+         patch.object(agent, "_finish_frlg_lab_departure", return_value=False), \
+         patch.object(agent, "_enter_frlg_route1_from_pallet", return_value=False), \
+         patch.object(agent, "_autoplay_continue_save", return_value=0), \
+         patch.object(agent, "_status", return_value={"game_started": False}), \
+         patch.object(agent, "state", return_value={"rom": {"filename": "pokered.gb"}, "pokemon": {}}), \
+         patch.object(agent, "_autoplay_cutscene", return_value=0), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "take_steering", return_value=[]), \
+         patch.object(agent, "_update_world"), \
+         patch.object(agent, "_observation_text", return_value="obs"), \
+         patch.object(agent, "_circuit_breaker", return_value=False), \
+         patch.object(agent, "screenshot_bytes", return_value=b"png"), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "_write_overlay_status"), \
+         patch.object(agent, "_observation_brief", return_value="brief"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent._llm, "chat", side_effect=LLMCancelledError("stop")) as chat:
+        agent._play_one_turn()
+    chat.assert_called()
+
+
+def test_continue_boot_ignores_party_menu_after_overworld(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    agent = make_agent()
+    agent._continue_boot_done = True
+    # Party menu disables sprites, so game_started reads false even in-game.
+    state = _pregame_state(
+        player_name="BLUE",
+        money=3000,
+        party_count=1,
+        menu_state=0,
+        screen="party-menu",
+    )
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press:
+        assert agent._autoplay_continue_save() == 0
+    press.assert_not_called()
