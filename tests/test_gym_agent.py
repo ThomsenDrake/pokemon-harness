@@ -215,6 +215,26 @@ def test_lab_softlock_skip_uses_gen1_post_starter_state() -> None:
     load_state.assert_called_once_with("post-starter")
 
 
+def test_lab_softlock_skip_ignores_later_lab_visit() -> None:
+    agent = make_agent()
+    agent._frozen_xy = (40, 5, 3)
+    agent._frozen_turns = 6
+    state = {
+        "pokemon": {"x": 5, "y": 3},
+        "status": {
+            "map_id": 40,
+            "badges": ["Boulder", "Cascade"],
+            "champion": True,
+            "party": [{"nickname": "SQUIRTLE", "level": 55, "hp": 80, "max_hp": 80}],
+        },
+    }
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "load_state") as load_state, \
+         patch.object(agent, "emit"):
+        assert agent._recover_lab_softlock() is False
+    load_state.assert_not_called()
+
+
 def test_lab_softlock_skip_uses_frlg_post_starter_state() -> None:
     agent = make_agent()
     agent._frozen_xy = (1027, 8, 5)

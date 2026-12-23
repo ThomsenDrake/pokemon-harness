@@ -42,7 +42,13 @@ from harness.llm import (
     provider_from_env,
     resolve_agent_model,
 )
-from harness.meta import FRLG_MILESTONES, MetaConfig, MetaHarness, default_escalation_model
+from harness.meta import (
+    FRLG_MILESTONES,
+    POST_BOULDER_KEYS,
+    MetaConfig,
+    MetaHarness,
+    default_escalation_model,
+)
 
 load_dotenv()
 
@@ -1620,6 +1626,23 @@ class GymAgent(PokemonAgent):
         else:
             self._frozen_xy = xy
             self._frozen_turns = 0
+        # Only the first starter/rival sequence. A later Oak visit (parcel, National
+        # Dex, Champion) can sit still in the same lab; reloading the shared
+        # post-starter state would replace the live campaign.
+        if status.get("badges") or status.get("champion"):
+            return False
+        past_starter = {
+            "viridian-city",
+            "deliver-parcel",
+            "route-2",
+            "viridian-forest",
+            "pewter-city",
+            "ready-for-gym",
+            "pewter-gym",
+            "boulder-badge",
+        }
+        if any(key in past_starter or key in POST_BOULDER_KEYS for key in self._meta.state.reached):
+            return False
         map_id = status.get("map_id")
         state_name_by_lab = {
             40: "post-starter",  # Gen 1 Oak's Lab

@@ -190,7 +190,8 @@ def test_resume_with_boulder_catches_up_reached_from_badge_flags() -> None:
     current = meta.current_milestone()
     assert current is not None and current.key == "cascade-badge"
     assert any(e[0] == "milestone" and e[1]["key"] == "boulder-badge" for e in events)
-    assert saved  # catch-up still checkpoints real progress
+    assert saved == ["resume-11-boulder-badge"]
+    assert all(not name.startswith("ms-00-") for name in saved)
 
 
 def test_badge_goals_do_not_stuck_rollback() -> None:

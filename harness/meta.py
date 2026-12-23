@@ -499,19 +499,29 @@ class MetaHarness:
             "over_budget": run_cost_usd >= self.config.budget_usd,
         }
 
-    def _record_milestone(self, index: int, milestone: Milestone, run_cost_usd: float) -> None:
+    def _record_milestone(
+        self,
+        index: int,
+        milestone: Milestone,
+        run_cost_usd: float,
+        *,
+        checkpoint: bool = True,
+    ) -> None:
         s = self.state
         s.reached.append(milestone.key)
         s.turns_since_progress = 0
         s.rollbacks_this_milestone = 0
         s.cost_at_milestone[milestone.key] = round(run_cost_usd, 4)
         s.turn_at_milestone[milestone.key] = s.turns
-        checkpoint = f"ms-{index:02d}-{milestone.key}"
-        try:
-            self._save(checkpoint)
-            s.last_checkpoint = checkpoint
-        except Exception as exc:
-            self._emit("warning", {"message": f"milestone checkpoint failed: {exc}"})
+        saved_name: str | None = None
+        if checkpoint:
+            saved_name = f"ms-{index:02d}-{milestone.key}"
+            try:
+                self._save(saved_name)
+                s.last_checkpoint = saved_name
+            except Exception as exc:
+                self._emit("warning", {"message": f"milestone checkpoint failed: {exc}"})
+                saved_name = None
         self._emit(
             "milestone",
             {
@@ -521,7 +531,7 @@ class MetaHarness:
                 "total": len(self.milestones),
                 "turn": s.turns,
                 "run_cost_usd": round(run_cost_usd, 4),
-                "checkpoint": checkpoint,
+                "checkpoint": saved_name,
             },
         )
 
@@ -542,14 +552,29 @@ class MetaHarness:
             return False
         progressed = False
         done = set(self.state.reached)
+        inferred: list[tuple[int, Milestone]] = []
         for index, milestone in enumerate(self.milestones):
             if milestone.key in done:
                 continue
             if not self._state_completes(milestone, status):
                 break
-            self._record_milestone(index, milestone, run_cost_usd)
+            inferred.append((index, milestone))
             done.add(milestone.key)
+        if not inferred:
+            return False
+        for index, milestone in inferred:
+            # The live RAM is the resumed campaign, not the bedroom. Recording
+            # each inferred step as its own checkpoint would label that save
+            # with an early milestone name.
+            self._record_milestone(index, milestone, run_cost_usd, checkpoint=False)
             progressed = True
+        last_index, last = inferred[-1]
+        resume_name = f"resume-{last_index:02d}-{last.key}"
+        try:
+            self._save(resume_name)
+            self.state.last_checkpoint = resume_name
+        except Exception as exc:
+            self._emit("warning", {"message": f"resume checkpoint failed: {exc}"})
         return progressed
 
     def _maybe_recover(self, status: Status) -> bool:
