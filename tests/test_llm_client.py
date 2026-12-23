@@ -7,6 +7,7 @@ import pytest
 
 from harness.llm import (
     LLMCallError,
+    LLMCancelledError,
     LLMClient,
     LLMProviderConfig,
     LLMResponseParseError,
@@ -125,6 +126,7 @@ def test_openai_provider_uses_env_timeout(monkeypatch: pytest.MonkeyPatch) -> No
     assert captured["api_key"] == "test-key"
     assert captured["base_url"] == "https://example.test/api"
     assert captured["timeout"] == 12.5
+    assert captured["max_retries"] == 0
 
 
 def _list_content_response() -> Any:
@@ -238,6 +240,45 @@ def test_unknown_model_disables_usd_budget(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.delenv("POKEMON_BUDGET_USD", raising=False)
     assert estimate_cost_usd("totally-unknown-model", 1000, 1000) == 0.0
     assert budget_usd_for_model("totally-unknown-model") == float("inf")
+
+
+def test_explicit_budget_rejects_unpriced_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POKEMON_BUDGET_USD", "0.50")
+    with pytest.raises(ValueError, match="unpriced model"):
+        budget_usd_for_model("totally-unknown-model")
+
+
+def test_llm_client_cancels_rate_limit_wait_before_next_request() -> None:
+    provider = FakeProvider([
+        RetryAfterError("5"),
+        RetryAfterError("5"),
+        _response("UP"),
+    ])
+    clock = {"now": 0.0}
+    stop = {"armed": False, "stop": False}
+
+    def monotonic() -> float:
+        return clock["now"]
+
+    def sleep(seconds: float) -> None:
+        clock["now"] += seconds
+        if stop["armed"]:
+            stop["stop"] = True
+
+    client = LLMClient(
+        provider,
+        retry_policy=_retry_policy(),
+        sleep_fn=sleep,
+        monotonic_fn=monotonic,
+        cancel_fn=lambda: stop["stop"],
+    )
+    with pytest.raises(LLMCallError):
+        client.chat([{"role": "user", "content": "turn-1"}])
+    calls_after_first = len(provider.calls)
+    stop["armed"] = True
+    with pytest.raises(LLMCancelledError):
+        client.chat([{"role": "user", "content": "turn-2"}])
+    assert len(provider.calls) == calls_after_first
 
 
 def test_mistral_default_budget_covers_multi_day_stream(monkeypatch: pytest.MonkeyPatch) -> None:

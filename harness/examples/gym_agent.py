@@ -31,22 +31,30 @@ from dotenv import load_dotenv
 from harness import PokemonAgent
 from harness.llm import (
     LLMCallError,
+    LLMCancelledError,
     LLMClient,
     LLMResponseParseError,
-    budget_usd_for_model,
+    budget_usd_for_models,
     gym_completion_kwargs,
     gym_history_assistant_message,
     gym_system_message,
     provider_from_env,
     resolve_agent_model,
 )
-from harness.meta import FRLG_MILESTONES, MetaConfig, MetaHarness
+from harness.meta import FRLG_MILESTONES, MetaConfig, MetaHarness, default_escalation_model
 
 load_dotenv()
 
 MAX_TOOL_CALLS_PER_TURN = 6
 MAX_HISTORY_TURNS = 10
-BUDGET_USD = budget_usd_for_model(resolve_agent_model())
+
+
+def _gym_budget_usd() -> float:
+    start = resolve_agent_model()
+    return budget_usd_for_models(start, default_escalation_model(start))
+
+
+BUDGET_USD = _gym_budget_usd()
 # A Gen 1 step takes ~16 frames AFTER the input registers, and pressing a
 # direction you are not facing spends ~8 frames just turning. Read position
 # only after the step animation has fully committed.
@@ -335,7 +343,7 @@ class GymAgent(PokemonAgent):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._llm = LLMClient(provider_from_env())
+        self._llm = LLMClient(provider_from_env(), cancel_fn=self.should_stop)
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._notes: str = ""
@@ -366,7 +374,7 @@ class GymAgent(PokemonAgent):
             save_checkpoint=self.save_state,
             load_checkpoint=self.load_state,
             config=MetaConfig(
-                budget_usd=budget_usd_for_model(resolve_agent_model()),
+                budget_usd=_gym_budget_usd(),
                 overworld_model=resolve_agent_model(),
             ),
         )
@@ -1260,6 +1268,9 @@ class GymAgent(PokemonAgent):
                     tool_choice="auto",
                     **gym_completion_kwargs(model),
                 )
+            except LLMCancelledError:
+                llm_failed = True
+                break
             except LLMResponseParseError as exc:
                 self.emit("llm_parse_error", exc.to_payload())
                 llm_failed = True

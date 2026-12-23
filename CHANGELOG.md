@@ -12,6 +12,7 @@
 - `harness/llm.py` — parse Mistral 5 Flash list content (thinking + text chunks), keep thinking text on `LLMResponse.reasoning`, honor `Retry-After`, and back off across later turns after HTTP 429. Parse failures raise `LLMResponseParseError` instead of looking like a provider outage.
 - `harness/examples/gym_agent.py` — Mistral requests send plain string system/history content and `reasoning_effort=low` for `mistral-5-flash`. OpenRouter `cache_control` and `extra_body.reasoning` are omitted on that path.
 - `harness/llm.py` — `mistral-5-flash` spend uses published $0.21/$0.60 per million tokens ([Mistral 5 Flash pricing](https://docs.mistral.ai/models/mistral-5-flash)). Unknown model ids disable the USD budget instead of the old $1/$3 fallback. Unset `POKEMON_BUDGET_USD` on the Mistral preset defaults to $100 so a multi-day stream is not stopped by the old $2 ceiling.
+- `harness/llm.py` — an explicit `POKEMON_BUDGET_USD` on an unpriced model now fails closed instead of silently running uncapped. The OpenAI SDK client sets `max_retries=0` so `LLMClient` owns 429/`Retry-After` handling. Rate-limit waits abort when the gym run is stopped.
 
 ### Changed
 - `env/frame_sink.py` — `write_stream_status()` now uses a unique temp file, `fsync`, and `os.replace`.

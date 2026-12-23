@@ -122,6 +122,10 @@ class LLMResponse:
     cost_usd: float = 0.0
 
 
+class LLMCancelledError(RuntimeError):
+    """Raised when a caller aborts an in-flight wait, retry, or completion."""
+
+
 class LLMResponseParseError(RuntimeError):
     """Raised when a billed completion cannot be parsed into text/reasoning."""
 
@@ -191,7 +195,8 @@ class OpenAIChatProvider:
         if client is not None:
             self._client = client
         else:
-            kwargs: dict[str, Any] = {"api_key": api_key}
+            # LLMClient owns retries, Retry-After, and cross-turn 429 backoff.
+            kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
             if base_url:
                 kwargs["base_url"] = base_url
             if timeout_s is not None:
@@ -282,17 +287,42 @@ def gym_history_assistant_message(text: str) -> dict[str, Any]:
     }
 
 
-def budget_usd_for_model(model: str) -> float:
-    """USD ceiling for a run. Unknown prices disable the ceiling instead of guessing."""
-    if published_cost_per_1m(model) is None:
-        return float("inf")
+def _explicit_budget_usd() -> float | None:
     raw = os.environ.get("POKEMON_BUDGET_USD")
-    if raw is not None and raw.strip():
-        return float(raw)
+    if raw is None or not raw.strip():
+        return None
+    return float(raw)
+
+
+def budget_usd_for_models(*models: str) -> float:
+    """USD ceiling for a run. Unknown prices disable the ceiling instead of guessing.
+
+    An explicit POKEMON_BUDGET_USD cannot be enforced for an unpriced model, so
+    that combination fails closed instead of silently running uncapped.
+    """
+    names = tuple(model for model in models if model)
+    if not names:
+        names = ("",)
+    explicit = _explicit_budget_usd()
+    unpriced = [model for model in names if published_cost_per_1m(model) is None]
+    if unpriced:
+        if explicit is not None:
+            listed = ", ".join(unpriced)
+            raise ValueError(
+                f"Cannot enforce POKEMON_BUDGET_USD={explicit} for unpriced model(s): {listed}"
+            )
+        return float("inf")
+    if explicit is not None:
+        return explicit
     if llm_provider_name_from_env() == "mistral":
         # Unattended gym cadence measured ~$0.80/hour; $100 covers several days.
         return 100.0
     return 2.0
+
+
+def budget_usd_for_model(model: str) -> float:
+    """USD ceiling for a run. Unknown prices disable the ceiling instead of guessing."""
+    return budget_usd_for_models(model)
 
 
 def gym_agent_llm_turn_budget() -> dict[str, Any]:
@@ -323,11 +353,13 @@ class LLMClient:
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.perf_counter,
+        cancel_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.provider = provider
         self.retry_policy = retry_policy or RetryPolicy()
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
+        self._cancel_fn = cancel_fn
         self._cooldown_until = 0.0
         self._rate_limit_delay_s = retry_policy.initial_delay_s if retry_policy else RetryPolicy().initial_delay_s
 
@@ -344,6 +376,7 @@ class LLMClient:
         self._wait_out_cooldown()
 
         while True:
+            self._raise_if_cancelled()
             attempts += 1
             try:
                 raw_response = self.provider.complete(model=selected_model, messages=messages, **kwargs)
@@ -356,7 +389,7 @@ class LLMClient:
                     self._arm_cooldown(delay)
                 if not retryable or attempts > retry_limit:
                     raise self._call_error(exc, selected_model, attempts, retryable) from exc
-                self._sleep(delay)
+                self._sleep_or_cancel(delay)
                 continue
 
             latency_ms = int((self._monotonic() - started_at) * 1000)
@@ -390,10 +423,31 @@ class LLMClient:
                 cost_usd=cost,
             )
 
+    def _raise_if_cancelled(self) -> None:
+        if self._cancel_fn is not None and self._cancel_fn():
+            raise LLMCancelledError("LLM call cancelled")
+
+    def _sleep_or_cancel(self, seconds: float) -> None:
+        self._raise_if_cancelled()
+        if seconds <= 0:
+            return
+        if self._cancel_fn is None:
+            self._sleep(seconds)
+            return
+        remaining = seconds
+        while remaining > 0:
+            self._raise_if_cancelled()
+            step = min(0.25, remaining)
+            self._sleep(step)
+            remaining -= step
+        self._raise_if_cancelled()
+
     def _wait_out_cooldown(self) -> None:
         remaining = self._cooldown_until - self._monotonic()
         if remaining > 0:
-            self._sleep(remaining)
+            self._sleep_or_cancel(remaining)
+        else:
+            self._raise_if_cancelled()
 
     def _arm_cooldown(self, delay_s: float) -> None:
         self._rate_limit_delay_s = min(

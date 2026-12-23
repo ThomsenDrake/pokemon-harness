@@ -32,6 +32,7 @@ def test_mistral_preset_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert captured["api_key"] == "mistral-test-key"
     assert captured["base_url"] == "https://api.mistral.ai/v1"
+    assert captured["max_retries"] == 0
     assert provider.name == "mistral"
     assert provider.default_model == "mistral-5-flash"
 
