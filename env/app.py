@@ -14,7 +14,6 @@ from starlette.websockets import WebSocketDisconnect
 from env.agent_manager import AgentProcessManager
 from env.emulator import Emulator
 from env.harness_registry import HarnessRegistry
-from env.emulator import file_sha1, rom_title
 from env.models import (
     AgentLaunchRequest,
     HarnessErrorRequest,
@@ -31,7 +30,7 @@ from env.models import (
     StartRunRequest,
     StepRequest,
 )
-from env.paths import ROMS_DIR, default_rom_path, list_rom_files
+from env.paths import list_rom_catalog, resolve_rom_path
 from env.runtime import RuntimeManager
 from env.trace import TraceStore
 
@@ -93,17 +92,7 @@ def create_app(
 
     @api.get("/api/roms")
     async def list_roms() -> list[dict[str, Any]]:
-        default = default_rom_path()
-        out: list[dict[str, Any]] = []
-        for path in list_rom_files():
-            out.append({
-                "filename": path.name,
-                "title": rom_title(path),
-                "sha1": file_sha1(path),
-                "kind": "gba" if path.suffix.lower() == ".gba" else "gb",
-                "default": default is not None and path.name == default.name,
-            })
-        return out
+        return list_rom_catalog()
 
     @api.post("/api/run/start")
     async def start_run(request: StartRunRequest = StartRunRequest()) -> dict[str, object]:
@@ -121,9 +110,7 @@ def create_app(
                 # The UI's Play request may have pinned a ROM for this harness.
                 pending_rom = record.get("pending_rom")
                 if request.rom_path is None and pending_rom:
-                    candidate = ROMS_DIR / pending_rom
-                    if candidate.exists():
-                        request.rom_path = str(candidate)
+                    request.rom_path = pending_rom
         return await manager.start_run(request, agent_info=agent_info)
 
     @api.post("/api/run/stop")
@@ -206,10 +193,8 @@ def create_app(
     async def harness_play(
         harness_id: str, request: HarnessPlayRequest = HarnessPlayRequest()
     ) -> dict[str, Any]:
-        if request.rom is not None:
-            rom_path = ROMS_DIR / request.rom
-            if rom_path.parent != ROMS_DIR or not rom_path.exists():
-                raise HTTPException(status_code=404, detail=f"ROM not found: {request.rom}")
+        if request.rom is not None and resolve_rom_path(request.rom) is None:
+            raise HTTPException(status_code=404, detail=f"ROM not found: {request.rom}")
         try:
             harness_registry.update(
                 harness_id, status="running", error=None, pending_rom=request.rom

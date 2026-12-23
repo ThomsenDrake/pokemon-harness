@@ -1230,7 +1230,8 @@ class GymAgent(PokemonAgent):
                 )
             except LLMCallError as exc:
                 self.emit("llm_error", exc.to_payload())
-                raise
+                # Keep the agent loop alive for long streams (e.g. Mistral): skip the turn.
+                break
             last_response = response
             self._run_cost += response.cost_usd
             raw_msg = response.raw_response.choices[0].message

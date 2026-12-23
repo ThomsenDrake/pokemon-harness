@@ -137,7 +137,7 @@ export function App() {
     listRoms()
       .then((available) => {
         setRoms(available);
-        setSelectedRom((current) => current ?? available.find((r) => r.default)?.filename ?? available[0]?.filename ?? null);
+        setSelectedRom((current) => current ?? available.find((r) => r.default)?.id ?? available[0]?.id ?? null);
       })
       .catch(() => setRoms([]));
   }, []);

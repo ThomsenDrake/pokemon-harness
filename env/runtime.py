@@ -23,7 +23,7 @@ from env.models import (
     StartRunRequest,
     StepRequest,
 )
-from env.paths import ROMS_DIR, RUNS_DIR, STATES_DIR, default_rom_path, resolve_sym_path
+from env.paths import ROMS_DIR, RUNS_DIR, STATES_DIR, resolve_rom_path, resolve_sym_path
 from env.symbols import SymbolMap, parse_sym_file, read_pokemon_labels
 from env.trace import TraceStore, ensure_safe_name, now_iso
 
@@ -302,7 +302,7 @@ class RuntimeManager:
         if self.session is not None:
             await self.stop_run()
 
-        rom_path = Path(request.rom_path) if request.rom_path else default_rom_path()
+        rom_path = resolve_rom_path(request.rom_path)
         if rom_path is None or not rom_path.exists():
             raise HTTPException(
                 status_code=400,
@@ -402,9 +402,7 @@ class RuntimeManager:
 
         rom_meta = source_meta.get("rom") or {}
         rom_filename = rom_meta.get("filename") if isinstance(rom_meta, dict) else None
-        rom_path = (default_rom_path() if not rom_filename else ROMS_DIR / rom_filename)
-        if rom_path is None or not rom_path.exists():
-            rom_path = default_rom_path()
+        rom_path = resolve_rom_path(rom_filename) if rom_filename else resolve_rom_path(None)
         if rom_path is None or not rom_path.exists():
             raise HTTPException(status_code=400, detail="No ROM available to resume run.")
         sym_path = resolve_sym_path(rom_path, None)

@@ -100,6 +100,17 @@ def test_model_escalates_when_stuck() -> None:
     assert meta.model() == meta.config.escalation_model != base
 
 
+def test_model_escalation_stays_on_mistral_start_model(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "mistral")
+    monkeypatch.delenv("POKEMON_ESCALATION_MODEL", raising=False)
+    mistral_model = "custom-mistral-model"
+    monkeypatch.setenv("POKEMON_AGENT_MODEL", mistral_model)
+    meta, _, _, _ = make_meta(escalate_after_turns=3, rollback_after_turns=100)
+    for _ in range(3):
+        meta.observe(overworld(38), 0.0)
+    assert meta.model() == mistral_model
+
+
 def test_budget_verdict() -> None:
     meta, _, _, _ = make_meta(budget_usd=0.5)
     verdict = meta.observe(overworld(38), 0.6)
