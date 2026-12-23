@@ -364,12 +364,26 @@ def run_overlay_writer(
             if len(packet) != frame_size:
                 continue
             if not _write_all(fd, packet, stop):
-                break
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = -1
+                if stop.is_set():
+                    break
+                # ffmpeg/RTMP reconnect closes the reader; wait for the next one.
+                reopened = _open_fifo_write(fifo_path, stop)
+                if reopened is None:
+                    break
+                fd = reopened
+                next_at = time.perf_counter()
+                continue
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         stop.set()
         poller.join(timeout=1.0)
 

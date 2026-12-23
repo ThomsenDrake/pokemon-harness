@@ -244,6 +244,51 @@ def test_compose_script_muxes_short_av(tmp_path: Path) -> None:
     assert "720" in probe.stdout
 
 
+def test_overlay_writer_reopens_after_reader_disconnect(tmp_path: Path) -> None:
+    fifo = tmp_path / "overlay.fifo"
+    os.mkfifo(fifo)
+    proc = subprocess.Popen(
+        [
+            str(ROOT / ".venv" / "bin" / "python"),
+            "-m",
+            "env.stream_overlay",
+            "--fifo",
+            str(fifo),
+            "--fps",
+            "30",
+        ],
+        cwd=str(ROOT),
+    )
+    frame_size = 1280 * 720 * 4
+
+    def _read_frame(reader) -> bytes:
+        buf = bytearray()
+        while len(buf) < frame_size:
+            chunk = reader.read(frame_size - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    try:
+        with open(fifo, "rb", buffering=0) as reader:
+            first = _read_frame(reader)
+        assert len(first) == frame_size
+        time.sleep(0.2)
+        with open(fifo, "rb", buffering=0) as reader:
+            second = _read_frame(reader)
+        assert len(second) == frame_size
+        assert proc.poll() is None
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+            raise AssertionError("overlay writer stayed alive after SIGTERM")
+
+
 def test_overlay_writer_exits_when_cancelled_before_reader(tmp_path: Path) -> None:
     fifo = tmp_path / "overlay.fifo"
     os.mkfifo(fifo)
