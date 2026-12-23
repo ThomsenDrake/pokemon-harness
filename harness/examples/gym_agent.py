@@ -553,6 +553,10 @@ class GymAgent(PokemonAgent):
         map_id = status.get("map_id")
         if not isinstance(map_id, int):
             return
+        # Title/menu RAM reports map 0; recording that visit would pin Pallet
+        # Town's name to "title screen" for the rest of the run.
+        if status.get("game_started") is False:
+            return
         entry = self._world.get(map_id)
         if entry is None:
             entry = {

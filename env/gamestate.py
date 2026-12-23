@@ -32,7 +32,15 @@ BADGE_NAMES = (
 # and after Continue. Boot/title leave wCurMap at 0, which MAP_NAMES reads as
 # Pallet Town, so map id alone cannot tell pre-game from the overworld.
 # pokeblue.sym: 00:d732 wStatusFlags6.
+#
+# The timer bit is also saved in cartridge RAM. MainMenu loads that save before
+# Continue is chosen, which restores the bit while the player is still on the
+# menu. LoadMapData sets wUpdateSpritesEnabled to 1 only after EnterMap; title,
+# menus, and Oak's speech leave it disabled. Battles also disable sprites, so
+# wIsInBattle keeps a fight from looking pre-game.
+# pokeblue.sym: 00:cfcb wUpdateSpritesEnabled, 00:d057 wIsInBattle.
 BIT_GAME_TIMER_COUNTING = 0
+SPRITES_ENABLED = 1
 PREGAME_LOCATION = "title screen"
 
 # Gen 1 text encoding — the subset that appears in names.
@@ -173,11 +181,19 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
 
 
 def _game_session_started(symbols: SymbolMap, read_byte: ReadByte) -> bool | None:
-    """True once SpecialEnterMap has set the play-timer bit; None if unlabeled."""
-    address = symbols.address("wStatusFlags6")
-    if address is None:
+    """True once a map is entered after New Game/Continue; None if unlabeled."""
+    flags_addr = symbols.address("wStatusFlags6")
+    if flags_addr is None:
         return None
-    return bool(read_byte(address) & (1 << BIT_GAME_TIMER_COUNTING))
+    if not (read_byte(flags_addr) & (1 << BIT_GAME_TIMER_COUNTING)):
+        return False
+    sprites_addr = symbols.address("wUpdateSpritesEnabled")
+    battle_addr = symbols.address("wIsInBattle")
+    if sprites_addr is None and battle_addr is None:
+        return True
+    sprites_on = sprites_addr is not None and read_byte(sprites_addr) == SPRITES_ENABLED
+    in_battle = battle_addr is not None and read_byte(battle_addr) != 0
+    return sprites_on or in_battle
 
 
 def _read_party(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, Any]]:
