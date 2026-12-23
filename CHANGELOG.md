@@ -2,8 +2,17 @@
 
 ## 2026-12-23
 
+### Added
+- `env/stream_overlay.py` — parse overlay status JSON, wrap/truncate HUD text, render a 1280×720 (or 1920×1080) RGBA overlay, and stream hold-last RGBA frames on a FIFO.
+- `scripts/stream_compose.sh` — nearest-neighbor integer scale of the Game Boy frame, ffmpeg overlay of the HUD, AAC mux; local file output structured for a later RTMP swap.
+- `scripts/stream_compose_rom_proof.py` — 60s+ pokeblue compose proof with a stub status writer.
+- `tests/test_stream_overlay.py` — status parsing/robustness, wrapping, overlay render, short A/V compose.
+
 ### Changed
+- `env/frame_sink.py` — `write_stream_status()` now uses a unique temp file, `fsync`, and `os.replace`.
 - `env/frame_sink.py` — per-FIFO writer threads with whole-packet writes, nonblocking FIFO open, blocking completion without tearing, and independent A/V transport from one wall-clock thread.
+- `harness/examples/gym_agent.py` — overlay `party_hp` entries include `level` when RAM provides it.
+- `docs/streaming.md` — compositor usage, status schema, 720p default rationale.
 
 ### Added
 - `harness/llm.py` — `mistral` provider preset (`MISTRAL_API_KEY`), `POKEMON_LLM_PROVIDER`, `POKEMON_LLM_MAX_TOKENS`, and `gym_agent_llm_turn_budget()` helpers.
