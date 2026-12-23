@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from env.paths import CONFIGURED_ROM_ID, LOCAL_ROM_ID_PREFIX
+from env.paths import CONFIGURED_ROM_ID
 from harness.client import PokemonEnvClient
 from harness.examples.gym_agent import GymAgent
 from harness.llm import LLMResponse
@@ -59,6 +60,72 @@ def test_list_roms_exposes_configured_entry(client, tmp_path, monkeypatch: pytes
     assert configured["title"] == "POKEMON BLUE"
 
 
+def test_meta_records_configured_rom_selection(
+    client, tmp_path, fake_sym, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import env.paths as paths
+
+    roms_dir = tmp_path / "roms"
+    roms_dir.mkdir()
+    _gb_rom(roms_dir / "pokered.gbc", b"POKEMON RED")
+    external = tmp_path / "pokeblue.gbc"
+    _gb_rom(external, b"POKEMON BLUE")
+    monkeypatch.setattr(paths, "ROMS_DIR", roms_dir)
+    monkeypatch.setenv("POKEMON_ROM_PATH", str(external))
+
+    start = client.post(
+        "/api/run/start",
+        json={"run_id": "resume-cfg", "rom_path": "@configured", "sym_path": str(fake_sym)},
+    )
+    assert start.status_code == 200
+    meta_path = tmp_path / "runs" / "resume-cfg" / "meta.json"
+    meta = __import__("json").loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["rom"]["selection"] == "@configured"
+    assert meta["rom"]["path"] == str(external.resolve())
+    client.post("/api/run/stop")
+
+
+def test_resolve_rom_for_resume_prefers_configured_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from env.emulator import file_sha1
+    from env.paths import CONFIGURED_ROM_ID, resolve_rom_for_resume
+    import env.paths as paths
+
+    roms_dir = tmp_path / "roms"
+    roms_dir.mkdir()
+    local = roms_dir / "pokeblue.gbc"
+    _gb_rom(local, b"POKEMON RED")
+    external = tmp_path / "retail-pokeblue.gbc"
+    _gb_rom(external, b"POKEMON BLUE")
+    monkeypatch.setattr(paths, "ROMS_DIR", roms_dir)
+    monkeypatch.setenv("POKEMON_ROM_PATH", str(external))
+
+    sha = file_sha1(external)
+    resolved = resolve_rom_for_resume(
+        selection=None,
+        path=None,
+        sha1=sha,
+        filename="pokeblue.gbc",
+    )
+    assert resolved is not None and resolved.resolve() == external.resolve()
+
+
+def test_symlink_under_roms_resolves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from env.paths import resolve_rom_path
+    import env.paths as paths
+
+    roms_dir = tmp_path / "roms"
+    roms_dir.mkdir()
+    external = tmp_path / "library" / "pokeblue.gbc"
+    external.parent.mkdir()
+    _gb_rom(external, b"POKEMON BLUE")
+    link = roms_dir / "pokeblue.gbc"
+    link.symlink_to(external)
+    monkeypatch.setattr(paths, "ROMS_DIR", roms_dir)
+    assert resolve_rom_path("pokeblue.gbc") == link
+
+
 def test_play_with_local_id_does_not_override_configured_default_on_start(
     client, tmp_path, fake_sym, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -69,11 +136,10 @@ def test_play_with_local_id_does_not_override_configured_default_on_start(
 
     reg = client.post("/api/harness/register", json={"name": "ROM test"}).json()
     harness_id = reg["id"]
-    # UI picked the duplicate-named local ROM; start resolves that id explicitly.
-    local_id = f"{LOCAL_ROM_ID_PREFIX}pokeblue.gbc"
+    # UI picked the local ROM under roms/ (distinct from configured external path).
     assert client.post(
         f"/api/harness/{harness_id}/play",
-        json={"rom": local_id},
+        json={"rom": "pokeblue.gbc"},
     ).status_code == 200
 
     start = client.post(

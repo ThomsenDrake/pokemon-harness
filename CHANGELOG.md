@@ -16,9 +16,10 @@
 
 ### Fixed
 - `harness/meta.py` — non-OpenRouter providers keep the starting model on meta escalation unless `POKEMON_ESCALATION_MODEL` is set; OpenRouter still defaults to `openai/gpt-5-mini`.
-- `harness/examples/gym_agent.py` — LLM failures emit `llm_error` and skip the turn instead of crashing the agent loop.
+- `harness/examples/gym_agent.py` — LLM failures emit `llm_error` and skip the turn instead of crashing the agent loop; skipped turns do not advance meta rollback/escalation counters.
 - `env/paths.py`, `env/app.py`, `ui/` — configured `POKEMON_ROM_PATH` appears in the ROM catalog (`@configured`), resolves server-side, and wins when play omits `rom`; duplicate basenames use `local:<name>`.
-- `env/paths.py` — `POKEMON_SYM_PATH` applies only to the configured ROM; other games use per-ROM sym discovery.
+- `env/paths.py` — `POKEMON_SYM_PATH` applies only to the configured ROM; other games use per-ROM sym discovery; resume resolves ROM by stored selection/path/checksum; symlinked `roms/` entries work.
+- `env/runtime.py` — run `meta.json` records ROM `selection` and `path` for resume.
 - `docs/streaming.md` — headless gym play via `POST /api/harness/{id}/play` with an empty body.
 
 ### Added

@@ -121,6 +121,90 @@ def _safe_resolve(path: Path) -> Path | None:
         return None
 
 
+def _safe_rom_basename(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name
+
+
+def _roms_dir_entry(name: str) -> Path | None:
+    """A direct child of ``roms/`` (symlinks to out-of-tree targets are allowed)."""
+    if not _safe_rom_basename(name):
+        return None
+    candidate = ROMS_DIR / name
+    if not candidate.is_file():
+        return None
+    if candidate.parent.resolve() != ROMS_DIR.resolve():
+        return None
+    return candidate
+
+
+def catalog_rom_ids() -> set[str]:
+    return {entry["id"] for entry in list_rom_catalog()}
+
+
+def infer_rom_selection(rom_path: Path) -> str | None:
+    """Best-effort catalog id for a resolved ROM path (for run metadata)."""
+    resolved = _safe_resolve(rom_path)
+    if resolved is None:
+        return None
+    cfg = configured_rom_path()
+    if cfg is not None and _safe_resolve(cfg) == resolved:
+        return CONFIGURED_ROM_ID
+    for local in list_rom_files():
+        if _safe_resolve(local) == resolved:
+            if cfg is not None and local.name == cfg.name and _safe_resolve(cfg) != resolved:
+                return f"{LOCAL_ROM_ID_PREFIX}{local.name}"
+            return local.name
+    return str(resolved)
+
+
+def resolve_rom_by_sha1(sha1: str, *, filename_hint: str | None = None) -> Path | None:
+    from env.emulator import file_sha1
+
+    candidates: list[Path] = []
+    cfg = configured_rom_path()
+    if cfg is not None:
+        candidates.append(cfg)
+    candidates.extend(list_rom_files())
+    if filename_hint:
+        local = _roms_dir_entry(filename_hint)
+        if local is not None and local not in candidates:
+            candidates.append(local)
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and file_sha1(candidate) == sha1:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def resolve_rom_for_resume(
+    *,
+    selection: str | None,
+    path: str | None,
+    sha1: str | None,
+    filename: str | None,
+) -> Path | None:
+    """Re-resolve the ROM for checkpoint resume (configured, legacy, or local)."""
+    from env.emulator import file_sha1
+
+    if selection:
+        candidate = resolve_rom_path(selection)
+        if candidate is not None and (not sha1 or file_sha1(candidate) == sha1):
+            return candidate
+    if path:
+        candidate = Path(path)
+        if candidate.is_file() and (not sha1 or file_sha1(candidate) == sha1):
+            return candidate
+    if sha1:
+        matched = resolve_rom_by_sha1(sha1, filename_hint=filename)
+        if matched is not None:
+            return matched
+    if filename:
+        return resolve_rom_path(filename)
+    return resolve_rom_path(None)
+
+
 def resolve_rom_path(selection: str | None = None) -> Path | None:
     """Resolve a launcher ROM id, bare filename, or absolute path."""
     if selection is None or selection == "":
@@ -128,16 +212,9 @@ def resolve_rom_path(selection: str | None = None) -> Path | None:
     if selection == CONFIGURED_ROM_ID:
         return configured_rom_path()
     if selection.startswith(LOCAL_ROM_ID_PREFIX):
-        name = selection[len(LOCAL_ROM_ID_PREFIX):]
-        local = ROMS_DIR / name
-        if local.is_file() and _safe_resolve(local) is not None:
-            if _safe_resolve(local).parent == _safe_resolve(ROMS_DIR):
-                return local
-        return None
-    local = ROMS_DIR / selection
-    if local.is_file() and _safe_resolve(local) is not None:
-        if _safe_resolve(local).parent == _safe_resolve(ROMS_DIR):
-            return local
+        return _roms_dir_entry(selection[len(LOCAL_ROM_ID_PREFIX):])
+    if _roms_dir_entry(selection) is not None:
+        return _roms_dir_entry(selection)
     absolute = Path(selection)
     if absolute.is_file():
         return absolute

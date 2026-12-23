@@ -30,7 +30,7 @@ from env.models import (
     StartRunRequest,
     StepRequest,
 )
-from env.paths import list_rom_catalog, resolve_rom_path
+from env.paths import catalog_rom_ids, list_rom_catalog, resolve_rom_path
 from env.runtime import RuntimeManager
 from env.trace import TraceStore
 
@@ -193,7 +193,7 @@ def create_app(
     async def harness_play(
         harness_id: str, request: HarnessPlayRequest = HarnessPlayRequest()
     ) -> dict[str, Any]:
-        if request.rom is not None and resolve_rom_path(request.rom) is None:
+        if request.rom is not None and request.rom not in catalog_rom_ids():
             raise HTTPException(status_code=404, detail=f"ROM not found: {request.rom}")
         try:
             harness_registry.update(

@@ -931,9 +931,15 @@ class GymAgent(PokemonAgent):
                     self._client.set_speed("paused")
 
                 try:
-                    self._play_one_turn()
+                    counted_turn = self._play_one_turn()
                     # Meta supervision: milestones, rollback, budget.
-                    verdict = self._meta.observe(self._status(), self._run_cost)
+                    if counted_turn:
+                        verdict = self._meta.observe(self._status(), self._run_cost)
+                    else:
+                        verdict = {
+                            "rolled_back": False,
+                            "over_budget": self._run_cost >= self._meta.config.budget_usd,
+                        }
                 finally:
                     if restore_speed is not None:
                         self._client.set_speed(restore_speed)
@@ -1165,17 +1171,18 @@ class GymAgent(PokemonAgent):
             return True
         return False
 
-    def _play_one_turn(self) -> None:
+    def _play_one_turn(self) -> bool:
+        """Run one agent turn. False when an LLM failure skipped the decision (not gameplay)."""
         if self._recover_lab_softlock():
-            return  # recovered from the lab softlock; resume normally next turn
+            return True
         if self._step_off_frlg_pallet_door():
-            return
+            return True
         if self._advance_frlg_oak_scene():
-            return
+            return True
         if self._finish_frlg_lab_departure():
-            return
+            return True
         if self._enter_frlg_route1_from_pallet():
-            return
+            return True
         self._autoplay_cutscene()
         # Let any in-flight overworld transition (a map-change fade, the tail of a
         # step animation) finish before we screenshot. Otherwise the agent pauses
@@ -1214,6 +1221,7 @@ class GymAgent(PokemonAgent):
         model = self._meta.model()
         actions: list[dict[str, Any]] = []
         last_response = None
+        llm_failed = False
         for _ in range(MAX_TOOL_CALLS_PER_TURN):
             if self.should_stop():
                 break
@@ -1231,6 +1239,7 @@ class GymAgent(PokemonAgent):
             except LLMCallError as exc:
                 self.emit("llm_error", exc.to_payload())
                 # Keep the agent loop alive for long streams (e.g. Mistral): skip the turn.
+                llm_failed = True
                 break
             last_response = response
             self._run_cost += response.cost_usd
@@ -1316,6 +1325,8 @@ class GymAgent(PokemonAgent):
             max_msgs = 1 + MAX_HISTORY_TURNS * 2
             if len(self._history) > max_msgs:
                 self._history = [self._history[0]] + self._history[-(MAX_HISTORY_TURNS * 2):]
+
+        return not llm_failed
 
     def _write_overlay_status(
         self,

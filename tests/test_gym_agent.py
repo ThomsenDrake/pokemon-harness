@@ -102,6 +102,17 @@ def test_record_wall_ignores_battle_state() -> None:
     assert agent._walls == {}
 
 
+def test_llm_failure_skips_meta_observe() -> None:
+    agent = make_agent()
+    with patch.object(agent, "_play_one_turn", return_value=False), patch.object(
+        agent, "should_stop", side_effect=[False, True]
+    ), patch.object(agent, "state", return_value={"rom": {"filename": "pokeblue.gbc"}}), patch.object(
+        agent._meta, "observe"
+    ) as observe:
+        agent.run()
+    observe.assert_not_called()
+
+
 def test_goto_refuses_to_move_while_in_battle() -> None:
     agent = make_agent()
     battle_status = {"map_id": 787, "map_name": "Route 1", "battle": {"kind": "wild"}}
