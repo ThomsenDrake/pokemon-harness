@@ -35,6 +35,8 @@ def test_state_and_screenshot(client: TestClient, fake_rom: Path, fake_sym: Path
     assert state["rom"]["title"] == "POKEMON RED"
     assert state["pokemon"]["x"] == 3
     assert state["pokemon"]["y"] == 6
+    assert state["sram"]["fingerprint"]
+    assert "checksum" in state["sram"]
 
     screenshot = client.get("/api/screenshot.png")
 

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from harness.examples.gym_agent import (
+    AUTO_SAVE_HINT,
+    DEFAULT_INGAME_SAVE_INTERVAL_SEC,
     SAVE_MENU_HINT,
     GymAgent,
     _cached,
@@ -738,3 +741,469 @@ def test_continue_boot_ignores_party_menu_after_overworld(monkeypatch) -> None:
          patch.object(agent, "press") as press:
         assert agent._autoplay_continue_save() == 0
     press.assert_not_called()
+
+
+def _safe_overworld_pokemon(**overrides):
+    pokemon = {
+        "joy_ignore": 0,
+        "status_flags5": 0,
+        "in_battle": 0,
+        "font_loaded": 0,
+        "walk_counter": 0,
+        "sprites_enabled": 1,
+        "status_flags3": 0,
+        "status_flags4": 0,
+        "status_flags6": 0x01,
+        "status_flags7": 0,
+        "movement_flags": 0,
+        "window_y": 0x90,
+        "menu_state": 0,
+        "max_menu_item": 0,
+        "top_menu_x": 0,
+        "top_menu_y": 0,
+        "x": 5,
+        "y": 6,
+        "party_count": 1,
+    }
+    pokemon.update(overrides)
+    return pokemon
+
+
+def _safe_overworld_state(**pokemon_overrides):
+    return {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": _safe_overworld_pokemon(**pokemon_overrides),
+        "status": {
+            "game_started": True,
+            "battle": None,
+            "map_id": 12,
+            "map_name": "Route 1",
+            "badges": [],
+            "party": [{"nickname": "SQUIRTLE", "level": 8}],
+        },
+        "sram": {"valid": True, "checksum": 17, "fingerprint": "before-save"},
+    }
+
+
+class FakeIngameSaveGame:
+    """Minimal Gen 1 START/SAVE/YES machine driven by the same RAM labels."""
+
+    def __init__(
+        self,
+        *,
+        has_dex: bool = False,
+        start_cursor: int = 0,
+        yes_cursor: int = 0,
+        start_menu_opens: bool = True,
+        broken_start_menu: bool = False,
+        sram_changes: bool = True,
+        second_yes_prompt: bool = False,
+    ) -> None:
+        self.has_dex = has_dex
+        self.phase = "overworld"
+        self.cursor = start_cursor
+        self.yes_cursor = yes_cursor
+        self.start_menu_opens = start_menu_opens
+        self.broken_start_menu = broken_start_menu
+        self.sram_changes = sram_changes
+        self.second_yes_prompt = second_yes_prompt
+        self.yes_prompts_seen = 0
+        self.fingerprint = "before-save"
+        self.presses: list[str] = []
+        self.badges: list[str] = []
+        self.dialogue = False
+        self.sram_valid = True
+
+    def _save_index(self) -> int:
+        return 4 if self.has_dex else 3
+
+    def _max_item(self) -> int:
+        return 7 if self.has_dex else 6
+
+    def state(self) -> dict:
+        if self.phase == "overworld":
+            payload = _safe_overworld_state()
+            payload["status"]["badges"] = list(self.badges)
+            payload["sram"] = {
+                "valid": self.sram_valid,
+                "checksum": 17,
+                "fingerprint": self.fingerprint,
+            }
+            if self.dialogue:
+                payload["pokemon"]["joy_ignore"] = 0xFF
+                payload["pokemon"]["font_loaded"] = 1
+                payload["pokemon"]["window_y"] = 0x70
+            return payload
+        pokemon = _safe_overworld_pokemon(
+            font_loaded=1,
+            sprites_enabled=0,
+            window_y=0x70,
+            menu_state=self.cursor if self.phase == "start" else self.yes_cursor,
+            max_menu_item=(2 if self.broken_start_menu else self._max_item()) if self.phase == "start" else 1,
+            top_menu_x=0x0B if self.phase == "start" else 0x01,
+            top_menu_y=0x02 if self.phase == "start" else 0x08,
+        )
+        if self.phase == "saved_text":
+            pokemon["max_menu_item"] = 0
+            pokemon["menu_state"] = 0
+        return {
+            "rom": {"filename": "pokeblue.gb"},
+            "pokemon": pokemon,
+            "status": {
+                "game_started": True,
+                "battle": None,
+                "map_id": 12,
+                "map_name": "Route 1",
+                "badges": list(self.badges),
+                "party": [{"nickname": "SQUIRTLE", "level": 8}],
+            },
+            "sram": {
+                "valid": self.sram_valid,
+                "checksum": 17,
+                "fingerprint": self.fingerprint,
+            },
+        }
+
+    def press(self, button: str) -> None:
+        self.presses.append(button)
+        if self.phase == "overworld":
+            if self.dialogue and button in {"A", "B"}:
+                self.dialogue = False
+                return
+            if button == "START" and self.start_menu_opens:
+                self.phase = "start"
+            return
+        if self.phase == "start":
+            if button == "DOWN":
+                self.cursor = min(self.cursor + 1, self._max_item() - 1)
+            elif button == "UP":
+                self.cursor = max(self.cursor - 1, 0)
+            elif button == "A" and self.cursor == self._save_index():
+                self.phase = "save_prompt"
+                self.yes_prompts_seen = 1
+            elif button in {"B", "START"}:
+                self.phase = "overworld"
+            return
+        if self.phase == "save_prompt":
+            if button == "UP":
+                self.yes_cursor = 0
+            elif button == "DOWN":
+                self.yes_cursor = 1
+            elif button == "A" and self.yes_cursor == 0:
+                if self.second_yes_prompt and self.yes_prompts_seen == 1:
+                    self.yes_prompts_seen = 2
+                    self.yes_cursor = 0
+                    return
+                self.phase = "saved_text"
+                if self.sram_changes:
+                    self.fingerprint = "after-save"
+            elif button == "B":
+                self.phase = "start"
+            return
+        if self.phase == "saved_text" and button in {"A", "B"}:
+            self.phase = "overworld"
+
+    def sequence(self, _steps: list) -> None:
+        return None
+
+
+def _run_save(agent: GymAgent, game: FakeIngameSaveGame) -> bool:
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        return agent._autoplay_ingame_save()
+
+
+def test_default_ingame_save_interval_is_thirty_minutes(monkeypatch) -> None:
+    monkeypatch.delenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", raising=False)
+    assert DEFAULT_INGAME_SAVE_INTERVAL_SEC == 1800.0
+    assert make_agent()._ingame_save_interval_sec() == 1800.0
+
+
+def test_safe_gating_allows_free_overworld() -> None:
+    agent = make_agent()
+    safe, reason = agent._safe_to_ingame_save(_safe_overworld_state())
+    assert safe is True
+    assert reason == "ok"
+
+
+def test_safe_gating_blocks_battle_text_warp_and_missing_labels() -> None:
+    agent = make_agent()
+    battle = _safe_overworld_state()
+    battle["status"]["battle"] = {"kind": "wild"}
+    assert agent._safe_to_ingame_save(battle) == (False, "in_battle")
+
+    text = _safe_overworld_state(font_loaded=1, window_y=0x70)
+    assert agent._safe_to_ingame_save(text)[0] is False
+
+    warp = _safe_overworld_state(status_flags6=0x01 | 0x08)
+    assert agent._safe_to_ingame_save(warp) == (False, "mid_warp")
+
+    locked = _safe_overworld_state(joy_ignore=0xFF)
+    assert agent._safe_to_ingame_save(locked) == (False, "joy_ignore")
+
+    missing = _safe_overworld_state()
+    missing["pokemon"]["window_y"] = None
+    assert agent._safe_to_ingame_save(missing) == (False, "missing_ram_labels")
+
+
+def test_start_menu_save_index_both_layouts() -> None:
+    agent = make_agent()
+    no_dex = _safe_overworld_pokemon(top_menu_x=0x0B, top_menu_y=0x02, max_menu_item=6)
+    with_dex = _safe_overworld_pokemon(top_menu_x=0x0B, top_menu_y=0x02, max_menu_item=7)
+    assert agent._start_menu_save_index(no_dex) == 3
+    assert agent._start_menu_save_index(with_dex) == 4
+    assert agent._start_menu_save_index(_safe_overworld_pokemon(max_menu_item=6)) is None
+
+
+def test_ingame_save_navigates_menu_without_pokedex(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=False, start_cursor=0)
+    assert _run_save(agent, game) is True
+    assert game.phase == "overworld"
+    assert game.fingerprint == "after-save"
+    assert game.presses[0] == "START"
+    assert "DOWN" in game.presses
+    assert game.presses.count("A") >= 2
+
+
+def test_ingame_save_navigates_menu_with_pokedex(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=True, start_cursor=1)
+    assert _run_save(agent, game) is True
+    assert game.phase == "overworld"
+    # SAVE is item 4 with the Pokédex; cursor started on 1 so it must walk down.
+    assert game.presses.count("DOWN") >= 3
+
+
+def test_ingame_save_moves_yes_cursor_off_no(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=False, start_cursor=3, yes_cursor=1)
+    assert _run_save(agent, game) is True
+    assert "UP" in game.presses
+    assert game.fingerprint == "after-save"
+
+
+def test_ingame_save_confirms_second_overwrite_prompt(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=False, start_cursor=3, second_yes_prompt=True)
+    assert _run_save(agent, game) is True
+    assert game.yes_prompts_seen == 2
+    assert game.fingerprint == "after-save"
+
+
+def test_ingame_save_fails_when_sram_unchanged_and_backs_out(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=False, start_cursor=3, sram_changes=False)
+    emitted: list[dict] = []
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit", side_effect=lambda _t, payload: emitted.append(payload)), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        assert agent._autoplay_ingame_save() is False
+    assert game.phase == "overworld"
+    assert any(item.get("result") == "failed" and item.get("reason") == "sram_unchanged" for item in emitted)
+
+
+def test_ingame_save_backs_out_when_start_menu_missing(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(broken_start_menu=True)
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        assert agent._autoplay_ingame_save() is False
+    assert "START" in game.presses
+    assert "B" in game.presses
+    assert game.phase == "overworld"
+
+
+def test_ingame_save_waits_for_interval(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.delenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", raising=False)
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "emit"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0):
+        assert agent._autoplay_ingame_save() is False
+    assert game.presses == []
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "emit"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0 + 1799.0):
+        assert agent._autoplay_ingame_save() is False
+    assert game.presses == []
+
+
+def test_ingame_save_disabled_at_zero(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "0")
+    agent = make_agent()
+    game = FakeIngameSaveGame()
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press") as press:
+        assert agent._autoplay_ingame_save() is False
+    press.assert_not_called()
+
+
+def test_ingame_save_skipped_without_matching_save(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    state = _safe_overworld_state()
+    state["rom"] = {"filename": "pokered.gb"}
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "press") as press, \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        assert agent._autoplay_ingame_save() is False
+    press.assert_not_called()
+
+
+def test_ingame_save_skipped_without_sav_path(monkeypatch) -> None:
+    monkeypatch.delenv("POKEMON_SAV_PATH", raising=False)
+    agent = make_agent()
+    with patch.object(agent, "press") as press, patch.object(agent, "state") as state:
+        assert agent._autoplay_ingame_save() is False
+    press.assert_not_called()
+    state.assert_not_called()
+
+
+def test_observation_says_saving_is_automatic(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.delenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", raising=False)
+    agent = make_agent()
+    status = {"map_id": 12, "map_name": "Route 1", "party": [], "badges": [], "money": 0}
+    with patch.object(agent, "state", return_value={"rom": {"filename": "pokeblue.gb"}, "pokemon": {"x": 5, "y": 6}}):
+        text = agent._observation_text(status)
+    assert AUTO_SAVE_HINT in text
+    assert SAVE_MENU_HINT in text
+
+
+def test_observation_omits_autosave_hint_when_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "0")
+    agent = make_agent()
+    status = {"map_id": 12, "map_name": "Route 1", "party": [], "badges": [], "money": 0}
+    with patch.object(agent, "state", return_value={"rom": {"filename": "pokeblue.gb"}, "pokemon": {"x": 5, "y": 6}}):
+        text = agent._observation_text(status)
+    assert AUTO_SAVE_HINT not in text
+    assert SAVE_MENU_HINT in text
+
+
+def test_badge_and_pokecenter_request_a_save(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    first = _safe_overworld_state()
+    agent._update_ingame_save_triggers(first["status"])
+    assert agent._pending_event_save is False
+    badge = dict(first["status"])
+    badge["badges"] = ["Boulder"]
+    agent._update_ingame_save_triggers(badge)
+    assert agent._pending_event_save is True
+    agent._pending_event_save = False
+    center = dict(badge)
+    center["map_id"] = 41
+    center["map_name"] = "Viridian Pokecenter"
+    agent._update_ingame_save_triggers(center)
+    assert agent._pending_event_save is True
+
+
+def test_ingame_save_skipped_when_sram_invalid(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+    game.sram_valid = False
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press") as press, \
+         patch.object(agent, "emit"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        assert agent._autoplay_ingame_save() is False
+    press.assert_not_called()
+    assert game.phase == "overworld"
+    assert game.fingerprint == "before-save"
+
+
+def test_boulder_badge_saves_before_journey_complete(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    monkeypatch.delenv("POKEMON_MAX_TURNS", raising=False)
+    monkeypatch.delenv("POKEMON_STALL_TURNS", raising=False)
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+
+    class _Journey:
+        def __init__(self) -> None:
+            self.complete = False
+            self.state = SimpleNamespace(reached=[])
+            self.config = SimpleNamespace(budget_usd=999.0)
+            self.milestones: list = []
+
+        def current_milestone(self):
+            if self.complete:
+                return None
+            return type("M", (), {"label": "Beat Brock — Boulder Badge", "key": "boulder-badge"})()
+
+        def observe(self, status, _cost):
+            if "Boulder" in (status.get("badges") or []):
+                self.complete = True
+                self.state.reached = ["boulder-badge"]
+            return {"rolled_back": False, "over_budget": False}
+
+    journey = _Journey()
+    agent._meta = journey  # type: ignore[assignment]
+    # Baseline badges as they would be after earlier overworld turns.
+    agent._last_save_badges = ()
+    agent._last_save_map_id = 12
+    agent._ingame_save_clock = 100.0
+
+    def award_boulder() -> bool:
+        game.badges = ["Boulder"]
+        game.dialogue = True
+        return True
+
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent, "_play_one_turn", side_effect=award_boulder), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0):
+        agent.run()
+
+    assert journey.complete is True
+    assert "A" in game.presses
+    assert "START" in game.presses
+    assert game.fingerprint == "after-save"
+    assert game.phase == "overworld"
+

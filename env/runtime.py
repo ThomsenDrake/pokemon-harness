@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -11,7 +12,16 @@ from typing import Any, Callable
 from fastapi import HTTPException, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
-from env.emulator import Emulator, create_emulator, file_sha1, png_sha256, rom_title
+from env.emulator import (
+    Emulator,
+    GEN1_MAIN_SAVE_CHECKSUM,
+    GEN1_SRAM_SIZE,
+    create_emulator,
+    file_sha1,
+    gen1_sram_valid,
+    png_sha256,
+    rom_title,
+)
 from env.gamestate import read_game_status
 from env.gamestate_gen3 import read_game_status_gen3
 from env.models import (
@@ -38,6 +48,30 @@ from env.trace import TraceStore, ensure_safe_name, now_iso
 
 EmulatorFactory = Callable[[Path, Path | None], Emulator]
 logger = logging.getLogger("pokemon_harness.runtime")
+
+
+def _sram_fingerprint(emulator: Emulator) -> dict[str, Any] | None:
+    """Compact Gen 1 cartridge-RAM identity for save verification.
+
+    The raw 32 KiB dump is not included: the Gym Agent only needs to know
+    whether SRAM changed and whether the main checksum is valid.
+    """
+    dump = getattr(emulator, "dump_sram", None)
+    if dump is None:
+        return None
+    try:
+        data = dump()
+    except Exception:
+        logger.exception("sram fingerprint dump failed")
+        return None
+    if not isinstance(data, (bytes, bytearray)) or len(data) != GEN1_SRAM_SIZE:
+        return None
+    raw = bytes(data)
+    return {
+        "valid": gen1_sram_valid(raw),
+        "checksum": raw[GEN1_MAIN_SAVE_CHECKSUM],
+        "fingerprint": hashlib.sha256(raw).hexdigest(),
+    }
 
 
 def _list_state_files(directory: Path, frames_by_name: dict[str, int]) -> list[dict[str, Any]]:
@@ -224,7 +258,7 @@ class Session:
             }
         else:
             pokemon = read_pokemon_labels(self.symbols, self.emulator.read_memory_byte)
-        return {
+        payload = {
             "run_id": self.run_id,
             "running": self.running,
             "frame": self.emulator.frame,
@@ -239,6 +273,9 @@ class Session:
             "pokemon": pokemon,
             "status": status,
         }
+        if not self.is_gba:
+            payload["sram"] = _sram_fingerprint(self.emulator)
+        return payload
 
     def position_snapshot(self) -> dict[str, Any]:
         """Cheap pokemon-label read used to annotate env action events with position diffs.

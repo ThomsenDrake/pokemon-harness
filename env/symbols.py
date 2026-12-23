@@ -53,6 +53,23 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     # wStatusFlags5 bit 6 = the player is under scripted/simulated movement
     # (cutscenes like Oak walking you to the lab). wJoyIgnore alone misses these.
     "status_flags5": ("wStatusFlags5",),
+    # Extra pret labels used by the Gym Agent in-game save gate and START/SAVE
+    # menu driver. Missing labels stay None so older .sym files still load.
+    "max_menu_item": ("wMaxMenuItem",),
+    "top_menu_x": ("wTopMenuItemX",),
+    "top_menu_y": ("wTopMenuItemY",),
+    "menu_watched_keys": ("wMenuWatchedKeys",),
+    "in_battle": ("wIsInBattle",),
+    "font_loaded": ("wFontLoaded",),
+    "walk_counter": ("wWalkCounter",),
+    "sprites_enabled": ("wUpdateSpritesEnabled",),
+    "status_flags3": ("wStatusFlags3",),
+    "status_flags4": ("wStatusFlags4",),
+    "status_flags6": ("wStatusFlags6",),
+    "status_flags7": ("wStatusFlags7",),
+    "movement_flags": ("wMovementFlags",),
+    "window_y": ("hWY",),
+    "save_file_status": ("wSaveFileStatus",),
 }
 
 
