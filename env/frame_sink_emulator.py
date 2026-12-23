@@ -73,6 +73,12 @@ class FrameSinkEmulator:
         if persist is not None:
             persist(force=force)
 
+    def dump_sram(self) -> bytes | None:
+        dump = getattr(self._inner, "dump_sram", None)
+        if dump is None:
+            return None
+        return dump()
+
     def stop(self) -> None:
         self._sink.stop()
         self._inner.tick = self._original_tick  # type: ignore[method-assign]

@@ -53,6 +53,8 @@ class Emulator(Protocol):
 
     def read_memory_byte(self, address: int) -> int: ...
 
+    def dump_sram(self) -> bytes | None: ...
+
     def stop(self) -> None: ...
 
 
@@ -277,6 +279,13 @@ class PyBoyEmulator:
     def persist_sram(self, *, force: bool = False) -> None:
         self._maybe_persist_sram(force=force)
 
+    def dump_sram(self) -> bytes | None:
+        try:
+            return dump_cartridge_sram(self.pyboy)
+        except Exception:
+            logger.exception("cartridge RAM dump failed")
+            return None
+
     def tick(self, frames: int = 1) -> None:
         for _ in range(frames):
             self.pyboy.tick()
@@ -468,6 +477,9 @@ class MGBAEmulator:
     def persist_sram(self, *, force: bool = False) -> None:
         return None
 
+    def dump_sram(self) -> bytes | None:
+        return None
+
     def stop(self) -> None:
         return None
 
@@ -581,6 +593,12 @@ class FakeEmulator:
 
     def persist_sram(self, *, force: bool = False) -> None:
         return None
+
+    def dump_sram(self) -> bytes | None:
+        blob = getattr(self, "sram", None)
+        if isinstance(blob, (bytes, bytearray)) and len(blob) == GEN1_SRAM_SIZE:
+            return bytes(blob)
+        return bytes(GEN1_SRAM_SIZE)
 
     def stop(self) -> None:
         return None

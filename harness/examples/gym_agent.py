@@ -24,6 +24,7 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 
 from dotenv import load_dotenv
@@ -73,6 +74,61 @@ MAX_CONTINUE_MENU_PRESSES = 16
 TITLE_DEBUG_PLAYER_NAME = "NINTEN"
 SAVE_MENU_HINT = (
     "SAVE: a saved game exists. On the main menu, always choose CONTINUE, never NEW GAME."
+)
+AUTO_SAVE_HINT = (
+    "SAVE: progress is saved automatically. Do not open START to save."
+)
+DEFAULT_INGAME_SAVE_INTERVAL_SEC = 1800.0
+INGAME_SAVE_MENU_SETTLE_FRAMES = 60
+INGAME_SAVE_WRITE_WAIT_FRAMES = 240
+MAX_INGAME_SAVE_MENU_STEPS = 10
+MAX_INGAME_SAVE_BACKOUT_PRESSES = 12
+MAX_INGAME_SAVE_POLLS = 8
+# pret DrawStartMenu: first item at (11,2). wMaxMenuItem is 6 without the
+# Pokédex and 7 with it; SAVE sits at cursor 3 or 4 respectively.
+START_MENU_TOP_X = 0x0B
+START_MENU_TOP_Y = 0x02
+START_MENU_MAX_NO_DEX = 6
+START_MENU_MAX_DEX = 7
+START_MENU_SAVE_NO_DEX = 3
+START_MENU_SAVE_DEX = 4
+YES_NO_MAX_MENU_ITEM = 1
+YES_MENU_ITEM = 0
+WINDOW_HIDDEN_Y = 0x90
+# pret constants/ram_constants.asm
+BIT_SCRIPTED_NPC_MOVEMENT = 1 << 0
+BIT_DISABLE_JOYPAD = 1 << 5
+BIT_SCRIPTED_MOVEMENT_STATE = 1 << 7
+BIT_WARP_FROM_CUR_SCRIPT = 1 << 3
+BIT_ON_DUNGEON_WARP = 1 << 4
+BIT_LINK_CONNECTED = 1 << 6
+BIT_FLY_OR_DUNGEON_WARP = 1 << 2
+BIT_FLY_WARP = 1 << 3
+BIT_DUNGEON_WARP = 1 << 4
+BIT_ESCAPE_WARP = 1 << 6
+BIT_FORCED_WARP = 1 << 2
+BIT_EXITING_DOOR = 1 << 1
+BIT_FONT_LOADED = 1 << 0
+WARP_STATUS_FLAGS6 = (
+    BIT_FLY_OR_DUNGEON_WARP | BIT_FLY_WARP | BIT_DUNGEON_WARP | BIT_ESCAPE_WARP
+)
+INGAME_SAVE_REQUIRED_LABELS = (
+    "joy_ignore",
+    "status_flags5",
+    "in_battle",
+    "font_loaded",
+    "walk_counter",
+    "sprites_enabled",
+    "status_flags3",
+    "status_flags4",
+    "status_flags6",
+    "status_flags7",
+    "movement_flags",
+    "window_y",
+    "menu_state",
+    "max_menu_item",
+    "top_menu_x",
+    "top_menu_y",
 )
 
 SYSTEM_PROMPT = """\
@@ -381,6 +437,13 @@ class GymAgent(PokemonAgent):
         # Set after Continue (or an already-started overworld) so later in-game
         # menus that disable sprites cannot retrigger the boot sequence.
         self._continue_boot_done = False
+        # Wall-clock of the last in-game save attempt (or the first overworld
+        # sighting). None until a matching Gen 1 battery-save session is live.
+        self._ingame_save_clock: float | None = None
+        self._last_save_badges: tuple[str, ...] | None = None
+        self._last_save_map_id: int | None = None
+        self._pending_event_save = False
+        self._unsafe_save_logged = False
         # Softlock recovery: track how long the player has been frozen on one tile, to
         # escape the known-hard Oak's-lab rival cutscene via the post-starter checkpoint.
         self._frozen_xy: tuple[Any, Any, Any] | None = None
@@ -488,6 +551,11 @@ class GymAgent(PokemonAgent):
         )
         if self._battery_save_for_run(state):
             lines.append(SAVE_MENU_HINT)
+            if (
+                self._ingame_save_interval_sec() > 0
+                and self._gen1_rom_loaded(state)
+            ):
+                lines.append(AUTO_SAVE_HINT)
         if self._input_locked():
             lines.append(
                 "!! CUTSCENE / SCRIPTED SCENE ACTIVE: movement is locked by the game. "
@@ -1162,6 +1230,290 @@ class GymAgent(PokemonAgent):
             )
         return rounds
 
+    def _ingame_save_interval_sec(self) -> float:
+        raw = os.environ.get("POKEMON_INGAME_SAVE_INTERVAL_SEC", "").strip()
+        if not raw:
+            return DEFAULT_INGAME_SAVE_INTERVAL_SEC
+        try:
+            value = float(raw)
+        except ValueError:
+            return DEFAULT_INGAME_SAVE_INTERVAL_SEC
+        return value if value > 0 else 0.0
+
+    def _label_int(self, pokemon: dict[str, Any], key: str) -> int | None:
+        value = pokemon.get(key)
+        return value if isinstance(value, int) else None
+
+    def _sram_fingerprint(self, state: dict[str, Any]) -> str | None:
+        sram = state.get("sram")
+        if not isinstance(sram, dict):
+            return None
+        fingerprint = sram.get("fingerprint")
+        return fingerprint if isinstance(fingerprint, str) and fingerprint else None
+
+    def _sram_valid(self, state: dict[str, Any]) -> bool:
+        sram = state.get("sram")
+        return isinstance(sram, dict) and sram.get("valid") is True
+
+    def _update_ingame_save_triggers(self, status: dict[str, Any]) -> None:
+        badges = tuple(str(name) for name in (status.get("badges") or []))
+        if self._last_save_badges is None:
+            self._last_save_badges = badges
+        elif set(badges) - set(self._last_save_badges):
+            self._pending_event_save = True
+            self._last_save_badges = badges
+        else:
+            self._last_save_badges = badges
+
+        map_id = status.get("map_id")
+        map_name = str(status.get("map_name") or "")
+        if isinstance(map_id, int):
+            if self._last_save_map_id is None:
+                self._last_save_map_id = map_id
+            elif map_id != self._last_save_map_id:
+                if "pokecenter" in map_name.lower():
+                    self._pending_event_save = True
+                self._last_save_map_id = map_id
+
+    def _safe_to_ingame_save(self, state: dict[str, Any]) -> tuple[bool, str]:
+        """True when the overworld can accept START → SAVE without stealing a scene.
+
+        Gating uses pret labels already resolved through the harness .sym:
+        - game_started / wUpdateSpritesEnabled: a map is entered, not the title
+        - wIsInBattle: never save mid-battle
+        - wJoyIgnore, wStatusFlags5 BIT_DISABLE_JOYPAD / scripted-movement bits
+        - wWalkCounter, wMovementFlags BIT_EXITING_DOOR, warp bits on
+          wStatusFlags3/6/7: not mid-step or mid-warp
+        - wFontLoaded and hWY: no text box or menu on screen
+        - wStatusFlags4 BIT_LINK_CONNECTED: SAVE is RESET in link rooms
+        Missing labels fail closed so an incomplete .sym cannot open the menu.
+        """
+        status = state.get("status") or {}
+        pokemon = state.get("pokemon") or {}
+        if status.get("game_started") is not True:
+            return False, "not_in_overworld"
+        if status.get("battle"):
+            return False, "in_battle"
+        missing = [key for key in INGAME_SAVE_REQUIRED_LABELS if self._label_int(pokemon, key) is None]
+        if missing:
+            return False, "missing_ram_labels"
+        if self._label_int(pokemon, "in_battle"):
+            return False, "in_battle"
+        if self._label_int(pokemon, "joy_ignore"):
+            return False, "joy_ignore"
+        flags5 = self._label_int(pokemon, "status_flags5") or 0
+        if flags5 & (BIT_SCRIPTED_NPC_MOVEMENT | BIT_DISABLE_JOYPAD | BIT_SCRIPTED_MOVEMENT_STATE):
+            return False, "scripted_movement"
+        if self._label_int(pokemon, "walk_counter"):
+            return False, "mid_step"
+        if self._label_int(pokemon, "sprites_enabled") != 1:
+            return False, "sprites_disabled"
+        if (self._label_int(pokemon, "font_loaded") or 0) & BIT_FONT_LOADED:
+            return False, "text_or_menu"
+        if self._label_int(pokemon, "window_y") != WINDOW_HIDDEN_Y:
+            return False, "text_or_menu"
+        flags3 = self._label_int(pokemon, "status_flags3") or 0
+        if flags3 & (BIT_WARP_FROM_CUR_SCRIPT | BIT_ON_DUNGEON_WARP):
+            return False, "mid_warp"
+        flags4 = self._label_int(pokemon, "status_flags4") or 0
+        if flags4 & BIT_LINK_CONNECTED:
+            return False, "link_connected"
+        flags6 = self._label_int(pokemon, "status_flags6") or 0
+        if flags6 & WARP_STATUS_FLAGS6:
+            return False, "mid_warp"
+        flags7 = self._label_int(pokemon, "status_flags7") or 0
+        if flags7 & BIT_FORCED_WARP:
+            return False, "mid_warp"
+        movement = self._label_int(pokemon, "movement_flags") or 0
+        if movement & BIT_EXITING_DOOR:
+            return False, "mid_warp"
+        return True, "ok"
+
+    def _start_menu_save_index(self, pokemon: dict[str, Any]) -> int | None:
+        if self._label_int(pokemon, "top_menu_x") != START_MENU_TOP_X:
+            return None
+        if self._label_int(pokemon, "top_menu_y") != START_MENU_TOP_Y:
+            return None
+        max_item = self._label_int(pokemon, "max_menu_item")
+        if max_item == START_MENU_MAX_NO_DEX:
+            return START_MENU_SAVE_NO_DEX
+        if max_item == START_MENU_MAX_DEX:
+            return START_MENU_SAVE_DEX
+        return None
+
+    def _yes_no_menu_open(self, pokemon: dict[str, Any]) -> bool:
+        return self._label_int(pokemon, "max_menu_item") == YES_NO_MAX_MENU_ITEM
+
+    def _overworld_has_control(self, state: dict[str, Any]) -> bool:
+        safe, _ = self._safe_to_ingame_save(state)
+        return safe
+
+    def _press_and_wait(self, button: str, frames: int = INGAME_SAVE_MENU_SETTLE_FRAMES) -> None:
+        self.press(button)
+        self.sequence([{"type": "wait", "frames": frames}])
+
+    def _back_out_to_overworld(self) -> bool:
+        """Close leftover menus with B. Never leave START/SAVE open for the model."""
+        for _ in range(MAX_INGAME_SAVE_BACKOUT_PRESSES):
+            if self.should_stop():
+                break
+            if self._overworld_has_control(self.state()):
+                return True
+            self._press_and_wait("B")
+        return self._overworld_has_control(self.state())
+
+    def _wait_for_start_menu(self) -> int | None:
+        for _ in range(MAX_INGAME_SAVE_POLLS):
+            pokemon = self.state().get("pokemon") or {}
+            save_index = self._start_menu_save_index(pokemon)
+            if save_index is not None:
+                return save_index
+            self.sequence([{"type": "wait", "frames": INGAME_SAVE_MENU_SETTLE_FRAMES}])
+        return None
+
+    def _move_start_menu_cursor(self, save_index: int) -> bool:
+        for _ in range(MAX_INGAME_SAVE_MENU_STEPS):
+            pokemon = self.state().get("pokemon") or {}
+            if self._start_menu_save_index(pokemon) != save_index:
+                return False
+            cursor = self._label_int(pokemon, "menu_state")
+            if cursor is None:
+                return False
+            if cursor == save_index:
+                return True
+            self._press_and_wait("DOWN" if cursor < save_index else "UP")
+        pokemon = self.state().get("pokemon") or {}
+        return (
+            self._start_menu_save_index(pokemon) == save_index
+            and self._label_int(pokemon, "menu_state") == save_index
+        )
+
+    def _confirm_yes_prompt(self) -> bool:
+        for _ in range(MAX_INGAME_SAVE_POLLS):
+            pokemon = self.state().get("pokemon") or {}
+            if self._yes_no_menu_open(pokemon):
+                break
+            self.sequence([{"type": "wait", "frames": INGAME_SAVE_MENU_SETTLE_FRAMES}])
+        else:
+            return False
+        for _ in range(MAX_INGAME_SAVE_MENU_STEPS):
+            pokemon = self.state().get("pokemon") or {}
+            if not self._yes_no_menu_open(pokemon):
+                return False
+            cursor = self._label_int(pokemon, "menu_state")
+            if cursor == YES_MENU_ITEM:
+                self._press_and_wait("A")
+                return True
+            if cursor is None:
+                return False
+            self._press_and_wait("UP")
+        return False
+
+    def _finish_save_text(self) -> None:
+        self.sequence([{"type": "wait", "frames": INGAME_SAVE_WRITE_WAIT_FRAMES}])
+        # GameSavedText waits for a button; A dismisses it, then CloseTextDisplay
+        # hides the window. A second A is harmless if the first already closed it
+        # only when a text box is still up — otherwise skip so we do not talk to
+        # an NPC. B is the back-out path if the overworld is not restored.
+        state = self.state()
+        pokemon = state.get("pokemon") or {}
+        if not self._overworld_has_control(state):
+            if (self._label_int(pokemon, "font_loaded") or 0) & BIT_FONT_LOADED:
+                self._press_and_wait("A", INGAME_SAVE_WRITE_WAIT_FRAMES)
+            if not self._overworld_has_control(self.state()):
+                self._back_out_to_overworld()
+
+    def _run_ingame_save(self, trigger: str) -> str:
+        self.emit("lifecycle", {"status": "ingame_save", "result": "attempt", "trigger": trigger})
+        before_state = self.state()
+        before_fp = self._sram_fingerprint(before_state)
+        try:
+            self._press_and_wait("START")
+            save_index = self._wait_for_start_menu()
+            if save_index is None:
+                raise RuntimeError("start_menu_not_found")
+            if not self._move_start_menu_cursor(save_index):
+                raise RuntimeError("save_cursor_not_verified")
+            pokemon = self.state().get("pokemon") or {}
+            if self._label_int(pokemon, "menu_state") != save_index:
+                raise RuntimeError("save_item_mismatch")
+            self._press_and_wait("A")
+            if not self._confirm_yes_prompt():
+                raise RuntimeError("yes_prompt_failed")
+            # A different-trainer save asks a second YES/NO before writing.
+            pokemon = self.state().get("pokemon") or {}
+            if self._yes_no_menu_open(pokemon):
+                if not self._confirm_yes_prompt():
+                    raise RuntimeError("overwrite_prompt_failed")
+            self._finish_save_text()
+            after = self.state()
+            if not self._overworld_has_control(after):
+                raise RuntimeError("overworld_not_restored")
+            after_fp = self._sram_fingerprint(after)
+            if before_fp is None or after_fp is None:
+                raise RuntimeError("sram_fingerprint_missing")
+            if after_fp == before_fp or not self._sram_valid(after):
+                raise RuntimeError("sram_unchanged")
+        except Exception as exc:
+            restored = self._back_out_to_overworld()
+            result = "failed"
+            self.emit(
+                "lifecycle",
+                {
+                    "status": "ingame_save",
+                    "result": result,
+                    "trigger": trigger,
+                    "reason": str(exc),
+                    "control_restored": restored,
+                },
+            )
+            return result
+        self.emit(
+            "lifecycle",
+            {"status": "ingame_save", "result": "saved", "trigger": trigger},
+        )
+        return "saved"
+
+    def _autoplay_ingame_save(self) -> bool:
+        """Save Gen 1 progress without an LLM call when a matching battery save is loaded.
+
+        Runs between turns. Interval 0 disables the step. Badge pickups and
+        Pokémon Center entries request a save as soon as the overworld is safe.
+        """
+        interval = self._ingame_save_interval_sec()
+        if interval <= 0:
+            return False
+        if not self._battery_save_configured():
+            return False
+        state = self.state()
+        if not self._battery_save_for_run(state) or not self._gen1_rom_loaded(state):
+            return False
+        status = state.get("status") or {}
+        self._update_ingame_save_triggers(status)
+        now = time.monotonic()
+        if self._ingame_save_clock is None:
+            self._ingame_save_clock = now
+            if not self._pending_event_save:
+                return False
+        due = self._pending_event_save or (now - self._ingame_save_clock) >= interval
+        if not due:
+            return False
+        safe, reason = self._safe_to_ingame_save(state)
+        if not safe:
+            if not self._unsafe_save_logged:
+                self.emit(
+                    "lifecycle",
+                    {"status": "ingame_save", "result": "skipped", "reason": reason},
+                )
+                self._unsafe_save_logged = True
+            return False
+        self._unsafe_save_logged = False
+        trigger = "event" if self._pending_event_save else "interval"
+        result = self._run_ingame_save(trigger)
+        self._ingame_save_clock = time.monotonic()
+        self._pending_event_save = False
+        return result == "saved"
+
     def _autoplay_cutscene(self) -> int:
         """Advance scripted scenes without spending LLM calls.
 
@@ -1402,6 +1754,9 @@ class GymAgent(PokemonAgent):
         ):
             return True
         self._autoplay_cutscene()
+        # Deterministic START→SAVE between turns. Never runs inside a model
+        # tool call, so a multi-step goto/move/battle_move is not interrupted.
+        self._autoplay_ingame_save()
         # Let any in-flight overworld transition (a map-change fade, the tail of a
         # step animation) finish before we screenshot. Otherwise the agent pauses
         # mid-fade and both the model's observation image AND the live spectator
