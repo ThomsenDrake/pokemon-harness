@@ -516,7 +516,20 @@ class PokemonAgent:
             )
             self._turn_counter = 0
             self._emit_safe("lifecycle", {"status": "run_started", "run_id": self._run_id})
-            if self._load_state:
+            sav_path = os.environ.get("POKEMON_SAV_PATH", "").strip()
+            if self._load_state and sav_path:
+                # A savestate restore replaces cartridge RAM, which would wipe the
+                # battery save PyBoy just loaded from POKEMON_SAV_PATH.
+                self._emit_safe(
+                    "warning",
+                    {
+                        "message": (
+                            f"Skipping save state '{self._load_state}' because "
+                            f"POKEMON_SAV_PATH is set ({sav_path})."
+                        )
+                    },
+                )
+            elif self._load_state:
                 try:
                     self._client.load_state(self._load_state)
                     self._emit_safe("lifecycle", {"status": "state_loaded", "name": self._load_state})

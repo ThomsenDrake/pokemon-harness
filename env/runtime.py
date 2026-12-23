@@ -351,11 +351,20 @@ class RuntimeManager:
                 await session.playback_task
             except asyncio.CancelledError:
                 pass
-        async with session.lock:
-            session.emulator.stop()
-        await session.emit_env("run_stopped", {})
+        stop_error: Exception | None = None
+        try:
+            async with session.lock:
+                session.emulator.stop()
+        except Exception as exc:
+            stop_error = exc
+        try:
+            await session.emit_env("run_stopped", {})
+        except Exception:
+            logger.exception("run_stopped emit failed")
         self._patch_meta(session.run_id, {"status": "stopped", "ended_at": now_iso()})
         self.session = None
+        if stop_error is not None:
+            raise stop_error
         return {"running": False, "run_id": session.run_id}
 
     async def pause_run(self) -> dict[str, Any]:
