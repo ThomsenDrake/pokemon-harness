@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Real PyBoy frame-sink proof: boot pokeblue, idle hold, then title inputs."""
+"""Real PyBoy A/V sink proof: boot ROM, idle hold, title inputs, then mux to MP4."""
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -24,21 +25,26 @@ def main() -> None:
     hold_s = float(os.environ.get("PROOF_HOLD_S", "4"))
     hold_at_s = float(os.environ.get("PROOF_HOLD_AT_S", "8"))
 
-    fifo = Path(os.environ.get("PROOF_FIFO", "/tmp/pokemon_stream.fifo"))
-    out_mp4 = Path(os.environ.get("PROOF_OUT_MP4", "/opt/cursor/artifacts/frame_sink_proof/preview_rom.mp4"))
+    work_env = os.environ.get("PROOF_WORK_DIR", "").strip()
+    if work_env:
+        work = Path(work_env).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        if work.stat().st_uid != os.getuid():
+            raise SystemExit(f"PROOF_WORK_DIR not owned by current user: {work}")
+    else:
+        work = Path(tempfile.mkdtemp(prefix="pokemon_sink_proof_"))
+    video_path = work / "capture.rgb"
+    audio_path = work / "capture.pcm"
+    out_mp4 = Path(os.environ.get("PROOF_OUT_MP4", work / "preview_rom.mp4"))
+    if not str(out_mp4.resolve()).startswith(str(work.resolve())):
+        raise SystemExit(f"PROOF_OUT_MP4 must live under work dir {work}")
     preview = ROOT / "scripts" / "stream_preview.sh"
 
-    fifo.parent.mkdir(parents=True, exist_ok=True)
-    if fifo.exists():
-        fifo.unlink()
-    os.mkfifo(fifo)
+    video_path.unlink(missing_ok=True)
+    audio_path.unlink(missing_ok=True)
 
-    os.environ["POKEMON_FRAME_SINK"] = str(fifo)
-    ffmpeg = subprocess.Popen(
-        [str(preview), str(fifo), str(out_mp4)],
-        env={**os.environ},
-    )
-    time.sleep(0.4)
+    os.environ["POKEMON_FRAME_SINK"] = str(video_path)
+    os.environ["POKEMON_AUDIO_SINK"] = str(audio_path)
 
     emu = create_emulator(rom, Path("roms/pokeblue.sym") if Path("roms/pokeblue.sym").is_file() else None)
     started = time.monotonic()
@@ -47,7 +53,7 @@ def main() -> None:
         while time.monotonic() - started < duration_s:
             elapsed = time.monotonic() - started
             if not hold_done and elapsed >= hold_at_s:
-                # Mid-run pause: sink should keep emitting the last frame at 59.73 Hz.
+                # Mid-run pause: sink should keep emitting the last frame at 59.73 Hz and silent audio.
                 time.sleep(hold_s)
                 hold_done = True
                 continue
@@ -62,10 +68,50 @@ def main() -> None:
                     emu.press("RIGHT", 8)
     finally:
         emu.stop()
-        time.sleep(0.6)
-        if ffmpeg.poll() is None:
-            ffmpeg.wait(timeout=15)
+
+    subprocess.run(
+        [str(preview), str(video_path), str(out_mp4)],
+        env={**os.environ},
+        check=True,
+    )
     print(f"Recorded {out_mp4} from {rom} (hold {hold_s}s at t={hold_at_s}s)")
+    _print_av_metrics(out_mp4)
+
+
+def _print_av_metrics(mp4: Path) -> None:
+    def probe_times() -> tuple[float, float, float, float]:
+        import json
+
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration,start_time",
+                "-of",
+                "json",
+                str(mp4),
+            ],
+            text=True,
+        )
+        data = json.loads(out)
+        v_d = v_s = a_d = a_s = 0.0
+        for stream in data.get("streams", []):
+            if stream.get("codec_type") == "video":
+                v_d = float(stream.get("duration") or 0)
+                v_s = float(stream.get("start_time") or 0)
+            elif stream.get("codec_type") == "audio":
+                a_d = float(stream.get("duration") or 0)
+                a_s = float(stream.get("start_time") or 0)
+        return v_s, v_d, a_s, a_d
+
+    vs, vd, au_s, au_d = probe_times()
+    print(
+        f"ffprobe: video duration={vd:.3f}s start={vs:.6f} | "
+        f"audio duration={au_d:.3f}s start={au_s:.6f} | "
+        f"duration_delta_ms={(au_d - vd) * 1000:.2f}"
+    )
 
 
 if __name__ == "__main__":

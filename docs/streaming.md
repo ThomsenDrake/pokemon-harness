@@ -1,23 +1,29 @@
-# Live video frame sink
+# Live A/V frame sink
 
-Optional raw RGB24 output for RTMP/overlay pipelines (see `env/frame_sink.py`).
+Optional wall-clock RGB24 video and signed-8 stereo PCM for RTMP/overlay pipelines (see `env/frame_sink.py`).
 
 ## Enable
 
 ```bash
 export POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo   # mkfifo first for live ffmpeg
+export POKEMON_AUDIO_SINK=/run/pokemon.pcm.fifo   # optional; same wall-clock cadence as video
 export POKEMON_FRAME_SINK_FPS=59.73                # default: Game Boy ~59.73 Hz
+export POKEMON_AUDIO_SAMPLE_RATE=48000             # PyBoy default
 ```
 
-The backend wraps the emulator in `FrameSinkEmulator` when this variable is set. A background thread emits frames at a fixed wall-clock rate. The emulator only updates an in-memory buffer on each `tick()`; it never blocks on I/O. The sink thread may block on `write()` until ffmpeg consumes a full RGB frame (avoids partial rawvideo packets). If no reader is attached yet, frames are skipped. While the agent is thinking and the emulator is idle, the sink **holds the last frame** at that cadence (not real-time emulation).
+The backend wraps the emulator in `FrameSinkEmulator` when either variable is set. One **clock thread** emits at a fixed wall-clock rate; separate **writer threads** own each FIFO/file, complete whole packets without tearing, open FIFOs with `O_NONBLOCK` (`ENXIO` = no reader yet), and reopen after `EPIPE`. The emulator only pushes the latest framebuffer and PCM chunks on each `tick()`; it never blocks on I/O. While the agent is thinking and the emulator is idle, video **holds the last frame** and audio **emits silence** at that cadence.
 
-Real-ROM proof: `uv run python scripts/frame_sink_rom_proof.py` (requires `roms/pokeblue.gbc` from `scripts/setup_pokered.sh`) pipes through `scripts/stream_preview.sh`.
+PyBoy 2.x (`sound_emulated=True`, 48 kHz): each `tick()` appends that frame's `sound.ndarray` (signed 8-bit stereo). A fractional sample accumulator matches PCM duration to the video frame rate over long runs; excess PCM from max-speed bursts is dropped from the front of the queue.
+
+Real-ROM proof: `uv run python scripts/frame_sink_rom_proof.py` (requires `roms/pokeblue.gbc` from `scripts/setup_pokered.sh`) pipes through `scripts/stream_preview.sh` (H.264 + AAC when audio is set).
 
 Preview encode (CPU-friendly for t5600):
 
 ```bash
-mkfifo /run/pokemon.rgb.fifo
-POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo ./scripts/dev.sh   # in another terminal
+mkfifo /run/pokemon.rgb.fifo /run/pokemon.pcm.fifo
+export POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo
+export POKEMON_AUDIO_SINK=/run/pokemon.pcm.fifo
+./scripts/dev.sh   # in another terminal
 ./scripts/stream_preview.sh /run/pokemon.rgb.fifo /tmp/preview.mp4
 ```
 
