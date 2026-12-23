@@ -18,6 +18,7 @@ import queue
 import select
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,7 +80,14 @@ class _PacketWriter:
         self._stop_at = 0.0
         self.packets_written = 0
         self.packets_dropped = 0
+        self.packets_shed_held = 0
+        self.packets_shed_distinct = 0
+        self.packets_shed_held_with_reader = 0
+        self.packets_shed_distinct_with_reader = 0
+        self.packets_abandoned = 0
         self.bytes_written = 0
+        self._last_queued: bytes | None = None
+        self._file_opened_once = False
 
     def start(self) -> None:
         if self._thread is not None:
@@ -98,24 +106,41 @@ class _PacketWriter:
         if not packet:
             return
         if not wait:
-            try:
-                self._queue.put_nowait(packet)
-                return
-            except queue.Full:
-                self._drop_oldest_queued()
-            try:
-                self._queue.put_nowait(packet)
-            except queue.Full:
-                self.packets_dropped += 1
+            self._submit_nonblocking(packet)
+            return
+        if self._is_fifo and not self._reader_connected():
+            self._submit_nonblocking(packet)
             return
         while not self._stop.is_set():
             try:
                 self._queue.put(packet, timeout=0.05)
+                self._last_queued = packet
                 return
             except queue.Full:
                 if self._reader_connected():
                     continue
                 self._drop_oldest_queued()
+
+    def try_enqueue(self, packet: bytes) -> bool:
+        try:
+            self._queue.put_nowait(packet)
+            self._last_queued = packet
+            return True
+        except queue.Full:
+            return False
+
+    def _submit_nonblocking(self, packet: bytes) -> None:
+        try:
+            self._queue.put_nowait(packet)
+            self._last_queued = packet
+            return
+        except queue.Full:
+            self._drop_oldest_queued(incoming=packet)
+        try:
+            self._queue.put_nowait(packet)
+            self._last_queued = packet
+        except queue.Full:
+            self._record_shed(packet, self._last_queued)
 
     def request_stop(self) -> None:
         if not self._stop.is_set():
@@ -151,13 +176,25 @@ class _PacketWriter:
             return True
         return self._fd is not None
 
-    def _drop_oldest_queued(self) -> None:
+    def _drop_oldest_queued(self, incoming: bytes | None = None) -> None:
         try:
             dropped = self._queue.get_nowait()
         except queue.Empty:
             return
         if dropped is not None:
-            self.packets_dropped += 1
+            self._record_shed(dropped, incoming if incoming is not None else self._last_queued)
+
+    def _record_shed(self, dropped: bytes, kept: bytes | None) -> None:
+        self.packets_dropped += 1
+        held = kept is not None and dropped == kept
+        if held:
+            self.packets_shed_held += 1
+            if self._reader_connected():
+                self.packets_shed_held_with_reader += 1
+        else:
+            self.packets_shed_distinct += 1
+            if self._reader_connected():
+                self.packets_shed_distinct_with_reader += 1
 
     def _wake(self) -> None:
         fd = self._wake_w
@@ -227,10 +264,12 @@ class _PacketWriter:
         if self._fd is not None:
             return True
         fd = os.open(self._path, os.O_WRONLY | os.O_NONBLOCK)
-        try:
-            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, _FIFO_PIPE_SIZE)
-        except OSError:
-            pass
+        pipe_size_cmd = getattr(fcntl, "F_SETPIPE_SZ", None)
+        if pipe_size_cmd is not None:
+            try:
+                fcntl.fcntl(fd, pipe_size_cmd, _FIFO_PIPE_SIZE)
+            except OSError:
+                pass
         self._fd = fd
         return True
 
@@ -259,7 +298,9 @@ class _PacketWriter:
     def _ensure_file_open(self) -> bool:
         if self._file is not None:
             return True
-        self._file = self._path.open("wb", buffering=0)
+        mode = "ab" if self._file_opened_once else "wb"
+        self._file = self._path.open(mode, buffering=0)
+        self._file_opened_once = True
         return True
 
     def _wait_writable(self, fd: int) -> bool:
@@ -286,6 +327,7 @@ class _PacketWriter:
         if self._inflight is None:
             return
         self.packets_dropped += 1
+        self.packets_abandoned += 1
         self._inflight = None
 
     def _write_all_fd(self, data: memoryview, offset: int) -> tuple[int, bool]:
@@ -411,6 +453,8 @@ class FrameSink:
         self._thread: threading.Thread | None = None
         self._video_writer: _PacketWriter | None = None
         self._audio_writer: _PacketWriter | None = None
+        self._video_backlog: deque[bytes] = deque()
+        self._last_video_queued: bytes | None = None
         if config.path is not None:
             self._video_writer = _PacketWriter(
                 config.path,
@@ -510,11 +554,30 @@ class FrameSink:
         if writer is None:
             return
         dropped_before = writer.packets_dropped
-        # Video is hold-last: never stall the clock. Shed a queued frame if the writer is behind.
-        writer.submit(frame, wait=False)
+        self._pump_video_backlog()
+        last = self._last_video_queued
+        if last is not None and frame == last:
+            # Held-frame repeat. Shed it only when the writer is already behind.
+            if self._video_backlog or writer._queue.full():
+                writer._record_shed(frame, frame)
+            elif not writer.try_enqueue(frame):
+                writer._record_shed(frame, frame)
+        else:
+            self._video_backlog.append(frame)
+            self._last_video_queued = frame
+            self._pump_video_backlog()
         if writer.packets_dropped > dropped_before:
             self.frames_dropped += writer.packets_dropped - dropped_before
         self.frames_emitted = writer.packets_written
+
+    def _pump_video_backlog(self) -> None:
+        writer = self._video_writer
+        if writer is None:
+            return
+        while self._video_backlog:
+            if not writer.try_enqueue(self._video_backlog[0]):
+                return
+            self._video_backlog.popleft()
 
     def _run(self) -> None:
         interval = 1.0 / self._config.fps

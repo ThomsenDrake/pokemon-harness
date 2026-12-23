@@ -4,9 +4,11 @@
 
 ### Fixed
 - `env/frame_sink.py` — idle ticks drain queued game PCM instead of clearing it; audio packets wait under backpressure while video may shed held frames; FIFO writes are interruptible so `stop()` returns with a stuck reader; a lost reader drops the in-flight remainder and unread FIFO bytes so the next reader starts on a packet boundary; no-reader opens back off; unexpected open/write errors are logged and retried. FIFO capacity is raised above one RGB24 frame so a paused reader does not leave a partial frame in the pipe.
+- `env/frame_sink.py` — video keeps every distinct frame in a backlog and sheds only held-frame repeats when the writer queue is full. Distinct gameplay frames are no longer dropped to make room. FIFO open skips `F_SETPIPE_SZ` when the platform lacks it. File-sink retries reopen with append so a failed write does not truncate the capture. Audio `submit` does not wait on a full queue when the FIFO has no reader, so video keeps its clock rate.
+- `scripts/frame_sink_rom_proof.py` — live proof prints shed-held vs shed-distinct video counts, including the split while ffmpeg is reading.
 
 ### Added
-- `tests/test_frame_sink_transport.py` — live-FIFO coverage for idle PCM drain, audio backpressure, reconnect alignment, stuck-reader `stop()`, no-reader CPU, and directory-open retry.
+- `tests/test_frame_sink_transport.py` — live-FIFO coverage for idle PCM drain, audio backpressure, reconnect alignment, stuck-reader `stop()`, no-reader CPU, and directory-open retry. Also covers held-only video shedding, distinct-frame delivery with a fast reader, FIFO open without `F_SETPIPE_SZ`, file-sink append retry, and video cadence with no audio reader.
 - `scripts/frame_sink_rom_proof.py` — live dual-FIFO ROM proof with think pauses, ffmpeg restart, and transport metrics.
 
 ### Changed

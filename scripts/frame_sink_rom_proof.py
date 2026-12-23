@@ -122,6 +122,11 @@ def _run_live_fifo_proof() -> None:
         f"audio_packets_dropped={live['audio_packets_dropped']} "
         f"audio_packets_dropped_including_restarts={live['audio_packets_dropped_including_restarts']} "
         f"video_packets_dropped={live['video_packets_dropped']} "
+        f"video_shed_held={live['video_shed_held']} "
+        f"video_shed_distinct={live['video_shed_distinct']} "
+        f"video_shed_held_while_reading={live['video_shed_held_while_reading']} "
+        f"video_shed_distinct_while_reading={live['video_shed_distinct_while_reading']} "
+        f"video_packets_abandoned={live['video_packets_abandoned']} "
         f"pcm_dropped_bytes={live['pcm_dropped_bytes']} "
         f"restart_aligned={live['restart_aligned']} "
         f"ffmpeg_corrupt={live['ffmpeg_corrupt']}"
@@ -325,6 +330,10 @@ def _run_ffmpeg_rom(
     err_after: list[str] = []
     audio_dropped_while_reading = 0
     audio_drop_baseline = 0
+    video_shed_held_while_reading = 0
+    video_shed_distinct_while_reading = 0
+    video_shed_baseline_held = 0
+    video_shed_baseline_distinct = 0
     try:
         step = 0
         while True:
@@ -334,6 +343,13 @@ def _run_ffmpeg_rom(
             if not restarted and elapsed >= restart_at_s:
                 if sink.audio_writer is not None:
                     audio_dropped_while_reading += sink.audio_writer.packets_dropped - audio_drop_baseline
+                if sink.video_writer is not None:
+                    video_shed_held_while_reading += (
+                        sink.video_writer.packets_shed_held - video_shed_baseline_held
+                    )
+                    video_shed_distinct_while_reading += (
+                        sink.video_writer.packets_shed_distinct - video_shed_baseline_distinct
+                    )
                 _stop_ffmpeg(ff)
                 err_before.extend(_drain_stderr(ff))
                 ff_after, err_after = _start_ffmpeg(preview, video, mp4_after, env)
@@ -341,6 +357,9 @@ def _run_ffmpeg_rom(
                 time.sleep(0.4)
                 if sink.audio_writer is not None:
                     audio_drop_baseline = sink.audio_writer.packets_dropped
+                if sink.video_writer is not None:
+                    video_shed_baseline_held = sink.video_writer.packets_shed_held
+                    video_shed_baseline_distinct = sink.video_writer.packets_shed_distinct
             # Burst like a model acting, then pause like a model thinking.
             for _ in range(6):
                 emu.press(BUTTONS[step % len(BUTTONS)], 8)
@@ -350,6 +369,11 @@ def _run_ffmpeg_rom(
             time.sleep(pause)
         if sink.audio_writer is not None:
             audio_dropped_while_reading += sink.audio_writer.packets_dropped - audio_drop_baseline
+        if sink.video_writer is not None:
+            video_shed_held_while_reading += sink.video_writer.packets_shed_held - video_shed_baseline_held
+            video_shed_distinct_while_reading += (
+                sink.video_writer.packets_shed_distinct - video_shed_baseline_distinct
+            )
     finally:
         emu.stop()
         if ff_after is not None:
@@ -373,11 +397,18 @@ def _run_ffmpeg_rom(
     aligned = png.is_file() and png.stat().st_size > 100 and not corrupt
     audio_dropped = sink.audio_writer.packets_dropped if sink.audio_writer is not None else -1
     video_dropped = sink.video_writer.packets_dropped if sink.video_writer is not None else -1
+    video_shed_held = sink.video_writer.packets_shed_held if sink.video_writer is not None else -1
+    video_shed_distinct = sink.video_writer.packets_shed_distinct if sink.video_writer is not None else -1
     return {
         "duration_s": time.monotonic() - started,
         "audio_packets_dropped": audio_dropped_while_reading,
         "audio_packets_dropped_including_restarts": audio_dropped,
         "video_packets_dropped": video_dropped,
+        "video_shed_held": video_shed_held,
+        "video_shed_distinct": video_shed_distinct,
+        "video_shed_held_while_reading": video_shed_held_while_reading,
+        "video_shed_distinct_while_reading": video_shed_distinct_while_reading,
+        "video_packets_abandoned": sink.video_writer.packets_abandoned if sink.video_writer is not None else -1,
         "pcm_dropped_bytes": sink.pcm_dropped_bytes,
         "restart_aligned": aligned,
         "ffmpeg_corrupt": corrupt,
