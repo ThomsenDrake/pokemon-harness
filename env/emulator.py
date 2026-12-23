@@ -80,7 +80,12 @@ class PyBoyEmulator:
     def __init__(self, rom_path: Path, sym_path: Path | None = None):
         from pyboy import PyBoy
 
-        self.pyboy = PyBoy(str(rom_path), window="null", log_level="ERROR")
+        self.pyboy = PyBoy(
+            str(rom_path),
+            window="null",
+            log_level="ERROR",
+            sound_emulated=True,
+        )
         if hasattr(self.pyboy, "set_emulation_speed"):
             self.pyboy.set_emulation_speed(0)
         self.frame = 0
@@ -108,6 +113,13 @@ class PyBoyEmulator:
         if image is None:
             raise RuntimeError("PyBoy did not return a screen image")
         return image.convert("RGB").tobytes()
+
+    def sound_pcm_s8(self) -> bytes:
+        """Interleaved stereo signed-8 PCM for the last emulated frame (PyBoy 2.x)."""
+        try:
+            return self.pyboy.sound.ndarray.tobytes()
+        except Exception:
+            return b""
 
     def save_state(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

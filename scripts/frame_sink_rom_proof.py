@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real PyBoy frame-sink proof: boot pokeblue, idle hold, then title inputs."""
+"""Real PyBoy A/V sink proof: boot ROM, idle hold, title inputs, then mux to MP4."""
 from __future__ import annotations
 
 import os
@@ -24,21 +24,18 @@ def main() -> None:
     hold_s = float(os.environ.get("PROOF_HOLD_S", "4"))
     hold_at_s = float(os.environ.get("PROOF_HOLD_AT_S", "8"))
 
-    fifo = Path(os.environ.get("PROOF_FIFO", "/tmp/pokemon_stream.fifo"))
-    out_mp4 = Path(os.environ.get("PROOF_OUT_MP4", "/opt/cursor/artifacts/frame_sink_proof/preview_rom.mp4"))
+    work = Path(os.environ.get("PROOF_WORK_DIR", "/tmp/pokemon_sink_proof"))
+    work.mkdir(parents=True, exist_ok=True)
+    video_path = work / "capture.rgb"
+    audio_path = work / "capture.pcm"
+    out_mp4 = Path(os.environ.get("PROOF_OUT_MP4", work / "preview_rom.mp4"))
     preview = ROOT / "scripts" / "stream_preview.sh"
 
-    fifo.parent.mkdir(parents=True, exist_ok=True)
-    if fifo.exists():
-        fifo.unlink()
-    os.mkfifo(fifo)
+    video_path.unlink(missing_ok=True)
+    audio_path.unlink(missing_ok=True)
 
-    os.environ["POKEMON_FRAME_SINK"] = str(fifo)
-    ffmpeg = subprocess.Popen(
-        [str(preview), str(fifo), str(out_mp4)],
-        env={**os.environ},
-    )
-    time.sleep(0.4)
+    os.environ["POKEMON_FRAME_SINK"] = str(video_path)
+    os.environ["POKEMON_AUDIO_SINK"] = str(audio_path)
 
     emu = create_emulator(rom, Path("roms/pokeblue.sym") if Path("roms/pokeblue.sym").is_file() else None)
     started = time.monotonic()
@@ -47,7 +44,7 @@ def main() -> None:
         while time.monotonic() - started < duration_s:
             elapsed = time.monotonic() - started
             if not hold_done and elapsed >= hold_at_s:
-                # Mid-run pause: sink should keep emitting the last frame at 59.73 Hz.
+                # Mid-run pause: sink should keep emitting the last frame at 59.73 Hz and silent audio.
                 time.sleep(hold_s)
                 hold_done = True
                 continue
@@ -62,9 +59,12 @@ def main() -> None:
                     emu.press("RIGHT", 8)
     finally:
         emu.stop()
-        time.sleep(0.6)
-        if ffmpeg.poll() is None:
-            ffmpeg.wait(timeout=15)
+
+    subprocess.run(
+        [str(preview), str(video_path), str(out_mp4)],
+        env={**os.environ},
+        check=True,
+    )
     print(f"Recorded {out_mp4} from {rom} (hold {hold_s}s at t={hold_at_s}s)")
 
 

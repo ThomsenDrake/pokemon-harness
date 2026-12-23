@@ -38,6 +38,61 @@ def test_frame_sink_nonblocking_on_slow_fifo(tmp_path: Path, monkeypatch: pytest
     assert sink.frames_submitted >= 1
 
 
+def test_frame_sink_audio_emits_silence_without_pcm(tmp_path: Path) -> None:
+    out = tmp_path / "sink.pcm"
+    sink = FrameSink(
+        FrameSinkConfig(
+            path=None,
+            fps=30.0,
+            enabled=True,
+            audio_path=out,
+            sample_rate=4800,
+        )
+    )
+    sink.start()
+    try:
+        time.sleep(0.35)
+    finally:
+        sink.stop()
+    # 0.35s @ 30Hz * (4800/30) stereo samples * 2 bytes
+    assert out.stat().st_size >= int(0.3 * 4800 * 2)
+
+
+def test_frame_sink_audio_drains_pcm_per_tick(tmp_path: Path) -> None:
+    out = tmp_path / "sink.pcm"
+    sink = FrameSink(
+        FrameSinkConfig(
+            path=None,
+            fps=10.0,
+            enabled=True,
+            audio_path=out,
+            sample_rate=100,
+        )
+    )
+    sink.start()
+    try:
+        sink.submit_pcm_s8(b"\x01\x02" * 50)
+        time.sleep(0.25)
+        sink.submit_pcm_s8(b"\x03\x04" * 50)
+        time.sleep(0.25)
+    finally:
+        sink.stop()
+    assert sink.pcm_emitted_bytes > 0
+    assert out.stat().st_size == sink.pcm_emitted_bytes
+
+
+def test_create_emulator_wraps_when_audio_env_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POKEMON_AUDIO_SINK", str(tmp_path / "audio.pcm"))
+    rom = tmp_path / "fake.gb"
+    rom.write_bytes(b"\0" * 0x200)
+    monkeypatch.setattr("env.emulator.PyBoyEmulator", FakeEmulator)
+    monkeypatch.setattr("env.emulator.MGBAEmulator", FakeEmulator)
+    emu = create_emulator(rom)
+    assert type(emu).__name__ == "FrameSinkEmulator"
+    emu.tick(2)
+    emu.stop()
+
+
 def test_create_emulator_wraps_when_env_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("POKEMON_FRAME_SINK", str(tmp_path / "out.rgb"))
     rom = tmp_path / "fake.gb"

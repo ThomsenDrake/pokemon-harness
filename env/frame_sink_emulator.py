@@ -23,6 +23,10 @@ class FrameSinkEmulator:
                 self._original_tick(1)
                 self.frame = self._inner.frame
                 self._sink.submit_rgb24(self.screen_rgb24())
+                if hasattr(self._inner, "sound_pcm_s8"):
+                    pcm = self._inner.sound_pcm_s8()
+                    if pcm:
+                        self._sink.submit_pcm_s8(pcm)
 
         inner.tick = tick  # type: ignore[method-assign]
         self.tick = tick
