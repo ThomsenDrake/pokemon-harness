@@ -2,6 +2,15 @@
 
 ## 2026-12-23
 
+### Added
+- `scripts/stream_compose.sh`, `scripts/stream_rtmp.sh`, `env/stream_rtmp.py` — publish the 720p compositor to RTMP using `X_RTMP_URL` and `X_STREAM_KEY`. Output is 60 fps H.264 veryfast, 4000 kbps, AAC 48 kHz, FLV, keyframe every 2 s. The key and joined URL are redacted; missing vars fail by name only. File-output mode is unchanged.
+- `tests/test_stream_rtmp.py` — URL join, missing-env messages, print-args, `bash -x` redaction, and a failed local push that must not leak the dummy key.
+- `tests/test_stream_overlay.py` — overlay writer reopens the HUD FIFO after the reader disconnects so an RTMP reconnect can attach again.
+
+### Changed
+- `docs/streaming.md` — RTMP publish usage, 60 fps / 4000 kbps rationale, reconnect and nonzero-exit behavior.
+- `env/stream_overlay.py` — HUD FIFO writer reopens after the reader goes away instead of exiting, so a dropped RTMP publisher can resume without restarting the overlay process.
+
 ### Fixed
 - `env/gamestate.py` — boot and title leave `wCurMap` at 0, which the reader named Pallet Town. Location stays `title screen` until `wStatusFlags6` bit 0 (`BIT_GAME_TIMER_COUNTING`, pokeblue.sym `00:d732`) is set and a map is actually entered (`wUpdateSpritesEnabled` is 1, or `wIsInBattle` is set). Cartridge saves restore the timer bit on the main menu, so the timer bit alone is not enough. Pre-game party, badges, and battle are blanked.
 - `harness/examples/gym_agent.py` — skip world-map discovery while `game_started` is false so a title-screen turn cannot rename Pallet Town to `title screen`.

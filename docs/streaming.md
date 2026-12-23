@@ -44,7 +44,26 @@ export POKEMON_STREAM_STATUS_PATH=/run/pokemon_status.json
 
 `POKEMON_STREAM_WIDTH` / `POKEMON_STREAM_HEIGHT` may be `1920`×`1080` (6× scale). 1280×720 is the default: on this compositor graph, unpaced encode stayed well above realtime at 720p and only ~1.6× at 1080p on a 4-core VM, which is too little headroom for an older t5600 CPU.
 
-This script writes a file only. A later change can swap the ffmpeg output for RTMP using `X_RTMP_URL` and `X_STREAM_KEY`; do not log those values.
+File output stays the default (`./scripts/stream_compose.sh fifo out.mp4`). Live publish is `./scripts/stream_rtmp.sh fifo` or `./scripts/stream_compose.sh fifo rtmp`.
+
+## RTMP publish (X Media Studio)
+
+Set the ingest from the environment; the publisher joins them as `${X_RTMP_URL%/}/${X_STREAM_KEY}`:
+
+```bash
+export X_RTMP_URL=rtmps://ingest.example/app
+export X_STREAM_KEY=...
+export POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo
+export POKEMON_AUDIO_SINK=/run/pokemon.pcm.fifo
+export POKEMON_STREAM_STATUS_PATH=/run/pokemon_status.json
+./scripts/stream_rtmp.sh /run/pokemon.rgb.fifo
+```
+
+The key and joined URL are never printed, logged, or written to disk. `scripts/stream_compose.sh` drops `bash -x` before touching those variables. `python -m env.stream_rtmp --run-ffmpeg` appends the destination and redacts the key / joined URL from ffmpeg stderr. Missing `X_RTMP_URL` or `X_STREAM_KEY` fails with a message that names the variable only. `POKEMON_STREAM_PRINT_ARGS=1 ./scripts/stream_compose.sh --print-args` prints the encode args with the destination replaced by `[redacted]/[redacted]`.
+
+RTMP output is 1280×720 H.264 (`libx264`, `veryfast`, CPU), `yuv420p`, 60 fps, keyframe every 2 seconds (`-g 120`, `-keyint_min 120`, scene cut off), 4000 kbps CBR-ish (`maxrate`/`bufsize`), AAC 128 kbps 48 kHz stereo, FLV mux. 60 fps is used because the Game Boy sink is ~59.73 Hz and X accepts 60 fps; 30 fps would drop every other source frame. 4000 kbps sits in the 2500–4500 kbps range that still holds realtime on an older multi-core Xeon. File-output mode keeps the previous ultrafast encode at the sink frame rate.
+
+If the RTMP connection drops, this process restarts ffmpeg and keeps the overlay writer alive so the emulator does not need to restart. FIFO writers reopen when the new reader appears. After five consecutive failures that die in under 8 seconds, the script exits nonzero. A supervisor can then restart the publisher. SIGINT/SIGTERM reaps ffmpeg and the overlay writer so FIFO readers are not left wedged. `POKEMON_STREAM_DURATION` still caps a run for proofs; a clean ffmpeg exit (duration or FIFO EOF) ends the script with status 0.
 
 Real-ROM overlay proof: `uv run python scripts/stream_compose_rom_proof.py` (needs `roms/pokeblue.gbc` and `roms/pokeblue.sym`). The proof drives scripted buttons through title, Oak intro, and the bedroom. Status JSON location/badges/party HP come from `env.gamestate.read_game_status`; `action` is the button just pressed; `reasoning` is labeled as a scripted placeholder. Until a map is entered after New Game or Continue, the reader reports location `title screen` and empty party/badges — boot `wCurMap` is 0, which would otherwise look like Pallet Town. The session check uses `wStatusFlags6` bit 0 plus `wUpdateSpritesEnabled` / `wIsInBattle`, because a cartridge save restores the timer bit on the main menu.
 

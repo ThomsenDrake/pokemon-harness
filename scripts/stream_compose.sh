@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Composite Game Boy RGB24 + overlay HUD (+ optional PCM) to a local H.264/AAC file.
-# Later RTMP work can swap the output block below; this script writes a file only.
-# Do not echo X_RTMP_URL or X_STREAM_KEY if those variables are present in the environment.
+# Composite Game Boy RGB24 + overlay HUD (+ optional PCM) to a local H.264/AAC file
+# or to an RTMP ingest. File mode is the default. Pass `rtmp` as the second argument
+# (or use scripts/stream_rtmp.sh) to publish with X_RTMP_URL and X_STREAM_KEY.
+# Never echo, log, or write the stream key or joined publish URL.
 set -euo pipefail
+
+# Drop xtrace before any secret expansion. `bash -x` would otherwise print the key.
+case $- in
+  *x*) set +x ;;
+esac
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -18,6 +24,19 @@ OUT_W="${POKEMON_STREAM_WIDTH:-1280}"
 OUT_H="${POKEMON_STREAM_HEIGHT:-720}"
 DURATION="${POKEMON_STREAM_DURATION:-}"
 PYTHON="${POKEMON_STREAM_PYTHON:-}"
+PRINT_ARGS="${POKEMON_STREAM_PRINT_ARGS:-}"
+
+MODE=file
+if [[ "$OUT" == "rtmp" || "$OUT" == "--rtmp" ]]; then
+  MODE=rtmp
+fi
+if [[ "${1:-}" == "--print-args" || "${2:-}" == "--print-args" || "${3:-}" == "--print-args" ]]; then
+  PRINT_ARGS=1
+  if [[ "${1:-}" == "--print-args" ]]; then
+    SINK="${POKEMON_FRAME_SINK:-/tmp/pokemon.rgb.fifo}"
+  fi
+  MODE=rtmp
+fi
 
 if [[ -z "$PYTHON" ]]; then
   if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
@@ -25,6 +44,21 @@ if [[ -z "$PYTHON" ]]; then
   else
     PYTHON="python3"
   fi
+fi
+
+if [[ "$MODE" == "rtmp" ]]; then
+  if ! "$PYTHON" -m env.stream_rtmp --check; then
+    exit 1
+  fi
+fi
+
+if [[ -n "$PRINT_ARGS" ]]; then
+  AUDIO_FLAG=()
+  if [[ -n "$AUDIO_SINK" ]]; then
+    AUDIO_FLAG=(--with-audio)
+  fi
+  "$PYTHON" -m env.stream_rtmp --print-args "${AUDIO_FLAG[@]}"
+  exit 0
 fi
 
 # Same cadence as FrameSinkConfig: POKEMON_FRAME_SINK_FPS or GB_CGB_FPS.
@@ -36,6 +70,10 @@ if [[ ! -p "$SINK" && ! -f "$SINK" ]]; then
 fi
 if [[ -n "$AUDIO_SINK" && ! -p "$AUDIO_SINK" && ! -f "$AUDIO_SINK" ]]; then
   echo "Audio sink not found: $AUDIO_SINK (create with: mkfifo \"$AUDIO_SINK\")" >&2
+  exit 1
+fi
+if [[ "$MODE" == "rtmp" && -z "$AUDIO_SINK" ]]; then
+  echo "RTMP publish requires POKEMON_AUDIO_SINK" >&2
   exit 1
 fi
 
@@ -60,6 +98,7 @@ fi
 
 OVERLAY_PID=""
 FFMPEG_PID=""
+STOPPING=0
 _stop_pid() {
   local pid="$1"
   if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
@@ -78,6 +117,7 @@ _stop_pid() {
 }
 cleanup() {
   set +e
+  STOPPING=1
   _stop_pid "$FFMPEG_PID"
   _stop_pid "$OVERLAY_PID"
   if [[ -n "$CREATED_OVERLAY_DIR" ]]; then
@@ -87,47 +127,119 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'STOPPING=1; exit 130' INT
+trap 'STOPPING=1; exit 143' TERM
 
-# Overlay writer repeats the last RGBA HUD; it never touches the game FIFO.
-"$PYTHON" -m env.stream_overlay \
-  --status "$STATUS_PATH" \
-  --fifo "$OVERLAY_FIFO" \
-  --width "$OUT_W" \
-  --height "$OUT_H" \
-  --fps "$FPS" \
-  >/dev/null &
-OVERLAY_PID=$!
+_start_overlay() {
+  if [[ -n "$OVERLAY_PID" ]] && kill -0 "$OVERLAY_PID" 2>/dev/null; then
+    return 0
+  fi
+  # Overlay writer repeats the last RGBA HUD; it never touches the game FIFO.
+  # RTMP output is 60 fps; keep the HUD writer on the sink cadence so frames stay paired.
+  "$PYTHON" -m env.stream_overlay \
+    --status "$STATUS_PATH" \
+    --fifo "$OVERLAY_FIFO" \
+    --width "$OUT_W" \
+    --height "$OUT_H" \
+    --fps "$FPS" \
+    >/dev/null &
+  OVERLAY_PID=$!
+}
 
 # Game is integer-scaled with nearest-neighbor, then the HUD is overlaid.
 # Overlay input is RGBA so the game window can stay transparent.
 FILTER="[0:v]scale=${GAME_W}:${GAME_H}:flags=neighbor,pad=${OVERLAY_W}:${OVERLAY_H}:${GAME_X}:${GAME_Y}:${PAD_COLOR}[base];[1:v]format=rgba[ov];[base][ov]overlay=0:0:format=auto:shortest=1,format=yuv420p[v]"
+RTMP_FILTER="[0:v]scale=${GAME_W}:${GAME_H}:flags=neighbor,pad=${OVERLAY_W}:${OVERLAY_H}:${GAME_X}:${GAME_Y}:${PAD_COLOR}[base];[1:v]format=rgba[ov];[base][ov]overlay=0:0:format=auto:shortest=1,fps=60,format=yuv420p[v]"
 
-# Output target: local file for this change. A later RTMP swap belongs here.
-FFMPEG_OUT=(-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p)
+_start_ffmpeg_file() {
+  # Output target: local file. RTMP publish uses the branch below.
+  local FFMPEG_OUT=(-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p)
+  if [[ -n "$AUDIO_SINK" ]]; then
+    ffmpeg -hide_banner -loglevel info -y \
+      -thread_queue_size 512 \
+      "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
+      -thread_queue_size 512 \
+      -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
+      -thread_queue_size 512 \
+      "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
+      -filter_complex "$FILTER" -map "[v]" -map 2:a \
+      "${FFMPEG_OUT[@]}" -c:a aac -b:a 128k -shortest \
+      "$OUT" &
+  else
+    ffmpeg -hide_banner -loglevel info -y \
+      -thread_queue_size 512 \
+      "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
+      -thread_queue_size 512 \
+      -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
+      -filter_complex "$FILTER" -map "[v]" \
+      "${FFMPEG_OUT[@]}" \
+      "$OUT" &
+  fi
+  FFMPEG_PID=$!
+}
 
-if [[ -n "$AUDIO_SINK" ]]; then
-  ffmpeg -hide_banner -loglevel info -y \
+_start_ffmpeg_rtmp() {
+  # Encode settings and the publish URL are appended by env.stream_rtmp so this
+  # shell never expands X_STREAM_KEY onto an ffmpeg argv that xtrace could print.
+  "$PYTHON" -m env.stream_rtmp --with-audio --run-ffmpeg -- \
+    ffmpeg -hide_banner -loglevel warning -stats -nostdin -y \
     -thread_queue_size 512 \
     "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
     -thread_queue_size 512 \
     -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
     -thread_queue_size 512 \
     "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
-    -filter_complex "$FILTER" -map "[v]" -map 2:a \
-    "${FFMPEG_OUT[@]}" -c:a aac -b:a 128k -shortest \
-    "$OUT" &
-else
-  ffmpeg -hide_banner -loglevel info -y \
-    -thread_queue_size 512 \
-    "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
-    -thread_queue_size 512 \
-    -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
-    -filter_complex "$FILTER" -map "[v]" \
-    "${FFMPEG_OUT[@]}" \
-    "$OUT" &
+    -filter_complex "$RTMP_FILTER" -map "[v]" -map 2:a &
+  FFMPEG_PID=$!
+}
+
+_start_overlay
+
+if [[ "$MODE" == "file" ]]; then
+  _start_ffmpeg_file
+  wait "$FFMPEG_PID"
+  exit $?
 fi
-FFMPEG_PID=$!
-wait "$FFMPEG_PID"
-exit $?
+
+# RTMP: reconnect the publisher if the ingest drops. The emulator keeps writing
+# FIFOs; this process restarts ffmpeg (overlay writer reopens its FIFO). After
+# repeated failures that never stay up, exit nonzero so a supervisor can restart
+# this script. Cleanup always reaps ffmpeg/overlay so FIFO readers are not left wedged.
+MAX_FAILURES=5
+failures=0
+backoff=1
+while true; do
+  if [[ "$STOPPING" -eq 1 ]]; then
+    exit 143
+  fi
+  _start_overlay
+  started_at="$(date +%s)"
+  _start_ffmpeg_rtmp
+  set +e
+  wait "$FFMPEG_PID"
+  rc=$?
+  set -e
+  FFMPEG_PID=""
+  if [[ "$STOPPING" -eq 1 ]]; then
+    exit "$rc"
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    exit 0
+  fi
+  elapsed=$(( $(date +%s) - started_at ))
+  if [[ "$elapsed" -ge 8 ]]; then
+    failures=0
+    backoff=1
+  else
+    failures=$((failures + 1))
+  fi
+  if [[ "$failures" -ge "$MAX_FAILURES" ]]; then
+    echo "RTMP push failed after ${failures} attempts" >&2
+    exit "$rc"
+  fi
+  echo "RTMP push dropped; reconnecting" >&2
+  sleep "$backoff"
+  if [[ "$backoff" -lt 8 ]]; then
+    backoff=$((backoff * 2))
+  fi
+done
