@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from harness.examples.gym_agent import GymAgent, astar, parse_text_tool_call
+from harness.examples.gym_agent import GymAgent, _cached, astar, parse_text_tool_call
 from harness.meta import FRLG_MILESTONES
 
 
@@ -100,6 +100,12 @@ def test_record_wall_ignores_battle_state() -> None:
         agent._record_wall(787, 12, 36, "LEFT")
 
     assert agent._walls == {}
+
+
+def test_mistral_system_message_has_no_cache_control(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "mistral")
+    message = _cached("play pokemon")
+    assert message == {"role": "system", "content": "play pokemon"}
 
 
 def test_llm_failure_skips_meta_observe() -> None:

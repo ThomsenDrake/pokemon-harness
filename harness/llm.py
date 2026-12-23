@@ -5,10 +5,12 @@ while LLMClient owns retry/backoff and common response extraction.
 """
 from __future__ import annotations
 
+import os
 import random
 import re
 import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Protocol
 
 import openai
@@ -46,12 +48,25 @@ _COST_PER_1M: dict[str, tuple[float, float]] = {
     "google/gemini-3.1-flash-lite":  (0.25, 1.50),
     "mistralai/mistral-small-3.2-24b-instruct": (0.075, 0.20),
     "anthropic/claude-haiku-4.5":    (1.00, 5.00),
+    # Official Mistral 5 Flash API prices, checked 2026-12-23:
+    # https://docs.mistral.ai/models/mistral-5-flash
+    # $0.21 / M input, $0.60 / M output. Cached input is $0.025 / M; estimates
+    # use the uncached input rate.
+    "mistral-5-flash":               (0.21, 0.60),
+    "mistral-5-0-flash":             (0.21, 0.60),
 }
-_COST_DEFAULT: tuple[float, float] = (1.00, 3.00)  # conservative fallback
+
+
+def published_cost_per_1m(model: str) -> tuple[float, float] | None:
+    return _COST_PER_1M.get(model)
 
 
 def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    input_per_1m, output_per_1m = _COST_PER_1M.get(model, _COST_DEFAULT)
+    rates = published_cost_per_1m(model)
+    if rates is None:
+        # Unknown models have no guessed fallback. Callers disable the USD budget.
+        return 0.0
+    input_per_1m, output_per_1m = rates
     return (prompt_tokens * input_per_1m + completion_tokens * output_per_1m) / 1_000_000
 
 
@@ -80,8 +95,7 @@ PROVIDER_PRESETS: dict[str, LLMProviderConfig] = {
         name="mistral",
         base_url="https://api.mistral.ai/v1",
         api_key_env="MISTRAL_API_KEY",
-        # Set POKEMON_AGENT_MODEL to the Mistral model id (e.g. Drake's 5 Flash id).
-        default_model="mistral-small-latest",
+        default_model="mistral-5-flash",
     ),
 }
 
@@ -106,6 +120,29 @@ class LLMResponse:
     attempts: int
     raw_response: Any
     cost_usd: float = 0.0
+
+
+class LLMCancelledError(RuntimeError):
+    """Raised when a caller aborts an in-flight wait, retry, or completion."""
+
+
+class LLMResponseParseError(RuntimeError):
+    """Raised when a billed completion cannot be parsed into text/reasoning."""
+
+    def __init__(self, message: str, *, provider: str, model: str, raw: str | None = None) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.model = model
+        self.raw = raw
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "message": str(self),
+            "raw": self.raw,
+            "kind": "parse",
+        }
 
 
 class LLMCallError(RuntimeError):
@@ -158,7 +195,8 @@ class OpenAIChatProvider:
         if client is not None:
             self._client = client
         else:
-            kwargs: dict[str, Any] = {"api_key": api_key}
+            # LLMClient owns retries, Retry-After, and cross-turn 429 backoff.
+            kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
             if base_url:
                 kwargs["base_url"] = base_url
             if timeout_s is not None:
@@ -170,10 +208,15 @@ class OpenAIChatProvider:
         import os
 
         timeout_s = float(os.environ.get("POKEMON_LLM_TIMEOUT_S", "60"))
+        api_key = os.environ.get(config.api_key_env) or ""
+        if not api_key and config.api_key_env == "MISTRAL_API_KEY":
+            api_key = os.environ.get("MISTRAL_AI_API_KEY") or ""
+        if not api_key:
+            raise KeyError(config.api_key_env)
         return cls(
             name=config.name,
             default_model=config.default_model,
-            api_key=os.environ[config.api_key_env],
+            api_key=api_key,
             base_url=config.base_url,
             timeout_s=timeout_s,
         )
@@ -184,8 +227,6 @@ class OpenAIChatProvider:
 
 
 def llm_provider_name_from_env() -> str:
-    import os
-
     return os.environ.get("POKEMON_LLM_PROVIDER", "openrouter").strip().lower()
 
 
@@ -201,10 +242,87 @@ def provider_from_env(name: str | None = None) -> OpenAIChatProvider:
 
 def chat_completion_caps_from_env() -> dict[str, Any]:
     """Sane per-call caps for long-running agents (override via env)."""
-    import os
-
     max_tokens = int(os.environ.get("POKEMON_LLM_MAX_TOKENS", "512"))
     return {"max_tokens": max_tokens}
+
+
+def resolve_agent_model(explicit: str | None = None) -> str:
+    chosen = (explicit or os.environ.get("POKEMON_AGENT_MODEL") or "").strip()
+    if chosen:
+        return chosen
+    provider = llm_provider_name_from_env()
+    preset = PROVIDER_PRESETS.get(provider)
+    if preset is not None and provider != "openrouter":
+        return preset.default_model
+    return "openai/gpt-5-nano"
+
+
+def mistral_accepts_reasoning_effort(model: str) -> bool:
+    return model in {"mistral-5-flash", "mistral-5-0-flash", "mistral-5-nano", "mistral-5-0-nano"}
+
+
+def gym_completion_kwargs(model: str) -> dict[str, Any]:
+    """Provider-safe kwargs for one gym-agent completion."""
+    kwargs = chat_completion_caps_from_env()
+    if llm_provider_name_from_env() == "mistral":
+        if mistral_accepts_reasoning_effort(model):
+            kwargs["reasoning_effort"] = "low"
+        return kwargs
+    kwargs["extra_body"] = {"reasoning": {"effort": "low"}}
+    return kwargs
+
+
+def gym_system_message(text: str) -> dict[str, Any]:
+    if llm_provider_name_from_env() == "mistral":
+        return {"role": "system", "content": text}
+    return {"role": "system", "content": [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]}
+
+
+def gym_history_assistant_message(text: str) -> dict[str, Any]:
+    if llm_provider_name_from_env() == "mistral":
+        return {"role": "assistant", "content": text}
+    return {
+        "role": "assistant",
+        "content": [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}],
+    }
+
+
+def _explicit_budget_usd() -> float | None:
+    raw = os.environ.get("POKEMON_BUDGET_USD")
+    if raw is None or not raw.strip():
+        return None
+    return float(raw)
+
+
+def budget_usd_for_models(*models: str) -> float:
+    """USD ceiling for a run. Unknown prices disable the ceiling instead of guessing.
+
+    An explicit POKEMON_BUDGET_USD cannot be enforced for an unpriced model, so
+    that combination fails closed instead of silently running uncapped.
+    """
+    names = tuple(model for model in models if model)
+    if not names:
+        names = ("",)
+    explicit = _explicit_budget_usd()
+    unpriced = [model for model in names if published_cost_per_1m(model) is None]
+    if unpriced:
+        if explicit is not None:
+            listed = ", ".join(unpriced)
+            raise ValueError(
+                f"Cannot enforce POKEMON_BUDGET_USD={explicit} for unpriced model(s): {listed}"
+            )
+        return float("inf")
+    if explicit is not None:
+        return explicit
+    if llm_provider_name_from_env() == "mistral":
+        # Unattended gym cadence measured ~$0.80/hour; $100 covers several days.
+        return 100.0
+    return 2.0
+
+
+def budget_usd_for_model(model: str) -> float:
+    """USD ceiling for a run. Unknown prices disable the ceiling instead of guessing."""
+    return budget_usd_for_models(model)
 
 
 def gym_agent_llm_turn_budget() -> dict[str, Any]:
@@ -218,8 +336,12 @@ def gym_agent_llm_turn_budget() -> dict[str, Any]:
         "tool_choice": "auto",
         "max_tool_calls_per_turn": 6,
         "max_tokens": int(os.environ.get("POKEMON_LLM_MAX_TOKENS", "512")),
-        "extra_body_reasoning_effort": "low",
-        "model": os.environ.get("POKEMON_AGENT_MODEL") or "openai/gpt-5-nano (default; meta escalation may change)",
+        "reasoning": (
+            {"reasoning_effort": "low"}
+            if llm_provider_name_from_env() == "mistral"
+            else {"extra_body_reasoning_effort": "low"}
+        ),
+        "model": resolve_agent_model(),
     }
 
 
@@ -231,11 +353,15 @@ class LLMClient:
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.perf_counter,
+        cancel_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.provider = provider
         self.retry_policy = retry_policy or RetryPolicy()
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
+        self._cancel_fn = cancel_fn
+        self._cooldown_until = 0.0
+        self._rate_limit_delay_s = retry_policy.initial_delay_s if retry_policy else RetryPolicy().initial_delay_s
 
     def chat(
         self,
@@ -247,45 +373,99 @@ class LLMClient:
         selected_model = model or self.provider.default_model
         attempts = 0
         started_at = self._monotonic()
-        last_exc: BaseException | None = None
+        self._wait_out_cooldown()
 
-        while attempts <= self.retry_policy.max_retries:
+        while True:
+            self._raise_if_cancelled()
             attempts += 1
             try:
                 raw_response = self.provider.complete(model=selected_model, messages=messages, **kwargs)
-                latency_ms = int((self._monotonic() - started_at) * 1000)
-                usage = usage_payload(raw_response)
-                cost = estimate_cost_usd(
-                    selected_model,
-                    usage.get("prompt_tokens") or 0,
-                    usage.get("completion_tokens") or 0,
-                )
-                return LLMResponse(
+            except Exception as exc:
+                retryable = is_retryable_exception(exc)
+                status_code = status_code_from_exception(exc)
+                retry_limit = 1 if status_code == 429 else self.retry_policy.max_retries
+                delay = self._delay_for(attempts, exc)
+                if status_code == 429:
+                    self._arm_cooldown(delay)
+                if not retryable or attempts > retry_limit:
+                    raise self._call_error(exc, selected_model, attempts, retryable) from exc
+                self._sleep_or_cancel(delay)
+                continue
+
+            latency_ms = int((self._monotonic() - started_at) * 1000)
+            usage = usage_payload(raw_response)
+            cost = estimate_cost_usd(
+                selected_model,
+                usage.get("prompt_tokens") or 0,
+                usage.get("completion_tokens") or 0,
+            )
+            try:
+                content = extract_text(raw_response)
+                reasoning = extract_reasoning(raw_response)
+            except Exception as exc:
+                raise LLMResponseParseError(
+                    f"{self.provider.name} response parse failed: {exc}",
                     provider=self.provider.name,
                     model=selected_model,
-                    content=extract_text(raw_response),
-                    reasoning=extract_reasoning(raw_response),
-                    usage=usage,
-                    latency_ms=latency_ms,
-                    attempts=attempts,
-                    raw_response=raw_response,
-                    cost_usd=cost,
-                )
-            except Exception as exc:
-                last_exc = exc
-                retryable = is_retryable_exception(exc)
-                if not retryable or attempts > self.retry_policy.max_retries:
-                    raise self._call_error(exc, selected_model, attempts, retryable) from exc
-                self._sleep(self._delay_for(attempts))
+                    raw=str(getattr(raw_response, "choices", None)),
+                ) from exc
+            self._cooldown_until = 0.0
+            self._rate_limit_delay_s = self.retry_policy.initial_delay_s
+            return LLMResponse(
+                provider=self.provider.name,
+                model=selected_model,
+                content=content,
+                reasoning=reasoning,
+                usage=usage,
+                latency_ms=latency_ms,
+                attempts=attempts,
+                raw_response=raw_response,
+                cost_usd=cost,
+            )
 
-        # The loop always returns or raises. This keeps type checkers honest.
-        assert last_exc is not None
-        raise self._call_error(last_exc, selected_model, attempts, is_retryable_exception(last_exc))
+    def _raise_if_cancelled(self) -> None:
+        if self._cancel_fn is not None and self._cancel_fn():
+            raise LLMCancelledError("LLM call cancelled")
 
-    def _delay_for(self, attempt: int) -> float:
+    def _sleep_or_cancel(self, seconds: float) -> None:
+        self._raise_if_cancelled()
+        if seconds <= 0:
+            return
+        if self._cancel_fn is None:
+            self._sleep(seconds)
+            return
+        remaining = seconds
+        while remaining > 0:
+            self._raise_if_cancelled()
+            step = min(0.25, remaining)
+            self._sleep(step)
+            remaining -= step
+        self._raise_if_cancelled()
+
+    def _wait_out_cooldown(self) -> None:
+        remaining = self._cooldown_until - self._monotonic()
+        if remaining > 0:
+            self._sleep_or_cancel(remaining)
+        else:
+            self._raise_if_cancelled()
+
+    def _arm_cooldown(self, delay_s: float) -> None:
+        self._rate_limit_delay_s = min(
+            max(delay_s, self.retry_policy.initial_delay_s) * self.retry_policy.backoff_factor,
+            self.retry_policy.max_delay_s,
+        )
+        self._cooldown_until = self._monotonic() + delay_s
+
+    def _delay_for(self, attempt: int, exc: BaseException | None = None) -> float:
+        retry_after = retry_after_seconds(exc) if exc is not None else None
+        if retry_after is not None:
+            return retry_after
         policy = self.retry_policy
-        delay = policy.initial_delay_s * (policy.backoff_factor ** max(attempt - 1, 0))
-        delay = min(delay, policy.max_delay_s)
+        if exc is not None and status_code_from_exception(exc) == 429:
+            delay = min(self._rate_limit_delay_s, policy.max_delay_s)
+        else:
+            delay = policy.initial_delay_s * (policy.backoff_factor ** max(attempt - 1, 0))
+            delay = min(delay, policy.max_delay_s)
         if policy.jitter_s > 0:
             delay += random.uniform(0, policy.jitter_s)
         return delay
@@ -314,16 +494,84 @@ def extract_reasoning(response: Any) -> str | None:
     if not reasoning and hasattr(msg, "model_extra") and msg.model_extra:
         reasoning = msg.model_extra.get("reasoning")
     if reasoning:
-        return str(reasoning).strip()
-    content = msg.content or ""
-    match = re.search(r"<think>(.*?)</think>", content, re.DOTALL)
-    if match:
-        return match.group(1).strip()
+        text = _coerce_text(reasoning)
+        return text or None
+    thinking = _thinking_from_content(getattr(msg, "content", None))
+    if thinking:
+        return thinking
+    content = getattr(msg, "content", None)
+    if isinstance(content, str):
+        match = re.search(r"<think>(.*?)</think>", content, re.DOTALL)
+        if match:
+            return match.group(1).strip()
     return None
 
 
 def extract_text(response: Any) -> str:
-    return (response.choices[0].message.content or "").strip()
+    return _text_from_content(getattr(response.choices[0].message, "content", None))
+
+
+def _chunk_type(chunk: Any) -> str | None:
+    if isinstance(chunk, dict):
+        value = chunk.get("type")
+        return str(value) if value is not None else None
+    value = getattr(chunk, "type", None)
+    return str(value) if value is not None else None
+
+
+def _chunk_field(chunk: Any, name: str) -> Any:
+    if isinstance(chunk, dict):
+        return chunk.get(name)
+    return getattr(chunk, name, None)
+
+
+def _coerce_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts = [_coerce_text(_chunk_field(item, "text") if not isinstance(item, str) else item) for item in value]
+        return "".join(part for part in parts if part).strip()
+    text = getattr(value, "text", None)
+    if isinstance(text, str):
+        return text.strip()
+    return str(value).strip()
+
+
+def _text_from_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for chunk in content:
+            if isinstance(chunk, str):
+                parts.append(chunk)
+                continue
+            kind = _chunk_type(chunk)
+            if kind in {None, "text"}:
+                text = _chunk_field(chunk, "text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts).strip()
+    return _coerce_text(content)
+
+
+def _thinking_from_content(content: Any) -> str | None:
+    if not isinstance(content, list):
+        return None
+    parts: list[str] = []
+    for chunk in content:
+        if _chunk_type(chunk) != "thinking":
+            continue
+        thinking = _chunk_field(chunk, "thinking")
+        text = _coerce_text(thinking)
+        if text:
+            parts.append(text)
+    joined = "\n".join(parts).strip()
+    return joined or None
 
 
 def strip_think_tags(text: str) -> str:
@@ -361,6 +609,37 @@ def status_code_from_exception(exc: BaseException) -> int | None:
     if match:
         return int(match.group(1))
     return None
+
+
+def retry_after_seconds(exc: BaseException | None) -> float | None:
+    if exc is None:
+        return None
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        headers = getattr(exc, "headers", None)
+    if not headers:
+        return None
+    raw = None
+    try:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:
+        raw = None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return max(float(text), 0.0)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    delay = when.timestamp() - time.time()
+    return max(delay, 0.0)
 
 
 def raw_error_from_exception(exc: BaseException) -> str | None:
