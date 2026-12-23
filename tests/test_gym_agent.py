@@ -384,6 +384,22 @@ def test_update_world_emits_on_first_visit_only() -> None:
     assert {u["map_id"] for u in world_updates} == {0, 12}
 
 
+def test_update_world_skips_pregame_title_screen() -> None:
+    agent = make_agent()
+    emitted: list[tuple[str, dict]] = []
+    with patch.object(agent, "emit", side_effect=lambda t, p: emitted.append((t, p))):
+        agent._update_world(
+            {"map_id": 0, "map_name": "title screen", "game_started": False, "connections": {}}
+        )
+        agent._update_world(
+            {"map_id": 0, "map_name": "Pallet Town", "game_started": True, "connections": {}}
+        )
+
+    assert 0 in agent._world
+    assert agent._world[0]["name"] == "Pallet Town"
+    assert [p["name"] for t, p in emitted if t == "world_update"] == ["Pallet Town"]
+
+
 def test_parse_text_tool_call_recovers_calls_emitted_as_text() -> None:
     # The exact shapes qwen produced in content instead of structured tool_calls.
     assert parse_text_tool_call('move("direction":"DOWN","steps":1)') == ("move", {"direction": "DOWN", "steps": 1})

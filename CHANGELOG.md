@@ -3,11 +3,15 @@
 ## 2026-12-23
 
 ### Fixed
+- `env/gamestate.py` — boot and title leave `wCurMap` at 0, which the reader named Pallet Town. Location stays `title screen` until `wStatusFlags6` bit 0 (`BIT_GAME_TIMER_COUNTING`, pokeblue.sym `00:d732`) is set and a map is actually entered (`wUpdateSpritesEnabled` is 1, or `wIsInBattle` is set). Cartridge saves restore the timer bit on the main menu, so the timer bit alone is not enough. Pre-game party, badges, and battle are blanked.
+- `harness/examples/gym_agent.py` — skip world-map discovery while `game_started` is false so a title-screen turn cannot rename Pallet Town to `title screen`.
 - `env/frame_sink.py` — idle ticks drain queued game PCM instead of clearing it; audio packets wait under backpressure while video may shed held frames; FIFO writes are interruptible so `stop()` returns with a stuck reader; a lost reader drops the in-flight remainder and unread FIFO bytes so the next reader starts on a packet boundary; no-reader opens back off; unexpected open/write errors are logged and retried. FIFO capacity is raised above one RGB24 frame so a paused reader does not leave a partial frame in the pipe.
 - `env/frame_sink.py` — video keeps every distinct frame in a backlog and sheds only held-frame repeats when the writer queue is full. Distinct gameplay frames are no longer dropped to make room. FIFO open skips `F_SETPIPE_SZ` when the platform lacks it. File-sink retries reopen with append so a failed write does not truncate the capture. Audio `submit` does not wait on a full queue when the FIFO has no reader, so video keeps its clock rate.
 - `scripts/frame_sink_rom_proof.py` — live proof prints shed-held vs shed-distinct video counts, including the split while ffmpeg is reading.
 
 ### Added
+- `tests/test_gamestate.py` — pre-game (`wStatusFlags6` bit 0 clear, `wCurMap` 0) reports `title screen` with empty party/badges; a save-loaded menu with the timer bit restored stays pre-game; in-game and in-battle keep the real map name, including Pallet Town when a session is running.
+- `tests/test_gym_agent.py` — pre-game map 0 is not recorded, so a later Pallet Town visit keeps the real name.
 - `tests/test_frame_sink_transport.py` — live-FIFO coverage for idle PCM drain, audio backpressure, reconnect alignment, stuck-reader `stop()`, no-reader CPU, and directory-open retry. Also covers held-only video shedding, distinct-frame delivery with a fast reader, FIFO open without `F_SETPIPE_SZ`, file-sink append retry, and video cadence with no audio reader.
 - `scripts/frame_sink_rom_proof.py` — live dual-FIFO ROM proof with think pauses, ffmpeg restart, and transport metrics.
 - `env/stream_overlay.py` — parse overlay status JSON, wrap/truncate HUD text, render a 1280×720 (or 1920×1080) RGBA overlay, and stream hold-last RGBA frames on a FIFO.

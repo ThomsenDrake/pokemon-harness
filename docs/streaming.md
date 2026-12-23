@@ -46,7 +46,7 @@ export POKEMON_STREAM_STATUS_PATH=/run/pokemon_status.json
 
 This script writes a file only. A later change can swap the ffmpeg output for RTMP using `X_RTMP_URL` and `X_STREAM_KEY`; do not log those values.
 
-Real-ROM overlay proof: `uv run python scripts/stream_compose_rom_proof.py` (needs `roms/pokeblue.gbc` and `roms/pokeblue.sym`). The proof drives scripted buttons through title, Oak intro, and the bedroom. Status JSON location/badges/party HP come from `env.gamestate.read_game_status`; `action` is the button just pressed; `reasoning` is labeled as a scripted placeholder.
+Real-ROM overlay proof: `uv run python scripts/stream_compose_rom_proof.py` (needs `roms/pokeblue.gbc` and `roms/pokeblue.sym`). The proof drives scripted buttons through title, Oak intro, and the bedroom. Status JSON location/badges/party HP come from `env.gamestate.read_game_status`; `action` is the button just pressed; `reasoning` is labeled as a scripted placeholder. Until a map is entered after New Game or Continue, the reader reports location `title screen` and empty party/badges — boot `wCurMap` is 0, which would otherwise look like Pallet Town. The session check uses `wStatusFlags6` bit 0 plus `wUpdateSpritesEnabled` / `wIsInBattle`, because a cartridge save restores the timer bit on the main menu.
 
 ## Overlay status JSON
 

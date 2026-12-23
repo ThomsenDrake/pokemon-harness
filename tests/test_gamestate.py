@@ -27,6 +27,8 @@ def _build_memory() -> dict[int, int]:
     write(0xD158, _encode_text("RED"))            # wPlayerName
     write(0xD347, [0x01, 0x23, 0x45])             # wPlayerMoney BCD -> 12345
     memory[0xD35E] = 38                            # wCurMap -> Reds House 2F
+    memory[0xD732] = 0b0000_0001                   # wStatusFlags6 BIT_GAME_TIMER_COUNTING
+    memory[0xCFCB] = 1                             # wUpdateSpritesEnabled -> map entered
     memory[0xD356] = 0b0000_0011                   # wObtainedBadges -> Boulder, Cascade
     write(0xD2F7, [0b0000_0111] + [0] * 18)        # wPokedexOwned -> 3
     write(0xD30A, [0b1111_1111] + [0] * 18)        # wPokedexSeen -> 8
@@ -66,6 +68,8 @@ _LABELS = {
     "wPlayerName": 0xD158,
     "wPlayerMoney": 0xD347,
     "wCurMap": 0xD35E,
+    "wStatusFlags6": 0xD732,
+    "wUpdateSpritesEnabled": 0xCFCB,
     "wObtainedBadges": 0xD356,
     "wPokedexOwned": 0xD2F7,
     "wPokedexSeen": 0xD30A,
@@ -96,6 +100,7 @@ def test_read_game_status_full_snapshot() -> None:
 
     assert status["player_name"] == "RED"
     assert status["money"] == 12345
+    assert status["game_started"] is True
     assert status["map_id"] == 38
     assert status["map_name"] == "Reds House 2F"
     assert status["badges"] == ["Boulder", "Cascade"]
@@ -129,8 +134,66 @@ def test_read_game_status_full_snapshot() -> None:
 
 def test_read_game_status_no_party_no_battle() -> None:
     symbols = SymbolMap(labels=dict(_LABELS))
-    status = read_game_status(symbols, lambda address: 0)
+    memory = {0xD732: 0b0000_0001, 0xCFCB: 1}  # in-game, empty party
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["game_started"] is True
     assert status["party"] == []
     assert status["battle"] is None
     assert status["badges"] == []
     assert status["money"] == 0
+    assert status["map_id"] == 0
+    assert status["map_name"] == "Pallet Town"
+
+
+def test_read_game_status_pregame_hides_pallet_town_and_garbage() -> None:
+    """Boot/title RAM has wCurMap=0 (Pallet Town) while the timer bit is clear."""
+    symbols = SymbolMap(labels=dict(_LABELS))
+    memory = _build_memory()
+    memory[0xD35E] = 0  # wCurMap -> Pallet Town if trusted blindly
+    memory[0xD732] = 0  # wStatusFlags6: BIT_GAME_TIMER_COUNTING clear
+    # Leave party/badge bytes populated so a pre-game read cannot leak them.
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["game_started"] is False
+    assert status["map_id"] == 0
+    assert status["map_name"] == "title screen"
+    assert status["party"] == []
+    assert status["badges"] == []
+    assert status["battle"] is None
+    assert status["exits"] == []
+    assert status["connections"] == {}
+
+
+def test_read_game_status_in_game_keeps_real_location() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+    memory = _build_memory()
+    memory[0xD732] = 0b0000_0001
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["game_started"] is True
+    assert status["map_name"] == "Reds House 2F"
+    assert status["badges"] == ["Boulder", "Cascade"]
+    assert len(status["party"]) == 1
+    assert status["party"][0]["species"] == "Charmander"
+
+
+def test_read_game_status_save_loaded_menu_stays_pregame() -> None:
+    """MainMenu restores the timer bit from SRAM before Continue is chosen."""
+    symbols = SymbolMap(labels=dict(_LABELS))
+    memory = _build_memory()
+    memory[0xD732] = 0b0000_0001
+    memory[0xCFCB] = 0xFF  # sprites disabled on the menu / Oak speech
+    memory[0xD057] = 0
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["game_started"] is False
+    assert status["map_name"] == "title screen"
+    assert status["party"] == []
+    assert status["badges"] == []
+
+
+def test_read_game_status_battle_keeps_location_with_sprites_disabled() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+    memory = _build_memory()
+    memory[0xCFCB] = 0xFF  # battles hide overworld sprites
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["game_started"] is True
+    assert status["map_name"] == "Reds House 2F"
+    assert status["battle"] is not None
