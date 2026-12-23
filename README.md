@@ -58,7 +58,7 @@ agents:
 
 ## The Gym Agent (mission: Boulder Badge)
 
-The bundled `gym_agent` tries to reach Pewter City and win the Boulder Badge.
+The bundled `gym_agent` plays toward gym badges and the Elite Four. By default it keeps going after a badge; set `POKEMON_STOP_AFTER_BADGE=1` to stop the way benchmarks do.
 It tracks walls and notes across turns and uses tools for movement and battles.
 The [supervisor](harness/meta.py) checks milestones against game memory,
 records checkpoints and can roll back a stalled run.

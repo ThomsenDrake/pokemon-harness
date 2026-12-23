@@ -46,6 +46,8 @@ BADGE_NAMES = (
 )
 BADGE_FLAGS_START = 0x820
 SAVEBLOCK1_FLAGS_OFFSET = 0x0EE0
+FLAG_SYS_GAME_CLEAR = 0x82C  # pret SYS_FLAGS + 0x2C
+HALL_OF_FAME_MAP = 336
 
 # Gen 3 western text encoding — subset used in names.
 _CHARMAP: dict[int, str] = {0x00: " ", 0xAD: ".", 0xAE: "-", 0xB4: "'", 0xBA: "é"}
@@ -110,6 +112,7 @@ def read_game_status_gen3(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, 
         "position": None,
         "exits": [],
         "connections": {},
+        "champion": False,
     }
 
     sb1_ptr_addr = symbols.address("gSaveBlock1Ptr")
@@ -156,6 +159,9 @@ def read_game_status_gen3(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, 
             if byte & (1 << (flag & 7)):
                 badges.append(name)
         out["badges"] = badges
+        clear_flag = FLAG_SYS_GAME_CLEAR
+        clear_byte = read_byte(sb1 + SAVEBLOCK1_FLAGS_OFFSET + (clear_flag >> 3))
+        out["champion"] = map_id == HALL_OF_FAME_MAP or bool(clear_byte & (1 << (clear_flag & 7)))
 
     out["party"] = _read_party(symbols, read_byte)
     out["battle"] = _read_battle(symbols, read_byte, out["party"])

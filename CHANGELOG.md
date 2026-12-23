@@ -3,6 +3,13 @@
 ## 2026-12-23
 
 ### Added
+- `harness/meta.py` — after the Boulder Badge the journey continues through Cascade, Thunder, Rainbow, Soul, Marsh, Volcano, Earth, Elite Four, and Champion. Current post-Boulder milestone is selected from badge flags (and Champion/Hall of Fame state) so a Continue resume is correct. Goals stay one coarse hint plus `End goal: beat the Elite Four.`
+- `harness/examples/gym_agent.py` — the run no longer ends when a badge is earned. `POKEMON_STOP_AFTER_BADGE=1` restores the old stop (and still flushes the post-badge in-game save). Unset/`0` keeps playing, including after Champion.
+- `env/gamestate.py`, `env/gamestate_gen3.py` — expose `champion` from the Gen 1 Elite Four beat flag / Hall of Fame map and the Fire Red game-clear flag / Hall of Fame map.
+- `tests/test_meta.py`, `tests/test_gym_agent.py` — milestone selection from badge flags, resume catch-up, continue-after-Boulder with Cascade as the next goal, and opt-in stop.
+- `deploy/chonk.env.example`, `docs/streaming.md`, `README.md` — document `POKEMON_STOP_AFTER_BADGE`.
+- `ui/src/journey/JourneyPanel.tsx` — journey dots continue through Champion. The tracker scrolls horizontally when the track is wider than the panel.
+- `agents.yaml` — gym agent description now says it plays toward the Elite Four.
 - `harness/examples/gym_agent.py` — deterministic Gen 1 START→SAVE between turns while a matching `POKEMON_SAV_PATH` is loaded. Interval `POKEMON_INGAME_SAVE_INTERVAL_SEC` defaults to 1800s (`0` disables). Also saves after a new badge or a map change into a Pokécenter. Safe-gate uses pret labels (`wIsInBattle`, `wJoyIgnore`, `wStatusFlags3/4/5/6/7`, `wWalkCounter`, `wFontLoaded`, `hWY`, warp/door bits). START menu SAVE is found from `wCurrentMenuItem` and `wMaxMenuItem` (6 without the Pokédex, 7 with it). YES is confirmed from the two-option cursor. SRAM fingerprint change verifies the write; failures back out with B. Observations tell the model saving is automatic.
 - `env/symbols.py`, `env/runtime.py`, `env/emulator.py` — expose the save-gate RAM labels and a Gen 1 SRAM checksum/fingerprint on `/api/state` so the agent can verify a write without dumping cartridge RAM.
 - `tests/test_gym_agent.py` — safe-gating, both START menu layouts, YES confirm, SRAM verification, B back-out, 1800s default interval, disable at 0, skip without a matching save, skip when cartridge SRAM is invalid, and a Boulder Badge save before journey completion.

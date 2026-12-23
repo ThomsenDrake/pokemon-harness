@@ -37,7 +37,7 @@ try:
 
     TOTAL_MILESTONES = len(MILESTONES)
 except Exception:  # pragma: no cover — fall back to the known journey length
-    TOTAL_MILESTONES = 12
+    TOTAL_MILESTONES = 21
 
 
 # ── pure scoring + reporting (testable without a backend) ──────────────────
@@ -178,6 +178,8 @@ def _model_env(model: str, *, max_turns: int, budget: float, stall_turns: int) -
         "POKEMON_MAX_TURNS": str(max_turns),
         "POKEMON_BUDGET_USD": str(budget),
         "POKEMON_STALL_TURNS": str(stall_turns),
+        # Keep head-to-head rows ending at the first badge, matching historical runs.
+        "POKEMON_STOP_AFTER_BADGE": "1",
     }
 
 

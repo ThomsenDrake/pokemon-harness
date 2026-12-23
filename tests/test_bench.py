@@ -111,6 +111,7 @@ def test_model_env_disables_cross_model_escalation() -> None:
     assert env["POKEMON_MAX_TURNS"] == "150"
     assert env["POKEMON_BUDGET_USD"] == "0.7"
     assert env["POKEMON_STALL_TURNS"] == "100"
+    assert env["POKEMON_STOP_AFTER_BADGE"] == "1"
 
 
 def test_await_run_and_finish_returns_run_id_when_harness_disappears() -> None:

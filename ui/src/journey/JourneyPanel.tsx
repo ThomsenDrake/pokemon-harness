@@ -16,6 +16,15 @@ const JOURNEY: { key: string; label: string }[] = [
   { key: "ready-for-gym", label: "Train to Lv10" },
   { key: "pewter-gym", label: "Enter gym" },
   { key: "boulder-badge", label: "BOULDER BADGE" },
+  { key: "cascade-badge", label: "CASCADE BADGE" },
+  { key: "thunder-badge", label: "THUNDER BADGE" },
+  { key: "rainbow-badge", label: "RAINBOW BADGE" },
+  { key: "soul-badge", label: "SOUL BADGE" },
+  { key: "marsh-badge", label: "MARSH BADGE" },
+  { key: "volcano-badge", label: "VOLCANO BADGE" },
+  { key: "earth-badge", label: "EARTH BADGE" },
+  { key: "elite-four", label: "ELITE FOUR" },
+  { key: "champion", label: "CHAMPION" },
 ];
 
 interface MilestoneHit {
@@ -55,7 +64,7 @@ export function JourneyPanel({ events }: { events: TraceEvent[] }) {
   const lastHit = [...hits.values()].at(-1);
 
   return (
-    <section className="journey" aria-label="Journey to the Boulder Badge">
+    <section className="journey" aria-label="Journey to the Champion">
       <div className="journey-track">
         {JOURNEY.map((milestone, index) => {
           const hit = hits.get(milestone.key);
@@ -77,7 +86,7 @@ export function JourneyPanel({ events }: { events: TraceEvent[] }) {
             <span className="journey-next">next: {current.label}</span>
           </>
         ) : (
-          <strong className="journey-complete">BOULDER BADGE WON!</strong>
+          <strong className="journey-complete">CHAMPION!</strong>
         )}
         {lastHit?.run_cost_usd != null && (
           <span className="journey-cost">${lastHit.run_cost_usd.toFixed(3)} spent</span>

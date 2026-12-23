@@ -99,6 +99,7 @@ Schema:
 | `POKEMON_SAV_WRITEBACK_PATH` | Where in-game SRAM is written (default `<sav>.live`). Loaded on boot when valid and newer than the source |
 | `POKEMON_SAV_WRITEBACK_INTERVAL_SEC` | Seconds between atomic SRAM writebacks (default `60`; `0` disables the interval, stop still writes) |
 | `POKEMON_INGAME_SAVE_INTERVAL_SEC` | Seconds between Gym Agent START→SAVE writes while a matching Gen 1 battery save is loaded (default `1800`; `0` disables) |
+| `POKEMON_STOP_AFTER_BADGE` | Stop the Gym Agent after a badge or Champion (`1`). Unset/`0` keeps the stream playing toward the next goal |
 
 pret's `pokeblue.sym` matches ROMs that pass `make compare` in [pret/pokered](https://github.com/pret/pokered) — i.e. the US retail **Pokemon Blue Version 1.0** SHA1:
 

@@ -56,6 +56,11 @@ def _gym_budget_usd() -> float:
 
 
 BUDGET_USD = _gym_budget_usd()
+
+
+def _stop_after_badge_enabled() -> bool:
+    raw = os.environ.get("POKEMON_STOP_AFTER_BADGE", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 # A Gen 1 step takes ~16 frames AFTER the input registers, and pressing a
 # direction you are not facing spends ~8 frames just turning. Read position
 # only after the step animation has fully committed.
@@ -135,8 +140,7 @@ INGAME_SAVE_REQUIRED_LABELS = (
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
 Red/Blue or Pokemon Fire Red; trust the LOCATION, EXITS, CONNECTIONS, battle state, \
-and GOAL lines in each observation. Your mission is to get the Boulder Badge from \
-Brock's gym in Pewter City.
+and GOAL lines in each observation. Follow the current GOAL. End goal: beat the Elite Four.
 
 How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
@@ -602,7 +606,7 @@ class GymAgent(PokemonAgent):
             self._loop_streak = 0
         if self._notes:
             lines.append(f"NOTES: {self._notes}")
-        lines.append(f"GOAL: {self._meta.goal()}")
+        lines.append(f"GOAL: {self._meta.goal(status)}")
         return "\n".join(lines)
 
     def _is_looping(self, map_id: Any, x: Any, y: Any) -> bool:
@@ -1033,14 +1037,19 @@ class GymAgent(PokemonAgent):
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "max_turns_reached", "turns": self._turn_counter})
                 return
-            milestone = self._meta.current_milestone()
-            if milestone is None:
-                # Boulder is the last milestone, so the awarding turn never
-                # reaches another start-of-turn save. Flush leftover dialogue
-                # and write the badge before the run exits.
+            status_now = self._status()
+            self._meta.note_status(status_now)
+            # Default is keep playing after a badge (and even after Champion).
+            # Benchmarks opt in with POKEMON_STOP_AFTER_BADGE=1.
+            if _stop_after_badge_enabled() and (
+                status_now.get("badges") or status_now.get("champion")
+            ):
+                # Flush leftover reward dialogue and write the badge before exit.
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "all_milestones_complete"})
                 return
+            milestone = self._meta.current_milestone(status_now)
+            goal_label = milestone.label if milestone is not None else "Champion"
             # Stall abort: reset the clock whenever a new milestone lands; bail if it's
             # been silent too long (stuck looping past the rollback budget).
             reached = len(self._meta.state.reached)
@@ -1054,7 +1063,6 @@ class GymAgent(PokemonAgent):
                     "turns_since_milestone": self._turn_counter - self._stall_base_turn,
                 })
                 return
-            goal_label = milestone.label
             with self.turn(goal=goal_label):
                 restore_speed: str | None = None
                 state = self.state()
