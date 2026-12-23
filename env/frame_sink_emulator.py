@@ -1,0 +1,66 @@
+"""Emulator wrapper that feeds an optional :class:`env.frame_sink.FrameSink`."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from env.frame_sink import FrameSink, FrameSinkConfig
+from env.models import Button
+
+
+class FrameSinkEmulator:
+    """Delegates to ``inner`` but patches ``inner.tick`` so every emulated frame updates the sink."""
+
+    def __init__(self, inner: Any, config: FrameSinkConfig) -> None:
+        self._inner = inner
+        self.frame = inner.frame
+        self._sink = FrameSink(config)
+        self._sink.start()
+        self._original_tick = inner.tick
+
+        def tick(frames: int = 1) -> None:
+            for _ in range(frames):
+                self._original_tick(1)
+                self.frame = self._inner.frame
+                self._sink.submit_rgb24(self.screen_rgb24())
+
+        inner.tick = tick  # type: ignore[method-assign]
+        self.tick = tick
+        self._push_framebuffer()
+
+    def _push_framebuffer(self) -> None:
+        self._sink.submit_rgb24(self.screen_rgb24())
+
+    def press(self, button: Button, frames: int = 8) -> None:
+        self._inner.press(button, frames)
+
+    def screen_rgb24(self) -> bytes:
+        if hasattr(self._inner, "screen_rgb24"):
+            return self._inner.screen_rgb24()
+        from io import BytesIO
+
+        from PIL import Image
+
+        image = Image.open(BytesIO(self._inner.screenshot_png())).convert("RGB")
+        return image.tobytes()
+
+    def screenshot_png(self) -> bytes:
+        return self._inner.screenshot_png()
+
+    def save_state(self, path: Path) -> None:
+        self._inner.save_state(path)
+        self.frame = self._inner.frame
+        self._push_framebuffer()
+
+    def load_state(self, path: Path) -> None:
+        self._inner.load_state(path)
+        self.frame = self._inner.frame
+        self._push_framebuffer()
+
+    def read_memory_byte(self, address: int) -> int:
+        return self._inner.read_memory_byte(address)
+
+    def stop(self) -> None:
+        self._sink.stop()
+        self._inner.tick = self._original_tick  # type: ignore[method-assign]
+        self._inner.stop()

@@ -1,0 +1,56 @@
+# Live video frame sink
+
+Optional raw RGB24 output for RTMP/overlay pipelines (see `env/frame_sink.py`).
+
+## Enable
+
+```bash
+export POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo   # mkfifo first for live ffmpeg
+export POKEMON_FRAME_SINK_FPS=59.73                # default: Game Boy ~59.73 Hz
+```
+
+The backend wraps the emulator in `FrameSinkEmulator` when this variable is set. A background thread emits frames at a fixed wall-clock rate. The emulator only updates an in-memory buffer on each `tick()`; it never blocks on I/O. When the consumer is slow or absent, FIFO writes are dropped (`O_NONBLOCK`). While the agent is thinking and the emulator is idle, the sink **holds the last frame** at that cadence (not real-time emulation).
+
+Preview encode (CPU-friendly for t5600):
+
+```bash
+mkfifo /run/pokemon.rgb.fifo
+POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo ./scripts/dev.sh   # in another terminal
+./scripts/stream_preview.sh /run/pokemon.rgb.fifo /tmp/preview.mp4
+```
+
+Optional nearest-neighbor upscale: `POKEMON_STREAM_SCALE=640:576 ./scripts/stream_preview.sh …`
+
+## Overlay status JSON
+
+When `POKEMON_STREAM_STATUS_PATH` is set, the gym agent writes a small JSON file each turn (location, badges, party HP, last action, reasoning snippet).
+
+## ROM and `.sym` (retail Blue)
+
+`env/gamestate.py` reads badges, party HP, and map names via labels from a `.sym` file.
+
+| Variable | Purpose |
+|---|---|
+| `POKEMON_ROM_PATH` | Absolute path to Drake's retail ROM (not committed) |
+| `POKEMON_SYM_PATH` | Absolute path to the label file (e.g. pret's `pokeblue.sym`) |
+
+pret's `pokeblue.sym` matches ROMs that pass `make compare` in [pret/pokered](https://github.com/pret/pokered) — i.e. the US retail **Pokemon Blue Version 1.0** SHA1:
+
+```
+pokeblue.gbc  d7037c83e1ae5b39bde3c30787637ba1d4c48ce2
+```
+
+Verify a retail dump with `sha1sum your.gb` against that value (or build locally with `scripts/setup_pokered.sh` and `make compare`). EU revisions or bad dumps will not match; RAM labels would be wrong without a matching sym/ROM pair.
+
+RGBDS is only needed to **build** ROM+sym from source on dev machines. On t5600 with Drake's ROM, set `POKEMON_ROM_PATH` + `POKEMON_SYM_PATH` to the pret `pokeblue.sym` copied beside the repo; no RGBDS required.
+
+## Mistral (Chonk stream)
+
+```bash
+export POKEMON_LLM_PROVIDER=mistral
+export MISTRAL_API_KEY=...
+export POKEMON_AGENT_MODEL=<mistral-model-id>   # Drake sets 5 Flash id here
+export POKEMON_LLM_MAX_TOKENS=512                 # default cap per completion
+```
+
+Gym agent turn budget (see `harness.llm.gym_agent_llm_turn_budget()`): up to 10 history turns (text), **one PNG screenshot** per turn, tools attached, `max_tokens` default 512, `reasoning.effort=low` when supported.

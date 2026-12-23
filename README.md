@@ -115,7 +115,9 @@ llm = LLMClient(provider_from_env("openrouter"))
 response = llm.chat(messages, model="qwen/qwen3.6-flash")
 ```
 
-Built-in presets: `openrouter` (`OPENROUTER_API_KEY`, the default path), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY`). For another OpenAI-compatible provider, pass your own `LLMProviderConfig`; for a different API shape, implement the small `LLMProvider` protocol.
+Built-in presets: `openrouter` (`OPENROUTER_API_KEY`, the default path), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY`), `mistral` (`MISTRAL_API_KEY`, `https://api.mistral.ai/v1`). Select a preset with `POKEMON_LLM_PROVIDER`; set `POKEMON_AGENT_MODEL` to the provider's model id. The gym agent caps completions with `POKEMON_LLM_MAX_TOKENS` (default `512`).
+
+Retail ROM + RAM labels: `POKEMON_ROM_PATH` and `POKEMON_SYM_PATH` (see [docs/streaming.md](docs/streaming.md)). Live raw video sink: `POKEMON_FRAME_SINK` and `scripts/stream_preview.sh`.
 
 ## Pokemon Fire Red (optional)
 

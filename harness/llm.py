@@ -76,6 +76,13 @@ PROVIDER_PRESETS: dict[str, LLMProviderConfig] = {
         api_key_env="GEMINI_API_KEY",
         default_model="gemini-2.5-flash",
     ),
+    "mistral": LLMProviderConfig(
+        name="mistral",
+        base_url="https://api.mistral.ai/v1",
+        api_key_env="MISTRAL_API_KEY",
+        # Set POKEMON_AGENT_MODEL to the Mistral model id (e.g. Drake's 5 Flash id).
+        default_model="mistral-small-latest",
+    ),
 }
 
 
@@ -176,13 +183,44 @@ class OpenAIChatProvider:
         return create(model=model, messages=messages, **kwargs)
 
 
-def provider_from_env(name: str = "openrouter") -> OpenAIChatProvider:
+def llm_provider_name_from_env() -> str:
+    import os
+
+    return os.environ.get("POKEMON_LLM_PROVIDER", "openrouter").strip().lower()
+
+
+def provider_from_env(name: str | None = None) -> OpenAIChatProvider:
+    preset_name = name if name is not None else llm_provider_name_from_env()
     try:
-        config = PROVIDER_PRESETS[name]
+        config = PROVIDER_PRESETS[preset_name]
     except KeyError as exc:
         known = ", ".join(sorted(PROVIDER_PRESETS))
-        raise ValueError(f"Unknown provider preset {name!r}. Known presets: {known}") from exc
+        raise ValueError(f"Unknown provider preset {preset_name!r}. Known presets: {known}") from exc
     return OpenAIChatProvider.from_env(config)
+
+
+def chat_completion_caps_from_env() -> dict[str, Any]:
+    """Sane per-call caps for long-running agents (override via env)."""
+    import os
+
+    max_tokens = int(os.environ.get("POKEMON_LLM_MAX_TOKENS", "512"))
+    return {"max_tokens": max_tokens}
+
+
+def gym_agent_llm_turn_budget() -> dict[str, Any]:
+    """Document what the bundled gym agent sends on a typical overworld turn."""
+    import os
+
+    return {
+        "history_turns_cap": 10,
+        "images_per_turn": 1,
+        "tools_in_request": True,
+        "tool_choice": "auto",
+        "max_tool_calls_per_turn": 6,
+        "max_tokens": int(os.environ.get("POKEMON_LLM_MAX_TOKENS", "512")),
+        "extra_body_reasoning_effort": "low",
+        "model": os.environ.get("POKEMON_AGENT_MODEL") or "openai/gpt-5-nano (default; meta escalation may change)",
+    }
 
 
 class LLMClient:

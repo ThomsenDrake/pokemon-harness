@@ -23,7 +23,7 @@ from env.models import (
     StartRunRequest,
     StepRequest,
 )
-from env.paths import ROMS_DIR, RUNS_DIR, STATES_DIR, default_rom_path, default_symbol_path
+from env.paths import ROMS_DIR, RUNS_DIR, STATES_DIR, default_rom_path, resolve_sym_path
 from env.symbols import SymbolMap, parse_sym_file, read_pokemon_labels
 from env.trace import TraceStore, ensure_safe_name, now_iso
 
@@ -308,7 +308,7 @@ class RuntimeManager:
                 status_code=400,
                 detail="No ROM found. Run scripts/setup_pokered.sh after installing RGBDS with brew install rgbds.",
             )
-        sym_path = Path(request.sym_path) if request.sym_path else default_symbol_path(rom_path)
+        sym_path = resolve_sym_path(rom_path, request.sym_path)
         run_id = request.run_id or datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S")
         self.trace_store.reset_run(run_id)
         symbols = parse_sym_file(sym_path)
@@ -407,7 +407,7 @@ class RuntimeManager:
             rom_path = default_rom_path()
         if rom_path is None or not rom_path.exists():
             raise HTTPException(status_code=400, detail="No ROM available to resume run.")
-        sym_path = default_symbol_path(rom_path)
+        sym_path = resolve_sym_path(rom_path, None)
         self.trace_store.reset_run(new_run_id)
         symbols = parse_sym_file(sym_path)
         emulator = self.emulator_factory(rom_path, sym_path)
