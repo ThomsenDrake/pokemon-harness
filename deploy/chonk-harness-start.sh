@@ -56,6 +56,7 @@ if [[ -z "${POKEMON_SAV_PATH:-}" && -f "$CHONK_HOME/roms/pokeblue.sav" ]]; then
 fi
 export POKEMON_SAV_PATH="${POKEMON_SAV_PATH:-}"
 export POKEMON_SAV_WRITEBACK_PATH="${POKEMON_SAV_WRITEBACK_PATH:-}"
+export POKEMON_SAV_WRITEBACK_INTERVAL_SEC="${POKEMON_SAV_WRITEBACK_INTERVAL_SEC:-60}"
 
 if [[ -n "$POKEMON_SAV_PATH" && ! -f "$POKEMON_SAV_PATH" ]]; then
   echo "battery save not found: $POKEMON_SAV_PATH" >&2

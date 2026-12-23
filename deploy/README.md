@@ -12,7 +12,7 @@ This tree is installed by you on the host. Layout:
 | `/home/dt-admin/chonk/venv` | `python3 -m venv` + pip | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.gb` | ROM, mode 600 | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.sav` | Gen 1 battery save (`POKEMON_SAV_PATH`) | <!-- pragma: allowlist secret -->
-| `/home/dt-admin/chonk/roms/pokeblue.sav.live` | in-game SRAM writeback; original `.sav` stays unchanged | <!-- pragma: allowlist secret -->
+| `/home/dt-admin/chonk/roms/pokeblue.sav.live` | periodic/stop SRAM writeback; loaded on boot when newer and valid; original `.sav` stays unchanged | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.sym` | pret RAM labels (`POKEMON_SYM_PATH`) | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/chonk.env` | non-secret settings, including `POKEMON_BUDGET_USD` | <!-- pragma: allowlist secret -->
 | `/run/chonk/` | runtime FIFOs and overlay status, mode 0700 |
@@ -46,16 +46,18 @@ not load a `.sav` beside the ROM: with no `ram_file`, it only auto-loads
 `pokeblue.sav` was ignored. A later savestate load also replaces cartridge
 RAM, which hides CONTINUE even if SRAM was present at boot.
 
-The original `.sav` is opened read-only. After the emulator stops, cartridge
-RAM is written to `POKEMON_SAV_WRITEBACK_PATH`, default
-`pokeblue.sav.live` next to the source. Restarting the unit reloads the
-original `.sav`, not the `.live` file. The save stem must match the ROM stem (`pokeblue.sav` with `pokeblue.gb`); another ROM leaves that file unused.
+The original `.sav` is opened read-only. Cartridge RAM is written atomically
+to `POKEMON_SAV_WRITEBACK_PATH`, default `pokeblue.sav.live` next to the
+source, every `POKEMON_SAV_WRITEBACK_INTERVAL_SEC` seconds (default 60) and
+on clean emulator stop. Restarting the unit loads the `.live` file when it
+is a valid Gen 1 save and newer than the source; otherwise it loads
+`POKEMON_SAV_PATH`. The save stem must match the ROM stem (`pokeblue.sav` with `pokeblue.gb`); another ROM leaves that file unused.
 
 Leave `POKEMON_LOAD_STATE` empty. A savestate restore (`/api/load-state`,
 including the default `bedroom` checkpoint) replaces cartridge RAM. When
 `POKEMON_SAV_PATH` is set, startup skips that checkpoint so CONTINUE still
 sees the battery save. Reset stops the run; the next Play constructs a new
-emulator and loads `POKEMON_SAV_PATH` again. An explicit later checkpoint
+emulator and uses the same boot selection. An explicit later checkpoint
 load still restores that savestate's RAM.
 
 ## One-time credentials

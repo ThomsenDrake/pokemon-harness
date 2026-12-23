@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
+import tempfile
+import time
 from pathlib import Path
 from typing import Protocol
 
@@ -15,6 +18,11 @@ from env.models import Button
 SCREEN_WIDTH = 160
 SCREEN_HEIGHT = 144
 GEN1_SRAM_SIZE = 32 * 1024
+GEN1_MAIN_SAVE_START = 0x2598
+GEN1_MAIN_SAVE_CHECKSUM = 0x3523
+DEFAULT_SAV_WRITEBACK_INTERVAL_SEC = 60.0
+SRAM_WRITEBACK_MODE = 0o600
+logger = logging.getLogger("pokemon_harness.emulator")
 
 BUTTON_TO_PYBOY = {
     "A": "a",
@@ -101,6 +109,112 @@ def load_sram_bytes(source: Path) -> bytes:
     return data
 
 
+def gen1_main_checksum(data: bytes) -> int:
+    """One's complement of the 8-bit sum of the Gen 1 main save block."""
+    return (~sum(data[GEN1_MAIN_SAVE_START:GEN1_MAIN_SAVE_CHECKSUM])) & 0xFF
+
+
+def gen1_sram_valid(data: bytes) -> bool:
+    """True when `data` is a 32 KiB Gen 1 dump with a matching main checksum."""
+    if len(data) != GEN1_SRAM_SIZE:
+        return False
+    return data[GEN1_MAIN_SAVE_CHECKSUM] == gen1_main_checksum(data)
+
+
+def select_boot_sram(source: Path, writeback: Path) -> bytes:
+    """Load writeback when it is a newer valid Gen 1 save; otherwise the source.
+
+    The source file is never opened for writing. An invalid, missing, or older
+    writeback falls back to the source so a corrupt `.live` cannot hide CONTINUE.
+    """
+    source_bytes = load_sram_bytes(source)
+    if not writeback.is_file():
+        logger.info("battery save: loading source %s (writeback missing)", source)
+        return source_bytes
+    try:
+        live_bytes = writeback.read_bytes()
+        live_mtime = writeback.stat().st_mtime_ns
+        source_mtime = source.stat().st_mtime_ns
+    except OSError as exc:
+        logger.info(
+            "battery save: loading source %s (writeback unreadable: %s)",
+            source,
+            exc,
+        )
+        return source_bytes
+    if not gen1_sram_valid(live_bytes):
+        logger.info(
+            "battery save: loading source %s (writeback %s is not a valid Gen 1 save)",
+            source,
+            writeback,
+        )
+        return source_bytes
+    if live_mtime <= source_mtime:
+        logger.info(
+            "battery save: loading source %s (writeback %s is not newer)",
+            source,
+            writeback,
+        )
+        return source_bytes
+    logger.info("battery save: loading writeback %s", writeback)
+    return live_bytes
+
+
+def sav_writeback_interval_from_env() -> float:
+    raw = os.environ.get("POKEMON_SAV_WRITEBACK_INTERVAL_SEC", "").strip()
+    if not raw:
+        return DEFAULT_SAV_WRITEBACK_INTERVAL_SEC
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "POKEMON_SAV_WRITEBACK_INTERVAL_SEC must be a number of seconds"
+        ) from exc
+    if value < 0:
+        raise ValueError("POKEMON_SAV_WRITEBACK_INTERVAL_SEC must be >= 0")
+    return value
+
+
+def atomic_write_sram(path: Path, data: bytes) -> None:
+    """Replace `path` with `data` using a same-dir temp file, fsync, and rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        os.fchmod(fd, SRAM_WRITEBACK_MODE)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, SRAM_WRITEBACK_MODE)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def dump_cartridge_sram(pyboy: object) -> bytes:
+    """Read the 32 KiB cartridge RAM without changing MBC bank state."""
+    memory = pyboy.memory  # type: ignore[attr-defined]
+    parts: list[bytes] = []
+    for bank in range(4):
+        # PyBoy treats a slice end of 0xC000 as out of bounds, so read 0xBFFF separately.
+        body = bytes(memory[bank, 0xA000:0xBFFF])
+        last = int(memory[bank, 0xBFFF])
+        parts.append(body + bytes([last]))
+    data = b"".join(parts)
+    if len(data) != GEN1_SRAM_SIZE:
+        raise RuntimeError(f"cartridge RAM dump was {len(data)} bytes, expected {GEN1_SRAM_SIZE}")
+    return data
+
+
 def ensure_writeback_writable(writeback: Path) -> None:
     parent = writeback.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -116,6 +230,10 @@ class PyBoyEmulator:
 
         self._sav_writeback: Path | None = None
         self._stopped = False
+        self._last_written_sram: bytes | None = None
+        self._writeback_interval = 0.0
+        self._last_writeback_check = 0.0
+        loaded_sram: bytes | None = None
         pyboy_kwargs: dict[str, object] = {
             "window": "null",
             "log_level": "ERROR",
@@ -133,8 +251,16 @@ class PyBoyEmulator:
                     )
                 ensure_writeback_writable(writeback)
                 # Copy into a buffer so PyBoy never opens the original save for writing.
-                pyboy_kwargs["ram_file"] = io.BytesIO(load_sram_bytes(source))
+                loaded_sram = select_boot_sram(source, writeback)
+                pyboy_kwargs["ram_file"] = io.BytesIO(loaded_sram)
                 self._sav_writeback = writeback
+                self._writeback_interval = sav_writeback_interval_from_env()
+                if writeback.is_file():
+                    try:
+                        if writeback.read_bytes() == loaded_sram:
+                            self._last_written_sram = loaded_sram
+                    except OSError:
+                        pass
             elif not source.is_file():
                 raise FileNotFoundError(f"POKEMON_SAV_PATH not found: {source}")
 
@@ -142,11 +268,51 @@ class PyBoyEmulator:
         if hasattr(self.pyboy, "set_emulation_speed"):
             self.pyboy.set_emulation_speed(0)
         self.frame = 0
+        self._last_writeback_check = time.monotonic()
+
+    @property
+    def sram_writeback_interval(self) -> float:
+        return self._writeback_interval
+
+    def persist_sram(self, *, force: bool = False) -> None:
+        self._maybe_persist_sram(force=force)
 
     def tick(self, frames: int = 1) -> None:
         for _ in range(frames):
             self.pyboy.tick()
             self.frame += 1
+        self._maybe_persist_sram()
+
+    def _maybe_persist_sram(self, *, force: bool = False) -> None:
+        if self._sav_writeback is None or self._stopped:
+            return
+        now = time.monotonic()
+        if not force:
+            if self._writeback_interval <= 0:
+                return
+            if now - self._last_writeback_check < self._writeback_interval:
+                return
+        self._last_writeback_check = now
+        try:
+            data = dump_cartridge_sram(self.pyboy)
+            if data == self._last_written_sram:
+                return
+            if self._sav_writeback.is_file() and not gen1_sram_valid(data):
+                try:
+                    existing = self._sav_writeback.read_bytes()
+                except OSError:
+                    existing = b""
+                if gen1_sram_valid(existing):
+                    logger.info(
+                        "battery save: skip writeback; cartridge RAM is not a valid Gen 1 save"
+                    )
+                    return
+            atomic_write_sram(self._sav_writeback, data)
+            self._last_written_sram = data
+        except Exception:
+            if force:
+                raise
+            logger.exception("battery save: periodic writeback failed")
 
     def press(self, button: Button, frames: int = 8) -> None:
         pyboy_button = BUTTON_TO_PYBOY[button]
@@ -189,11 +355,8 @@ class PyBoyEmulator:
     def stop(self) -> None:
         try:
             if self._sav_writeback is not None:
-                self._sav_writeback.parent.mkdir(parents=True, exist_ok=True)
-                with self._sav_writeback.open("wb") as handle:
-                    self.pyboy.stop(save=True, ram_file=handle)
-            else:
-                self.pyboy.stop(save=False)
+                self._maybe_persist_sram(force=True)
+            self.pyboy.stop(save=False)
             self._stopped = True
         except Exception:
             # Reset must still be able to tear the session down if writeback fails.
@@ -301,6 +464,9 @@ class MGBAEmulator:
 
     def read_memory_byte(self, address: int) -> int:
         return int(self.core.memory.u8[address])
+
+    def persist_sram(self, *, force: bool = False) -> None:
+        return None
 
     def stop(self) -> None:
         return None
@@ -412,6 +578,9 @@ class FakeEmulator:
 
     def read_memory_byte(self, address: int) -> int:
         return int(self.memory.get(address, 0))
+
+    def persist_sram(self, *, force: bool = False) -> None:
+        return None
 
     def stop(self) -> None:
         return None

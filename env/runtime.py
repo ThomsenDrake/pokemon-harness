@@ -109,6 +109,7 @@ class Session:
     speed_mode: SpeedMode = "paused"
     running: bool = True
     playback_task: asyncio.Task | None = None
+    persist_task: asyncio.Task | None = None
 
     def __post_init__(self) -> None:
         self.lock = asyncio.Lock()
@@ -332,6 +333,7 @@ class RuntimeManager:
         )
         self.session = session
         session.playback_task = asyncio.create_task(self._playback_loop(session))
+        session.persist_task = asyncio.create_task(self._sram_persist_loop(session))
         rom_selection = request.rom_path or infer_rom_selection(rom_path)
         self._write_meta(
             session,
@@ -351,6 +353,13 @@ class RuntimeManager:
                 await session.playback_task
             except asyncio.CancelledError:
                 pass
+        if session.persist_task is not None:
+            session.persist_task.cancel()
+            try:
+                await session.persist_task
+            except asyncio.CancelledError:
+                pass
+            session.persist_task = None
         stop_error: Exception | None = None
         try:
             async with session.lock:
@@ -456,6 +465,7 @@ class RuntimeManager:
         )
         self.session = session
         session.playback_task = asyncio.create_task(self._playback_loop(session))
+        session.persist_task = asyncio.create_task(self._sram_persist_loop(session))
         async with session.lock:
             session.emulator.load_state(state_path)
             session.invalidate_screen_cache()
@@ -807,6 +817,22 @@ class RuntimeManager:
                     await session.emit_env("playback_frame", {"mode": mode, "frame": frame}, trace=False)
                     last_emit = now
             await asyncio.sleep(delays[mode])
+
+    async def _sram_persist_loop(self, session: Session) -> None:
+        """Flush cartridge RAM on a wall clock so pause does not block writeback."""
+        while self.session is session:
+            interval = float(getattr(session.emulator, "sram_writeback_interval", 0.0) or 0.0)
+            await asyncio.sleep(interval if interval > 0 else 1.0)
+            if self.session is not session or interval <= 0:
+                continue
+            persist = getattr(session.emulator, "persist_sram", None)
+            if persist is None:
+                continue
+            try:
+                async with session.lock:
+                    persist()
+            except Exception:
+                logger.exception("sram persist loop failed run_id=%s", session.run_id)
 
     def _state_path(self, run_id: str, name: str) -> Path:
         return self._state_file_path(run_id, name, ".state")
