@@ -119,6 +119,8 @@ Built-in presets: `openrouter` (`OPENROUTER_API_KEY`, the default path), `openai
 
 Retail ROM + RAM labels: `POKEMON_ROM_PATH` and `POKEMON_SYM_PATH` (see [docs/streaming.md](docs/streaming.md)). Live raw video sink: `POKEMON_FRAME_SINK` and `scripts/stream_preview.sh`.
 
+Debian 13 host install (systemd units, credentials, reboot survival): [deploy/README.md](deploy/README.md).
+
 ## Pokemon Fire Red (optional)
 
 Red and Blue use PyBoy. Fire Red uses mGBA and requires an additional setup step.

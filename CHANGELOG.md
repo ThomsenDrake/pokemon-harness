@@ -3,6 +3,11 @@
 ## 2026-12-23
 
 ### Added
+- `deploy/` — systemd units `chonk-harness.service` and `chonk-stream.service`, start scripts, `install.sh`, and README so the harness and RTMP stream run as `dt-admin` on Debian 13, survive reboot, and load `MISTRAL_API_KEY` / `X_RTMP_URL` / `X_STREAM_KEY` from `LoadCredentialEncrypted`. Default `POKEMON_BUDGET_USD=500` lives in non-secret `~/chonk/chonk.env`. <!-- pragma: allowlist secret -->
+
+### Fixed
+- `scripts/stream_compose.sh` — open each live raw FIFO with `-probesize 32 -analyzeduration 0`. ffmpeg's default audio probe read ~5s of PCM before encoding, then the wall-clock sink stalled and the RTMP publisher froze after a couple of seconds.
+- `deploy/chonk-harness-start.sh`, `deploy/chonk-stream-start.sh` — refuse to replace a non-FIFO path when creating the frame, audio, or HUD pipe, so a leftover capture file is left intact.
 - `scripts/stream_compose.sh`, `scripts/stream_rtmp.sh`, `env/stream_rtmp.py` — publish the 720p compositor to RTMP using `X_RTMP_URL` and `X_STREAM_KEY`. Output is 60 fps H.264 veryfast, 4000 kbps, AAC 48 kHz, FLV, keyframe every 2 s. The key and joined URL are redacted; missing vars fail by name only. File-output mode is unchanged.
 - `tests/test_stream_rtmp.py` — URL join, missing-env messages, print-args, `bash -x` redaction, a failed local push that must not leak the dummy key, publisher cancel before frames, and a stalled RTMP handshake that must time out.
 - `tests/test_stream_overlay.py` — overlay writer reopens the HUD FIFO after the reader disconnects so an RTMP reconnect can attach again.

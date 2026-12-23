@@ -61,6 +61,8 @@ export POKEMON_STREAM_STATUS_PATH=/run/pokemon_status.json
 
 The key and joined URL are never printed, logged, or written to disk. `scripts/stream_compose.sh` drops `bash -x` before touching those variables. `python -m env.stream_rtmp --run-ffmpeg` appends the destination and redacts the key / joined URL from ffmpeg stderr. Missing `X_RTMP_URL` or `X_STREAM_KEY` fails with a message that names the variable only. `POKEMON_STREAM_PRINT_ARGS=1 ./scripts/stream_compose.sh --print-args` prints the encode args with the destination replaced by `[redacted]/[redacted]`.
 
+Each raw FIFO input is opened with `-probesize 32 -analyzeduration 0`. The format is already fully specified; ffmpeg's default audio probe otherwise reads about five seconds of live PCM before encoding, which stalls the wall-clock sink and freezes the publisher.
+
 RTMP output is 1280×720 H.264 (`libx264`, `veryfast`, CPU), `yuv420p`, 60 fps, keyframe every 2 seconds (`-g 120`, `-keyint_min 120`, scene cut off), 4000 kbps CBR-ish (`maxrate`/`bufsize`), AAC 128 kbps 48 kHz stereo, FLV mux. 60 fps is used because the Game Boy sink is ~59.73 Hz and X accepts 60 fps; 30 fps would drop every other source frame. 4000 kbps sits in the 2500–4500 kbps range that still holds realtime on an older multi-core Xeon. File-output mode keeps the previous ultrafast encode at the sink frame rate.
 
 If the RTMP connection drops, this process restarts ffmpeg and keeps the overlay writer alive so the emulator does not need to restart. FIFO writers reopen when the new reader appears. Ingest socket IO times out after 8 seconds (`-rw_timeout`) so a stalled handshake counts as a failed attempt. A publish that stays up at least 20 seconds resets the failure count; shorter attempts, including handshake timeouts, do not. After five consecutive short failures, the script exits nonzero. A supervisor can then restart the publisher. SIGINT/SIGTERM reaps the publisher process group, including ffmpeg blocked on FIFO open, so readers are not left wedged. `rtmps://` destinations enable TLS peer verification (`-tls_verify 1`). `POKEMON_STREAM_DURATION` still caps a run for proofs; a clean ffmpeg exit (duration or FIFO EOF) ends the script with status 0.
@@ -116,6 +118,8 @@ export POKEMON_LLM_MAX_TOKENS=512                 # default cap per completion
 Gym agent turn budget (see `harness.llm.gym_agent_llm_turn_budget()`): up to 10 history turns (text), **one PNG screenshot** per turn, tools attached, `max_tokens` default 512, `reasoning.effort=low` when supported.
 
 ## Headless gym agent (systemd / Chonk)
+
+Host units, credentials, and install steps: [deploy/README.md](../deploy/README.md).
 
 The UI sends `POST /api/harness/{id}/play`; the agent process is `python -m harness.examples.gym_agent` (see `agents.yaml`). With `POKEMON_ROM_PATH` set, **omit** `rom` on play so the backend uses the configured ROM even when other ROMs exist under `roms/`.
 
