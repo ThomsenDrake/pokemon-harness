@@ -9,7 +9,9 @@ export POKEMON_FRAME_SINK=/run/pokemon.rgb.fifo   # mkfifo first for live ffmpeg
 export POKEMON_FRAME_SINK_FPS=59.73                # default: Game Boy ~59.73 Hz
 ```
 
-The backend wraps the emulator in `FrameSinkEmulator` when this variable is set. A background thread emits frames at a fixed wall-clock rate. The emulator only updates an in-memory buffer on each `tick()`; it never blocks on I/O. When the consumer is slow or absent, FIFO writes are dropped (`O_NONBLOCK`). While the agent is thinking and the emulator is idle, the sink **holds the last frame** at that cadence (not real-time emulation).
+The backend wraps the emulator in `FrameSinkEmulator` when this variable is set. A background thread emits frames at a fixed wall-clock rate. The emulator only updates an in-memory buffer on each `tick()`; it never blocks on I/O. The sink thread may block on `write()` until ffmpeg consumes a full RGB frame (avoids partial rawvideo packets). If no reader is attached yet, frames are skipped. While the agent is thinking and the emulator is idle, the sink **holds the last frame** at that cadence (not real-time emulation).
+
+Real-ROM proof: `uv run python scripts/frame_sink_rom_proof.py` (requires `roms/pokeblue.gbc` from `scripts/setup_pokered.sh`) pipes through `scripts/stream_preview.sh`.
 
 Preview encode (CPU-friendly for t5600):
 

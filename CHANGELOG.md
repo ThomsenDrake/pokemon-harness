@@ -5,7 +5,7 @@
 ### Added
 - `harness/llm.py` — `mistral` provider preset (`MISTRAL_API_KEY`), `POKEMON_LLM_PROVIDER`, `POKEMON_LLM_MAX_TOKENS`, and `gym_agent_llm_turn_budget()` helpers.
 - `env/frame_sink.py`, `env/frame_sink_emulator.py` — opt-in RGB24 frame sink with hold-last-frame wall-clock emitter (`POKEMON_FRAME_SINK`).
-- `scripts/stream_preview.sh`, `scripts/frame_sink_proof.py` — ffmpeg preview and headless sink proof.
+- `scripts/stream_preview.sh`, `scripts/frame_sink_proof.py`, `scripts/frame_sink_rom_proof.py` — ffmpeg preview and sink proofs (fake + real ROM).
 - `docs/streaming.md` — ROM/sym checksum notes, Mistral and sink env vars.
 - `tests/test_mistral_provider.py`, `tests/test_frame_sink.py`.
 

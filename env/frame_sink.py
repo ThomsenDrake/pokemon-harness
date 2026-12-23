@@ -4,8 +4,10 @@ When ``POKEMON_FRAME_SINK`` is set, a background thread emits frames at a fixed
 wall-clock rate (default ~59.73 Hz). The emulator only updates an in-memory
 buffer on each rendered frame; it never blocks on I/O.
 
-If the consumer (FIFO/ffmpeg) is slow or absent, writes are dropped (non-blocking
-FIFO) or coalesced (regular files discard pending duplicate work).
+If no FIFO reader is connected yet, frames are skipped (lazy open). The sink
+thread may block on ``write()`` when ffmpeg is slow; the emulator never waits on
+I/O. To avoid partial rawvideo packets, each frame is written atomically (full
+69,120-byte GB frame or dropped if the pipe returns ``EAGAIN`` before completion).
 """
 from __future__ import annotations
 
@@ -99,29 +101,40 @@ class FrameSink:
         if not self._fifo_lazy or self._sink is not None:
             return self._sink is not None
         try:
-            fd = os.open(self._config.path, os.O_WRONLY | os.O_NONBLOCK)
+            fd = os.open(self._config.path, os.O_WRONLY)
         except OSError as exc:
-            if exc.errno in (errno.ENXIO, errno.EAGAIN, errno.EWOULDBLOCK):
+            if exc.errno == errno.ENXIO:
                 return False
             raise
         self._sink = os.fdopen(fd, "wb", buffering=0)
+        self._sink_fd = fd
         return True
 
-    def _write_nonblocking(self, data: bytes) -> bool:
+    def _write_frame(self, data: bytes) -> bool:
         if self._fifo_lazy and not self._ensure_fifo_open():
             return False
         sink = self._sink
         if sink is None:
             return False
-        try:
-            sink.write(data)
-            return True
-        except BlockingIOError:
-            return False
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+        fd = getattr(self, "_sink_fd", None)
+        if fd is None:
+            try:
+                sink.write(data)
+                return True
+            except OSError:
                 return False
-            raise
+        offset = 0
+        while offset < len(data):
+            try:
+                wrote = os.write(fd, data[offset:])
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return False
+                raise
+            if wrote == 0:
+                return False
+            offset += wrote
+        return True
 
     def _run(self) -> None:
         interval = 1.0 / self._config.fps
@@ -136,7 +149,7 @@ class FrameSink:
                 frame = self._latest
             if frame is None or self._frame_size == 0:
                 continue
-            if not self._write_nonblocking(frame):
+            if not self._write_frame(frame):
                 self.frames_dropped += 1
             else:
                 self.frames_emitted += 1
