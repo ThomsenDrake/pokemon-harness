@@ -92,6 +92,7 @@ MAX_WALLS_PER_MAP = 200
 MAX_UNEXPLORED_EDGES = 8
 MAX_FAILED_GOTOS = 32
 MAX_FAILED_GOTO_LINES = 6
+CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
 # After a map-id change, fade/walk-out can still hold the pre-warp tile.
 WARP_SETTLE_POLL_FRAMES = 8
 MAX_WARP_SETTLE_POLLS = 24
@@ -1121,19 +1122,26 @@ class GymAgent(PokemonAgent):
         walls = self._nearby_walls(map_id, x, y)
         if walls:
             lines.append(f"KNOWN WALLS (from failed moves): {'; '.join(walls)}")
-        if self._is_looping(map_id, x, y):
-            self._loop_streak += 1
-            lines.append(
-                "!! LOOP DETECTED: you have hovered around this spot for many turns. "
-                "Stop oscillating. Pick the direction that gets you closer to the GOAL "
-                "coordinates, commit to 4+ steps, and do not re-enter a door you just left."
-            )
-        else:
-            self._loop_streak = 0
+        if not self._loop_count_paused(status):
+            if self._is_looping(map_id, x, y):
+                self._loop_streak += 1
+                lines.append(
+                    "!! LOOP DETECTED: you have hovered around this spot for many turns. "
+                    "Stop oscillating. Pick the direction that gets you closer to the GOAL "
+                    "coordinates, commit to 4+ steps, and do not re-enter a door you just left."
+                )
+            else:
+                self._loop_streak = 0
         if self._notes:
             lines.append(f"NOTES: {self._notes}")
         lines.append(f"GOAL: {self._meta.goal(status)}")
         return "\n".join(lines)
+
+    def _loop_count_paused(self, status: dict[str, Any]) -> bool:
+        """Battle, dialogue, and menus are not overworld movement turns."""
+        if status.get("battle"):
+            return True
+        return self._script_holds_movement() or self._text_box_holds_control()
 
     def _is_looping(self, map_id: Any, x: Any, y: Any) -> bool:
         self._recent_positions.append((map_id, x, y))
@@ -3367,16 +3375,26 @@ class GymAgent(PokemonAgent):
         bad advice ('just press A'). Wipe both and state plainly what failed."""
         if self._loop_streak < 10:
             return False
+        if status.get("battle"):
+            return False
         state = self.state()
         pokemon = state.get("pokemon") or {}
         position = f"({pokemon.get('x')},{pokemon.get('y')}) on {status.get('map_name')}"
+        breaker_line = (
+            f"{CIRCUIT_BREAKER_PREFIX} I repeated the same actions at {position} for many "
+            "turns and they did NOT work. That approach is forbidden now. I must "
+            "physically move to a different coordinate that matches the GOAL text."
+        )
         with self._lock:
             self._history = [self._history[0]] if self._history else []
-            self._notes = (
-                f"CIRCUIT BREAKER: I repeated the same actions at {position} for many "
-                "turns and they did NOT work. That approach is forbidden now. I must "
-                "physically move to a different coordinate that matches the GOAL text."
-            )
+            kept = [
+                line
+                for line in self._notes.splitlines()
+                if not line.startswith(CIRCUIT_BREAKER_PREFIX)
+            ]
+            kept.append(breaker_line)
+            self._notes = "\n".join(kept).strip()[-MAX_NOTES_CHARS:]
+            self._durable_memory_dirty = True
         self._loop_streak = 0
         self.emit("lifecycle", {"status": "circuit_breaker", "position": position})
         return True
