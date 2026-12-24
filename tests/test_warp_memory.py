@@ -244,6 +244,139 @@ def test_warp_memory_round_trips_through_checkpoint_and_disk(
     assert restarted._warps == first._warps
 
 
+def test_adjacent_stairs_record_the_tile_stepped_onto() -> None:
+    """Landing on one stair tile and stepping onto the neighbour must not swap them."""
+    agent = make_agent()
+    live = {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {
+            "x": 7,
+            "y": 1,
+            "joy_ignore": 0,
+            "status_flags3": 0,
+            "status_flags5": 0,
+            "status_flags6": 0,
+            "status_flags7": 0,
+            "walk_counter": 0,
+            "movement_flags": 0,
+            "font_loaded": 0,
+            "window_y": 0x90,
+            "facing": 0x08,
+        },
+        "status": {
+            "game_started": True,
+            "battle": None,
+            "map_id": 129,
+            "map_name": "Celadon Mansion 2F",
+            "exits": [
+                {"x": 6, "y": 1, "to": "Celadon Mansion 3F"},
+                {"x": 7, "y": 1, "to": "Celadon Mansion 1f"},
+            ],
+            "connections": {},
+        },
+    }
+
+    def fake_press(button: str) -> None:
+        if button == "LEFT" and live["status"]["map_id"] == 129:
+            live["status"] = {
+                **live["status"],
+                "map_id": 130,
+                "map_name": "Celadon Mansion 3F",
+                "exits": [{"x": 6, "y": 1, "to": "Celadon Mansion 2F"}],
+            }
+            live["pokemon"] = {**live["pokemon"], "x": 6, "y": 1}
+
+    with patch.object(agent, "state", side_effect=lambda: live), patch.object(
+        agent, "press", side_effect=fake_press
+    ), patch.object(agent, "sequence"):
+        agent._tool_press(["LEFT"])
+
+    assert "129,6,1" in agent._warps
+    assert agent._warps["129,6,1"]["map_id"] == 130
+    assert "129,7,1" not in agent._warps
+
+
+class FireRedDoorGame:
+    """Fire Red payload has coords only. Door entry/exit finish after the first wait."""
+
+    def __init__(self, *, exiting: bool = False) -> None:
+        self.exiting = exiting
+        self.waits = 0
+        self.warped = False
+        self.walked_out = False
+        if exiting:
+            self.map_id, self.map_name, self.x, self.y = 1024, "Pallet Town Players House 1F", 5, 8
+            self.exits = [{"x": 5, "y": 8, "to": "Pallet Town"}]
+        else:
+            self.map_id, self.map_name, self.x, self.y = 768, "Pallet Town", 6, 8
+            self.exits = [{"x": 6, "y": 7, "to": "Pallet Town Players House 1F"}]
+
+    def state(self) -> dict[str, Any]:
+        return {
+            "rom": {"filename": "pokefirered.gba"},
+            "pokemon": {"map_id": self.map_id, "x": self.x, "y": self.y, "party_count": 0},
+            "status": {
+                "game_started": True,
+                "battle": None,
+                "map_id": self.map_id,
+                "map_name": self.map_name,
+                "party": [],
+                "badges": [],
+                "money": 0,
+                "exits": list(self.exits),
+                "connections": {},
+            },
+        }
+
+    def press(self, button: str) -> None:
+        if self.exiting and button == "DOWN" and not self.warped:
+            self.x, self.y = 5, 8
+            return
+        if not self.exiting and button == "UP" and not self.warped:
+            self.x, self.y = 6, 7
+
+    def sequence(self, _commands: list[dict[str, Any]]) -> None:
+        self.waits += 1
+        if not self.warped and self.waits >= 4:
+            self.warped = True
+            if self.exiting:
+                self.map_id, self.map_name = 768, "Pallet Town"
+                self.x, self.y = 6, 7
+                self.exits = [{"x": 6, "y": 7, "to": "Pallet Town Players House 1F"}]
+            else:
+                self.map_id, self.map_name = 1024, "Pallet Town Players House 1F"
+                self.x, self.y = 5, 8
+                self.exits = [{"x": 5, "y": 8, "to": "Pallet Town"}]
+            return
+        if self.exiting and self.warped and not self.walked_out and self.waits >= 8:
+            self.walked_out = True
+            self.x, self.y = 6, 8
+
+
+def test_firered_door_entry_records_after_delayed_map_change() -> None:
+    agent = make_agent()
+    game = FireRedDoorGame()
+    with patch.object(agent, "state", side_effect=game.state), patch.object(
+        agent, "press", side_effect=game.press
+    ), patch.object(agent, "sequence", side_effect=game.sequence):
+        agent._tool_press(["UP"])
+    assert agent._warps["768,6,7"]["map_id"] == 1024
+    assert (agent._warps["768,6,7"]["x"], agent._warps["768,6,7"]["y"]) == (5, 8)
+
+
+def test_firered_door_exit_waits_for_walk_out() -> None:
+    agent = make_agent()
+    game = FireRedDoorGame(exiting=True)
+    with patch.object(agent, "state", side_effect=game.state), patch.object(
+        agent, "press", side_effect=game.press
+    ), patch.object(agent, "sequence", side_effect=game.sequence):
+        agent._tool_press(["DOWN"])
+    recorded = agent._warps["1024,5,8"]
+    assert recorded["map_id"] == 768
+    assert (recorded["x"], recorded["y"]) == (6, 8)
+    assert (recorded["x"], recorded["y"]) != (6, 7)
+
+
 def test_old_memory_file_without_warps_loads(monkeypatch, tmp_path: Path) -> None:
     path = tmp_path / "pokeblue.sav.memory.json"
     monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
