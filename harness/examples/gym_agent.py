@@ -787,6 +787,9 @@ class GymAgent(PokemonAgent):
         self._durable_memory_dirty = False
         self._set_durable_anchor(status)
         self._remember_durable_owner(status, rom)
+        # Disk memory can claim deliver-parcel after a lab visit that never
+        # set Oak-got-parcel. Live flags win before the first GOAL is chosen.
+        self._meta.reconcile_story_milestones(status)
         if status.get("game_started") is True:
             self._ensure_resume_checkpoint()
         self._emit_safe(

@@ -135,12 +135,17 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
 - `harness/meta.py` owns the milestone list; the UI's `JourneyPanel` mirrors it by key.
   **If you add/rename a milestone, update `ui/src/journey/JourneyPanel.tsx` too.**
 - The current milestone is chosen from game state, not from the reached-counter, so
-  Continue from a save resumes on the right goal. Before any badge, a real party
-  Pokemon plus the current map select the pre-Boulder step (Route 1 with a starter
-  means Reach Viridian City, not Leave the bedroom). After Boulder, badge flags
-  (then Elite Four / Champion state) select the next badge. Default is to keep
-  playing; `POKEMON_STOP_AFTER_BADGE=1` restores the old stop-after-badge benchmark
-  behavior.
+ Continue from a save resumes on the right goal. Before any badge, a real party
+ Pokemon plus the current map select the pre-Boulder step (Route 1 with a starter
+ means Reach Viridian City, not Leave the bedroom). Gen 1 story steps follow the
+ event flags and bag already in the observation (starter `0x22`, got parcel `0x39`,
+ Oak got parcel `0x38`, Pokédex `0x25`, gym flags, badges). Entering Oak's lab does
+ not complete deliver-parcel; Viridian's north exit stays blocked until `0x38` is
+ set. If durable memory claims a milestone the flags contradict, the flags win and
+ the stale key is unmarked. After Boulder, badge flags
+ (then Elite Four / Champion state) select the next badge. Default is to keep
+ playing; `POKEMON_STOP_AFTER_BADGE=1` restores the old stop-after-badge benchmark
+ behavior.
 - Milestones are strictly ordered: the scan stops at the first unreached one, so a later
   map can't fire early (Pewter City won't count while you're still in the bedroom).
 - Blackout (party wipe) detection runs BEFORE milestone scanning — a respawn can land on

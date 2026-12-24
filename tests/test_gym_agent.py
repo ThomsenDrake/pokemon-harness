@@ -478,10 +478,26 @@ def test_observation_includes_story_progress_and_key_items() -> None:
         },
         "key_items": ["Oak's Parcel"],
     }
+    agent._meta.restore(
+        {
+            "reached": [
+                "leave-bedroom",
+                "exit-house",
+                "get-starter",
+                "route-1",
+                "viridian-city",
+                "deliver-parcel",
+            ]
+        }
+    )
     with patch.object(agent, "state", return_value={"pokemon": {"x": 29, "y": 19}}):
         text = agent._observation_text(status)
     assert "STORY: starter yes; parcel received; pokedex no; gyms none" in text
     assert "KEY ITEMS: Oak's Parcel" in text
+    assert "GOAL: Deliver Oak's Parcel:" in text
+    assert "Oak's Lab" in text
+    assert "press A" in text
+    assert "Head north to Route 2" not in text
 
 
 def test_observation_includes_steer_and_visited_maps() -> None:
