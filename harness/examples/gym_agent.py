@@ -1533,7 +1533,7 @@ class GymAgent(PokemonAgent):
     def _collision_constraints(
         self, status: dict[str, Any]
     ) -> tuple[set[str], dict[tuple[int, int, str], tuple[int, int]], tuple[int, int] | None]:
-        """Turn live collision tiles and ledge hops into A* walls and jump edges."""
+        """Turn live collision tiles, ledge hops, and tile-pair edges into A* walls."""
         collision = status.get("collision")
         if not isinstance(collision, dict):
             return set(), {}, None
@@ -1571,6 +1571,19 @@ class GymAgent(PokemonAgent):
                     nx, ny = x + dx, y + dy
                     if not (0 <= nx < width and 0 <= ny < height) or (nx, ny) in impassable:
                         walls.add(f"{x},{y},{direction}")
+        for edge in collision.get("pair_edges") or []:
+            if not isinstance(edge, dict):
+                continue
+            direction = edge.get("dir")
+            ex, ey = edge.get("x"), edge.get("y")
+            if (
+                direction not in _DELTA
+                or not isinstance(ex, int)
+                or not isinstance(ey, int)
+                or (ex, ey, direction) in hops
+            ):
+                continue
+            walls.add(f"{ex},{ey},{direction}")
         return walls, hops, (width, height)
 
     def _warp_tiles(self, status: dict[str, Any]) -> frozenset[tuple[int, int]]:
