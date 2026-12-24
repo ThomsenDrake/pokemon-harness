@@ -164,8 +164,9 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   instant the mon is added — that's the signal it uses to stop pressing A before the
   nickname YES/NO can open the naming screen. It's unit-tested against a simulated lab
   dialogue (`tests/test_gym_agent.py`) but not yet confirmed on a live Oak's-lab run.
-- `GymAgent._world` (structured world memory), stood-on tiles (`_tiles`), and the `note()`
-  scratchpad ride in `serialize_history()`; anything you add there must be added to
+- `GymAgent._world` (structured world memory), stood-on tiles (`_tiles`), failed
+  goto records (`_failed_gotos`), and the `note()` scratchpad ride in
+  `serialize_history()`; anything you add there must be added to
   `restore_history()` too or it silently won't rewind with checkpoints.
 - Across harness process restarts the same durable fields also persist to a save-keyed
   file (`POKEMON_AGENT_MEMORY_PATH`, default `<POKEMON_SAV_PATH>.memory.json`). The

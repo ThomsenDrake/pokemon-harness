@@ -90,6 +90,8 @@ MOVE_SETTLE_FRAMES = 24
 MAX_NOTES_CHARS = 1200
 MAX_WALLS_PER_MAP = 200
 MAX_UNEXPLORED_EDGES = 8
+MAX_FAILED_GOTOS = 32
+MAX_FAILED_GOTO_LINES = 6
 # After a map-id change, fade/walk-out can still hold the pre-warp tile.
 WARP_SETTLE_POLL_FRAMES = 8
 MAX_WARP_SETTLE_POLLS = 24
@@ -624,6 +626,8 @@ class GymAgent(PokemonAgent):
         # Tiles the player has stood on, per map. Unique coords only, so the
         # record saturates at the walkable tiles actually visited.
         self._tiles: dict[int, set[tuple[int, int]]] = {}
+        # goto no_path results: map, pocket seed, target, count, last turn.
+        self._failed_gotos: list[dict[str, int]] = []
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -692,6 +696,7 @@ class GymAgent(PokemonAgent):
                 "world": {str(k): v for k, v in self._world.items()},
                 "warps": {k: dict(v) for k, v in sorted(self._warps.items())},
                 "tiles": self._encode_tiles(self._tiles),
+                "failed_gotos": self._encode_failed_gotos(self._failed_gotos),
                 "meta": self._meta.serialize(),
             }
 
@@ -724,6 +729,7 @@ class GymAgent(PokemonAgent):
                 }
             self._warps = self._parse_warps(data.get("warps"))
             self._tiles = self._parse_tiles(data.get("tiles"))
+            self._failed_gotos = self._parse_failed_gotos(data.get("failed_gotos"))
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
             if isinstance(data.get("history"), list):
@@ -848,6 +854,7 @@ class GymAgent(PokemonAgent):
             self._world = {}
             self._warps = {}
             self._tiles = {}
+            self._failed_gotos = []
         self._meta.restore({})
 
     def _prepare_durable_memory(self) -> None:
@@ -1104,6 +1111,9 @@ class GymAgent(PokemonAgent):
             lines.append(
                 "CONNECTIONS: " + ", ".join(self._format_connections(status, x, y, conns))
             )
+        failed_gotos = self._format_failed_gotos(status, x, y)
+        if failed_gotos:
+            lines.append(failed_gotos)
         if self._world:
             visited = ", ".join(sorted({e.get("name", "?") for e in self._world.values()}))
             lines.append(f"VISITED MAPS: {visited}")
@@ -1237,6 +1247,218 @@ class GymAgent(PokemonAgent):
             if x >= 0 and y >= 0:
                 return x, y
         return None
+
+    @staticmethod
+    def _encode_failed_gotos(entries: list[dict[str, int]]) -> list[list[int]]:
+        encoded: list[list[int]] = []
+        for entry in entries:
+            encoded.append(
+                [
+                    entry["map_id"],
+                    entry["seed_x"],
+                    entry["seed_y"],
+                    entry["tx"],
+                    entry["ty"],
+                    entry["count"],
+                    entry["last_turn"],
+                ]
+            )
+        return encoded
+
+    @staticmethod
+    def _parse_failed_gotos(raw: Any) -> list[dict[str, int]]:
+        if not isinstance(raw, list):
+            return []
+        parsed: list[dict[str, int]] = []
+        for item in raw:
+            values: tuple[Any, ...] | None = None
+            if isinstance(item, (list, tuple)) and len(item) >= 7:
+                values = tuple(item[:7])
+            elif isinstance(item, dict):
+                values = (
+                    item.get("map_id"),
+                    item.get("seed_x"),
+                    item.get("seed_y"),
+                    item.get("tx"),
+                    item.get("ty"),
+                    item.get("count"),
+                    item.get("last_turn"),
+                )
+            if values is None or not all(isinstance(v, int) for v in values):
+                continue
+            map_id, seed_x, seed_y, tx, ty, count, last_turn = values
+            if min(seed_x, seed_y, tx, ty) < 0 or count <= 0:
+                continue
+            parsed.append(
+                {
+                    "map_id": map_id,
+                    "seed_x": seed_x,
+                    "seed_y": seed_y,
+                    "tx": tx,
+                    "ty": ty,
+                    "count": count,
+                    "last_turn": last_turn,
+                }
+            )
+        if len(parsed) > MAX_FAILED_GOTOS:
+            parsed = sorted(parsed, key=lambda entry: entry["last_turn"])[-MAX_FAILED_GOTOS:]
+        return parsed
+
+    def _reachable_from(
+        self, status: dict[str, Any], x: int, y: int
+    ) -> set[tuple[int, int]]:
+        walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
+        return reachable_tiles(
+            (x, y),
+            walls,
+            avoid=self._warp_tiles(status),
+            hops=hops,
+            bounds=bounds,
+        )
+
+    def _cap_failed_gotos(self) -> None:
+        if len(self._failed_gotos) <= MAX_FAILED_GOTOS:
+            return
+        self._failed_gotos = sorted(
+            self._failed_gotos, key=lambda entry: entry["last_turn"]
+        )[-MAX_FAILED_GOTOS:]
+
+    def _record_failed_goto(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        status: dict[str, Any],
+    ) -> None:
+        if not (
+            isinstance(map_id, int)
+            and isinstance(x, int)
+            and isinstance(y, int)
+            and x >= 0
+            and y >= 0
+        ):
+            return
+        reachable = self._reachable_from(status, x, y)
+        turn = int(self._turn_counter or 0)
+        for entry in self._failed_gotos:
+            if (
+                entry["map_id"] == map_id
+                and entry["tx"] == tx
+                and entry["ty"] == ty
+                and (entry["seed_x"], entry["seed_y"]) in reachable
+            ):
+                entry["count"] += 1
+                entry["last_turn"] = turn
+                self._durable_memory_dirty = True
+                return
+        self._failed_gotos.append(
+            {
+                "map_id": map_id,
+                "seed_x": x,
+                "seed_y": y,
+                "tx": tx,
+                "ty": ty,
+                "count": 1,
+                "last_turn": turn,
+            }
+        )
+        self._cap_failed_gotos()
+        self._durable_memory_dirty = True
+
+    def _forget_failed_goto(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        status: dict[str, Any],
+    ) -> None:
+        if not (
+            isinstance(map_id, int)
+            and isinstance(x, int)
+            and isinstance(y, int)
+        ):
+            return
+        reachable = self._reachable_from(status, x, y)
+        kept = [
+            entry
+            for entry in self._failed_gotos
+            if not (
+                entry["map_id"] == map_id
+                and entry["tx"] == tx
+                and entry["ty"] == ty
+                and (entry["seed_x"], entry["seed_y"]) in reachable
+            )
+        ]
+        if len(kept) != len(self._failed_gotos):
+            self._failed_gotos = kept
+            self._durable_memory_dirty = True
+
+    def _area_failed_gotos(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> list[dict[str, int]]:
+        map_id = status.get("map_id")
+        if not (
+            isinstance(map_id, int)
+            and isinstance(x, int)
+            and isinstance(y, int)
+        ):
+            return []
+        reachable = self._reachable_from(status, x, y)
+        kept: list[dict[str, int]] = []
+        visible: list[dict[str, int]] = []
+        changed = False
+        for entry in self._failed_gotos:
+            same_area = (
+                entry["map_id"] == map_id
+                and (entry["seed_x"], entry["seed_y"]) in reachable
+            )
+            if same_area and (entry["tx"], entry["ty"]) in reachable:
+                changed = True
+                continue
+            kept.append(entry)
+            if same_area:
+                visible.append(entry)
+        if changed:
+            self._failed_gotos = kept
+            self._durable_memory_dirty = True
+        return visible
+
+    def _failed_goto_tag(
+        self, status: dict[str, Any], x: Any, y: Any, tx: int, ty: int
+    ) -> str:
+        count = 0
+        for entry in self._area_failed_gotos(status, x, y):
+            if entry["tx"] == tx and entry["ty"] == ty:
+                count += entry["count"]
+        if count <= 0:
+            return ""
+        return f"; goto failed {count}x from this area"
+
+    def _format_failed_gotos(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> str:
+        listed = {
+            (exit_tile["x"], exit_tile["y"])
+            for exit_tile in (status.get("exits") or [])[:10]
+            if isinstance(exit_tile.get("x"), int) and isinstance(exit_tile.get("y"), int)
+        }
+        others = [
+            entry
+            for entry in self._area_failed_gotos(status, x, y)
+            if (entry["tx"], entry["ty"]) not in listed
+        ]
+        if not others:
+            return ""
+        others.sort(key=lambda entry: (-entry["count"], -entry["last_turn"], entry["ty"], entry["tx"]))
+        parts = [
+            f"({entry['tx']},{entry['ty']}) failed {entry['count']}x (turn {entry['last_turn']})"
+            for entry in others[:MAX_FAILED_GOTO_LINES]
+        ]
+        return "FAILED GOTOS: " + ", ".join(parts)
 
     def _record_tile_visit(self, status: dict[str, Any] | None = None) -> None:
         """Remember the tile the player is standing on, if the position is settled."""
@@ -1597,6 +1819,8 @@ class GymAgent(PokemonAgent):
         """
         status = self._status()
         before_map = status.get("map_id")
+        start_status = status
+        start_x, start_y = self._position(status)
         if status.get("battle"):
             x, y = self._position(status)
             return {
@@ -1699,6 +1923,11 @@ class GymAgent(PokemonAgent):
             if no_path:
                 result["no_path"] = True
                 result["blocked_at"] = {"x": ax, "y": ay}
+                self._record_failed_goto(before_map, ax, ay, tx, ty, after)
+        elif arrived or entered_new_map:
+            pocket_x, pocket_y = (ax, ay) if arrived else (start_x, start_y)
+            pocket_status = after if arrived else start_status
+            self._forget_failed_goto(before_map, pocket_x, pocket_y, tx, ty, pocket_status)
         return result
 
     def _collision_constraints(
@@ -1814,6 +2043,7 @@ class GymAgent(PokemonAgent):
                     item += (
                         " reachable" if unbounded_reach.get((ex, ey)) else " not reachable from here"
                     )
+                item += self._failed_goto_tag(status, x, y, ex, ey)
                 item += self._warp_memory_tag(status.get("map_id"), ex, ey)
             parts.append(item)
         return parts
