@@ -22,6 +22,7 @@ from env.emulator import (
     png_sha256,
     rom_title,
 )
+from env.collision_gen1 import read_collision_gen1
 from env.gamestate import read_game_status
 from env.gamestate_gen3 import read_game_status_gen3
 from env.models import (
@@ -248,6 +249,18 @@ class Session:
         except Exception:
             logger.exception("game status read failed run_id=%s", self.run_id)
             status = None
+        if not self.is_gba and isinstance(status, dict) and status.get("game_started") is True:
+            try:
+                collision = read_collision_gen1(
+                    self.symbols,
+                    self.emulator.read_memory_byte,
+                    getattr(self.emulator, "read_rom_byte", None),
+                )
+            except Exception:
+                logger.exception("collision read failed run_id=%s", self.run_id)
+                collision = None
+            if collision is not None:
+                status["collision"] = collision
         if self.is_gba:
             position = (status or {}).get("position") or {}
             pokemon = {

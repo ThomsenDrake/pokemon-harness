@@ -372,6 +372,8 @@ def astar(
     walls: set[str],
     avoid: frozenset[tuple[int, int]] = frozenset(),
     pad: int = 8,
+    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    bounds: tuple[int, int] | None = None,
 ) -> list[str] | None:
     """Shortest path of directions from start to target, routing around known walls.
 
@@ -381,13 +383,20 @@ def astar(
     it. Unknown edges are treated as walkable (optimistic); the caller re-plans when a step
     reveals a new wall. Bounded to a box around start/target so it stays cheap. Replaces
     the old greedy stepper that gave up the moment its first two choices were blocked.
+    `hops` maps a ledge takeoff `(x, y, DIR)` to the landing tile two steps away.
+    `bounds` is the current map's `(width, height)` when collision data is known.
     """
     import heapq
 
     sx, sy = start
     tx, ty = target
-    lo_x, hi_x = min(sx, tx) - pad, max(sx, tx) + pad
-    lo_y, hi_y = min(sy, ty) - pad, max(sy, ty) + pad
+    hop_map = hops or {}
+    if bounds is not None:
+        lo_x, lo_y = 0, 0
+        hi_x, hi_y = bounds[0] - 1, bounds[1] - 1
+    else:
+        lo_x, hi_x = min(sx, tx) - pad, max(sx, tx) + pad
+        lo_y, hi_y = min(sy, ty) - pad, max(sy, ty) + pad
 
     def h(x: int, y: int) -> int:
         return abs(x - tx) + abs(y - ty)
@@ -409,7 +418,11 @@ def astar(
         for direction, (dx, dy) in _DELTA.items():
             if f"{x},{y},{direction}" in walls:
                 continue
-            nx, ny = x + dx, y + dy
+            hop_land = hop_map.get((x, y, direction))
+            if hop_land is not None:
+                nx, ny = hop_land
+            else:
+                nx, ny = x + dx, y + dy
             if not (lo_x <= nx <= hi_x and lo_y <= ny <= hi_y) or nx < 0 or ny < 0:
                 continue
             if (nx, ny) in avoid and (nx, ny) != (tx, ty):
@@ -1054,18 +1067,27 @@ class GymAgent(PokemonAgent):
 
     # ── tools ──────────────────────────────────────────────────────────
 
+    def _wait_move_settle(self) -> None:
+        """Wait out a walk or ledge hop. Hops set wJoyIgnore and take two tiles."""
+        self.sequence([{"type": "wait", "frames": MOVE_SETTLE_FRAMES}])
+        for _ in range(12):
+            pokemon = self.state().get("pokemon") or {}
+            if not pokemon.get("walk_counter") and not pokemon.get("joy_ignore"):
+                return
+            self.sequence([{"type": "wait", "frames": 8}])
+
     def _single_step(self, direction: str, before_map: Any) -> bool:
         """One tile in `direction`. Returns True if position or map changed."""
         px, py = self._position(self._status())
         self.press(direction)
-        self.sequence([{"type": "wait", "frames": MOVE_SETTLE_FRAMES}])
+        self._wait_move_settle()
         status = self._status()
         nx, ny = self._position(status)
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
             # The first press may have only TURNED the player to face this
             # direction. Try once more before calling it a wall.
             self.press(direction)
-            self.sequence([{"type": "wait", "frames": MOVE_SETTLE_FRAMES}])
+            self._wait_move_settle()
             status = self._status()
             nx, ny = self._position(status)
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
@@ -1112,12 +1134,12 @@ class GymAgent(PokemonAgent):
         }
 
     def _tool_goto(self, tx: int, ty: int) -> dict[str, Any]:
-        """A* navigation to (tx,ty) on the current map, routing around learned walls.
+        """A* navigation to (tx,ty) on the current map, routing around collision and learned walls.
 
-        Plans a path with `astar` over the learned wall map, walks it, and re-plans
-        whenever a step reveals a new wall — instead of the old greedy stepper that gave
-        up as soon as its first couple of choices were blocked (which is how the agent got
-        pinned in Oak's lab). If the target is an exit and arriving there didn't change the
+        Plans a path with `astar` over tileset passability, directional ledge hops, and
+        edges learned from failed steps. Re-plans when a step reveals a new blocker such
+        as an NPC. If collision already shows the target is unreachable, returns `no_path`
+        without walking. If the target is an exit and arriving there didn't change the
         map, it nudges onto neighbouring tiles to trigger the warp — this also absorbs the
         ~1-tile coordinate offset in the mined Fire Red warp tiles.
         """
@@ -1140,7 +1162,9 @@ class GymAgent(PokemonAgent):
             (e["x"], e["y"]) for e in (status.get("exits") or [])
             if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
         )
-        for _ in range(40):  # total steps budget (incl. re-plans)
+        no_path = False
+        seen_plans: set[tuple[Any, ...]] = set()
+        for _ in range(64):  # replan cap; progress is enforced by seen_plans
             status = self._status()
             if status.get("map_id") != before_map:
                 break
@@ -1149,21 +1173,36 @@ class GymAgent(PokemonAgent):
                 break
             if (x, y) == (tx, ty):
                 break
-            map_walls = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
-            path = astar((x, y), (tx, ty), map_walls, avoid=warp_tiles)
+            learned = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
+            terrain_walls, hops, bounds = self._collision_constraints(status)
+            map_walls = set(learned) | terrain_walls
+            plan_key = (x, y, frozenset(map_walls))
+            if plan_key in seen_plans:
+                no_path = True
+                break
+            seen_plans.add(plan_key)
+            path = astar((x, y), (tx, ty), map_walls, avoid=warp_tiles, hops=hops, bounds=bounds)
             if not path:
-                break  # genuinely boxed in by known walls — let the LLM decide
+                no_path = True
+                break
             # Walk the planned path until a step fails (new wall) or the map changes,
             # then the outer loop re-plans from the new position.
-            progressed = False
+            walls_before = len(learned)
             for direction in path:
+                if self._position(self._status()) == (tx, ty):
+                    break
                 if self._single_step(direction, before_map):
-                    progressed = True
                     if self._status().get("map_id") != before_map:
                         break
                 else:
                     break  # hit an unknown wall; _single_step recorded it -> re-plan
-            if not progressed:
+            if self._status().get("map_id") != before_map:
+                break
+            if self._position(self._status()) == (tx, ty):
+                break
+            learned_after = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
+            if self._position(self._status()) == (x, y) and len(learned_after) == walls_before:
+                # Step failed without learning a new edge (input lock / battle).
                 break
 
         after = self._status()
@@ -1183,13 +1222,74 @@ class GymAgent(PokemonAgent):
             after = self._status()
             ax, ay = self._position(after)
 
-        return {
+        arrived = (ax, ay) == (tx, ty) and after.get("map_id") == before_map
+        entered_new_map = after.get("map_id") != before_map
+        in_battle = bool(after.get("battle"))
+        result = {
             "target": {"x": tx, "y": ty},
-            "arrived": (ax, ay) == (tx, ty) and after.get("map_id") == before_map,
+            "arrived": arrived,
             "position": {"x": ax, "y": ay, "map": after.get("map_id"), "map_name": after.get("map_name")},
-            "entered_new_map": after.get("map_id") != before_map,
-            "in_battle": bool(after.get("battle")),
+            "entered_new_map": entered_new_map,
+            "in_battle": in_battle,
         }
+        if not arrived and not entered_new_map and not in_battle:
+            if not no_path:
+                # Re-check with the latest learned walls so a blocked approach
+                # that exhausted retries still reports a clear no-path result.
+                learned = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
+                terrain_walls, hops, bounds = self._collision_constraints(after)
+                if isinstance(ax, int) and isinstance(ay, int):
+                    no_path = astar(
+                        (ax, ay), (tx, ty), set(learned) | terrain_walls,
+                        avoid=warp_tiles, hops=hops, bounds=bounds,
+                    ) is None
+            if no_path:
+                result["no_path"] = True
+                result["blocked_at"] = {"x": ax, "y": ay}
+        return result
+
+    def _collision_constraints(
+        self, status: dict[str, Any]
+    ) -> tuple[set[str], dict[tuple[int, int, str], tuple[int, int]], tuple[int, int] | None]:
+        """Turn live collision tiles and ledge hops into A* walls and jump edges."""
+        collision = status.get("collision")
+        if not isinstance(collision, dict):
+            return set(), {}, None
+        width, height = collision.get("width"), collision.get("height")
+        if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+            return set(), {}, None
+        impassable = {
+            (int(tile[0]), int(tile[1]))
+            for tile in (collision.get("impassable") or [])
+            if isinstance(tile, (list, tuple)) and len(tile) >= 2
+        }
+        hops: dict[tuple[int, int, str], tuple[int, int]] = {}
+        for hop in collision.get("hops") or []:
+            if not isinstance(hop, dict):
+                continue
+            direction = hop.get("dir")
+            hx, hy, land_x, land_y = hop.get("x"), hop.get("y"), hop.get("land_x"), hop.get("land_y")
+            if (
+                direction not in _DELTA
+                or not isinstance(hx, int)
+                or not isinstance(hy, int)
+                or not isinstance(land_x, int)
+                or not isinstance(land_y, int)
+            ):
+                continue
+            hops[(hx, hy, direction)] = (land_x, land_y)
+        walls: set[str] = set()
+        for y in range(height):
+            for x in range(width):
+                if (x, y) in impassable:
+                    continue
+                for direction, (dx, dy) in _DELTA.items():
+                    if (x, y, direction) in hops:
+                        continue
+                    nx, ny = x + dx, y + dy
+                    if not (0 <= nx < width and 0 <= ny < height) or (nx, ny) in impassable:
+                        walls.add(f"{x},{y},{direction}")
+        return walls, hops, (width, height)
 
     def _is_exit_near(self, status: dict[str, Any], tx: int, ty: int) -> bool:
         for e in status.get("exits") or []:
@@ -1225,11 +1325,27 @@ class GymAgent(PokemonAgent):
             for d in directions:
                 walls.discard(f"{x},{y},{d}")
 
+    def _facing_direction(self) -> str | None:
+        facing = (self.state().get("pokemon") or {}).get("direction")
+        return {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}.get(facing) if isinstance(facing, int) else None
+
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         before_map = self._status().get("map_id")
         for button in buttons[:6]:
+            before_xy = self._position(self._status())
+            facing_before = self._facing_direction()
             self.press(button)
             self.sequence([{"type": "wait", "frames": 30}])
+            if button not in _DELTA:
+                continue
+            after_xy = self._position(self._status())
+            after_map = self._status().get("map_id")
+            if after_xy != before_xy or after_map != before_map:
+                continue
+            # A first press that only turns the player is not a wall. Record the
+            # edge only when the player was already facing that direction.
+            if facing_before == button or facing_before is None:
+                self._record_wall(before_map, before_xy[0], before_xy[1], button)
         after = self._status()
         x, y = self._position(after)
         return {

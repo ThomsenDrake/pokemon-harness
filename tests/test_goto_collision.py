@@ -1,0 +1,221 @@
+"""Goto / collision tests on synthetic maps. No ROM required."""
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import patch
+
+from harness.examples.gym_agent import GymAgent
+from tests.test_gym_agent import make_agent
+
+
+_DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
+_PRESS_FRAMES = 16
+_MAP_ID = 14
+
+
+class GridGame:
+    """Tiny overworld: blocked tiles, one-way ledges, optional NPC blockers."""
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        start: tuple[int, int],
+        blocked: set[tuple[int, int]] | None = None,
+        ledges: dict[tuple[int, int], str] | None = None,
+        npcs: set[tuple[int, int]] | None = None,
+    ) -> None:
+        self.width = width
+        self.height = height
+        self.x, self.y = start
+        self.facing = 0x0C  # RIGHT; blocked-press recording uses facing
+        self.blocked = set(blocked or ())
+        self.ledges = dict(ledges or {})
+        self.npcs = set(npcs or ())
+        self.frames = 0
+        self.attempts = 0
+        self.failed_attempts = 0
+        self.failed_from: list[tuple[int, int, str]] = []
+        self.visited: list[tuple[int, int]] = [start]
+
+    def _in_bounds(self, x: int, y: int) -> bool:
+        return 0 <= x < self.width and 0 <= y < self.height
+
+    def _standable(self, x: int, y: int) -> bool:
+        return (
+            self._in_bounds(x, y)
+            and (x, y) not in self.blocked
+            and (x, y) not in self.ledges
+            and (x, y) not in self.npcs
+        )
+
+    def collision(self) -> dict[str, Any]:
+        hops = []
+        for (lx, ly), direction in self.ledges.items():
+            dx, dy = _DELTA[direction]
+            hops.append(
+                {
+                    "x": lx - dx,
+                    "y": ly - dy,
+                    "dir": direction,
+                    "land_x": lx + dx,
+                    "land_y": ly + dy,
+                }
+            )
+        impassable = sorted(self.blocked | set(self.ledges))
+        return {
+            "width": self.width,
+            "height": self.height,
+            "impassable": [[x, y] for x, y in impassable],
+            "hops": hops,
+        }
+
+    def state(self) -> dict[str, Any]:
+        return {
+            "pokemon": {
+                "x": self.x,
+                "y": self.y,
+                "joy_ignore": 0,
+                "status_flags5": 0,
+                "walk_counter": 0,
+                "direction": self.facing,
+            },
+            "status": {
+                "game_started": True,
+                "battle": None,
+                "map_id": _MAP_ID,
+                "map_name": "Route 3",
+                "exits": [],
+                "connections": {},
+                "collision": self.collision(),
+            },
+        }
+
+    def press(self, button: str) -> None:
+        self.frames += _PRESS_FRAMES
+        if button not in _DELTA:
+            return
+        self.attempts += 1
+        self.facing = {"DOWN": 0x00, "UP": 0x04, "LEFT": 0x08, "RIGHT": 0x0C}[button]
+        dx, dy = _DELTA[button]
+        nx, ny = self.x + dx, self.y + dy
+        hop_dir = self.ledges.get((nx, ny))
+        if hop_dir == button:
+            land = (nx + dx, ny + dy)
+            if self._standable(*land):
+                self.x, self.y = land
+                self.visited.append(land)
+                return
+        if self._standable(nx, ny):
+            self.x, self.y = nx, ny
+            self.visited.append((nx, ny))
+            return
+        self.failed_attempts += 1
+        self.failed_from.append((self.x, self.y, button))
+
+    def sequence(self, steps: list[dict[str, Any]]) -> dict[str, Any]:
+        for step in steps:
+            if step.get("type") == "wait":
+                self.frames += int(step.get("frames") or 0)
+        return {}
+
+
+def _run_goto(agent: GymAgent, game: GridGame, tx: int, ty: int) -> dict[str, Any]:
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence):
+        return agent._tool_goto(tx, ty)
+
+
+def _run_press(agent: GymAgent, game: GridGame, buttons: list[str]) -> dict[str, Any]:
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence):
+        return agent._tool_press(buttons)
+
+
+def _ledge_map(start: tuple[int, int]) -> GridGame:
+    # Row y=2 is a south-facing ledge. Hop DOWN from y=1 lands on y=3.
+    # Climbing UP from y=3 into the ledge is blocked. Sides are walls.
+    # y=4 stays open so a planner that treats the hop as two ordinary DOWN
+    # steps overshoots the landing tile.
+    blocked = {(x, y) for x in range(5) for y in range(6) if x in (0, 4) or y in (0, 5)}
+    ledges = {(1, 2): "DOWN", (2, 2): "DOWN", (3, 2): "DOWN"}
+    return GridGame(5, 6, start, blocked=blocked, ledges=ledges)
+
+
+def test_ledge_blocks_upward_travel_but_allows_downward_jump() -> None:
+    agent = make_agent()
+    down = _ledge_map(start=(2, 1))
+    down_result = _run_goto(agent, down, 2, 3)
+    assert down_result["arrived"] is True
+    assert (down.x, down.y) == (2, 3)
+    assert down_result.get("no_path") is not True
+    # A hop is one DOWN that lands two tiles south; it must not walk past (2,3).
+    assert (2, 4) not in down.visited
+    assert down.attempts == 1
+
+    agent = make_agent()
+    up = _ledge_map(start=(2, 3))
+    up_result = _run_goto(agent, up, 2, 1)
+    assert up_result["arrived"] is False
+    assert up_result.get("no_path") is True
+    assert (up.x, up.y) == (2, 3)
+    # Fail from collision, without probing every ledge tile by walking.
+    assert up.attempts <= 2
+    assert up.frames < 400
+
+
+def test_unreachable_target_returns_no_path_quickly() -> None:
+    agent = make_agent()
+    blocked = {(x, y) for x in range(7) for y in range(7) if x in (0, 6) or y in (0, 6)}
+    # Seal (5,5) behind a wall with no opening.
+    blocked |= {(4, 4), (4, 5), (5, 4)}
+    game = GridGame(7, 7, start=(1, 1), blocked=blocked)
+    result = _run_goto(agent, game, 5, 5)
+    assert result["arrived"] is False
+    assert result.get("no_path") is True
+    assert result.get("blocked_at") == {"x": 1, "y": 1}
+    assert (game.x, game.y) == (1, 1)
+    assert game.attempts <= 2
+    assert game.frames < 400
+    # Optimistic A* used to walk into the sealed pocket and burn the replan budget.
+    assert game.failed_attempts <= 1
+
+
+def test_blocked_step_is_learned_and_avoided_on_replan() -> None:
+    agent = make_agent()
+    # Collision looks open, but an NPC sits on the direct path.
+    game = GridGame(5, 5, start=(1, 2), npcs={(2, 2)})
+    first = _run_goto(agent, game, 3, 2)
+    assert first["arrived"] is True
+    assert (game.x, game.y) == (3, 2)
+    assert "2,2,LEFT" in agent._walls.get(_MAP_ID, set()) or "1,2,RIGHT" in agent._walls.get(_MAP_ID, set())
+    assert game.failed_attempts >= 1
+    assert (1, 2, "RIGHT") in game.failed_from
+
+    game.x, game.y = 1, 2
+    game.failed_attempts = 0
+    game.failed_from = []
+    game.attempts = 0
+    second = _run_goto(agent, game, 3, 2)
+    assert second["arrived"] is True
+    assert (1, 2, "RIGHT") not in game.failed_from
+
+    # A blocked press must also record the edge so the next goto does not retry it.
+    press_game = GridGame(5, 5, start=(1, 2), blocked={(2, 2)})
+    press_agent = make_agent()
+    _run_press(press_agent, press_game, ["RIGHT"])
+    assert (press_game.x, press_game.y) == (1, 2)
+    assert "1,2,RIGHT" in press_agent._walls.get(_MAP_ID, set())
+
+
+def test_existing_goto_still_walks_an_open_path() -> None:
+    agent = make_agent()
+    game = GridGame(6, 4, start=(1, 1))
+    result = _run_goto(agent, game, 4, 1)
+    assert result["arrived"] is True
+    assert result["position"]["x"] == 4
+    assert result["position"]["y"] == 1
+    assert game.failed_attempts == 0
+    assert game.attempts <= 6

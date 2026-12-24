@@ -361,6 +361,10 @@ class PyBoyEmulator:
     def read_memory_byte(self, address: int) -> int:
         return int(self.pyboy.memory[address])
 
+    def read_rom_byte(self, bank: int, address: int) -> int:
+        """Read a ROM byte from a specific bank. Needed for tileset collision data."""
+        return int(self.pyboy.memory[bank, address])
+
     def stop(self) -> None:
         try:
             if self._sav_writeback is not None:
