@@ -3,6 +3,8 @@
 ## 2026-12-24
 
 ### Fixed
+- `harness/examples/gym_agent.py` — each EXITS entry now says `reachable` or `not reachable from here`, using one BFS over the same walls, learned edges, ledge hops, and warp-avoidance `goto` uses. Disconnected cave pockets no longer look like usable ladders. Exit order is unchanged.
+- `tests/test_exit_reachability.py` — split-map warps, learned-wall seals, map-edge exits/connections, and BFS/A* agreement.
 - `harness/examples/gym_agent.py` — `move`/`goto` no longer record learned walls when a text box, trainer-sight script, or joypad lock is ignoring movement. `press()` already skipped wall learning from `wFontLoaded`/`hWY`; `_record_wall` now uses that same check, plus pret `wJoyIgnore`, `wStatusFlags5` script bits, and `wStatusFlags7` `BIT_TRAINER_BATTLE` (set when a trainer spots the player, before `wIsInBattle`). A later successful step from tile T in direction D drops any learned wall `(T, D)`, so a stale false edge cannot seal a route forever.
 - `tests/test_goto_collision.py` — failed `move` during dialogue or trainer engage records no wall; a successful step clears the matching learned wall; a normal blocked overworld step still records.
 - `harness/examples/gym_agent.py` — `press` snapshots the current map before each button, so a warp followed by another step forgets or records walls on the map where that step happened.
