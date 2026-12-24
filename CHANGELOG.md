@@ -2,6 +2,10 @@
 
 ## 2026-12-24
 
+### Added
+- `harness/examples/gym_agent.py`, `harness/durable_memory.py` — the Gym Agent records each tile the player has stood on, per map, and persists the unique coordinates in checkpoint sidecars and the save-keyed memory file. Old memory files with no `tiles` field still load. The current-map observation adds `EXPLORED: you have stood on N of M tiles you can reach on this map` and up to 8 nearest `UNEXPLORED EDGES` that are reachable now and one walk-step from a visited reachable tile. Counts use the same flood fill as EXITS and omit tiles the player cannot currently reach.
+- `tests/test_tile_memory.py` — visit recording, goto path coverage, durable round-trip, loading an old memory file without `tiles`, frontier edges on a synthetic grid, unreachable-pocket omission, and the 8-edge cap.
+
 ### Fixed
 - `env/collision_gen1.py`, `harness/examples/gym_agent.py` — a CONNECTIONS edge counts as reachable only when the player can walk to a source-edge tile and the outward step is legal. The neighbor map's aligned landing tile is read from ROM map headers, connection alignments, tileset collision, and land tile-pair rules. Learned walls in the outward direction on those edge tiles also block the tag. Pallet Town south to Route 21 no longer reads reachable on foot.
 - `tests/test_collision_gen1.py`, `tests/test_exit_reachability.py` — water landings, land-pair seams, a reachable edge whose crossing is blocked, learned outward walls, plus the Route 4 split and open-map cases.
