@@ -1226,6 +1226,7 @@ class GymAgent(PokemonAgent):
                 walls.discard(f"{x},{y},{d}")
 
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
+        before_map = self._status().get("map_id")
         for button in buttons[:6]:
             self.press(button)
             self.sequence([{"type": "wait", "frames": 30}])
@@ -1234,6 +1235,7 @@ class GymAgent(PokemonAgent):
         return {
             "pressed": buttons[:6],
             "position": {"x": x, "y": y, "map": after.get("map_id"), "map_name": after.get("map_name")},
+            "entered_new_map": after.get("map_id") != before_map,
             "in_battle": bool(after.get("battle")),
         }
 
@@ -2697,20 +2699,21 @@ class GymAgent(PokemonAgent):
             # One tool round per turn is the contract; stop after executing them.
             break
 
-        summary = "; ".join(
-            f"{a['tool']}({json.dumps(a['args'], separators=(',', ':'))[1:-1]})"
-            + ("" if a['result'].get('error') is None else f" ERROR:{a['result']['error']}")
-            for a in actions
-        ) or "(no action)"
+        summary = self._history_action_summary(actions)
         self.emit("actions", {"tool_calls": actions, "summary": summary})
         overlay_reasoning = None
         if llm_failed:
             overlay_reasoning = "chonk is thinking..."
         elif last_response is not None:
             overlay_reasoning = getattr(last_response, "reasoning", None)
-        self._write_overlay_status(status, last_response, summary, reasoning=overlay_reasoning)
+        # History and the HUD must describe where the turn ended, not where it started.
+        after_status = self._status()
+        self._write_overlay_status(after_status, last_response, summary, reasoning=overlay_reasoning)
 
-        # Cross-turn history: text-only observation + action summary.
+        # Cross-turn history: live post-action location + action outcome.
+        # Tool results are not replayed next turn, so the summary has to keep
+        # the map change; the brief has to use one snapshot, not a stale map
+        # name with the post-warp tile.
         with self._lock:
             if len(self._history) >= 2 and isinstance(self._history[-1].get("content"), list):
                 self._history[-1]["content"] = [
@@ -2718,7 +2721,7 @@ class GymAgent(PokemonAgent):
                     for b in self._history[-1]["content"]
                     if isinstance(b, dict)
                 ]
-            self._history.append({"role": "user", "content": self._observation_brief(status)})
+            self._history.append({"role": "user", "content": self._observation_brief(after_status)})
             self._history.append(gym_history_assistant_message(summary))
             max_msgs = 1 + MAX_HISTORY_TURNS * 2
             if len(self._history) > max_msgs:
@@ -2771,14 +2774,44 @@ class GymAgent(PokemonAgent):
             return "Champion"
         return milestone.label
 
-    def _observation_brief(self, status: dict[str, Any]) -> str:
+    def _observation_brief(self, status: dict[str, Any] | None = None) -> str:
+        """Compact location line from one live snapshot.
+
+        Callers used to pass the pre-action status while this read post-action
+        x/y from RAM, so a Pokecenter exit was remembered as
+        `Viridian Pokecenter (23,26)`.
+        """
         state = self.state()
+        live = state.get("status") or status or {}
         pokemon = state.get("pokemon") or {}
-        battle = status.get("battle")
+        battle = live.get("battle")
         battle_part = f" BATTLE vs {battle.get('enemy_species')}" if battle else ""
+        map_name = live.get("map_name") or (status or {}).get("map_name")
         return (
-            f"{status.get('map_name')} ({pokemon.get('x')},{pokemon.get('y')}){battle_part}"
+            f"{map_name} ({pokemon.get('x')},{pokemon.get('y')}){battle_part}"
         )
+
+    def _history_action_summary(self, actions: list[dict[str, Any]]) -> str:
+        """Keep the tool outcome in cross-turn memory. Next turn only sees this line."""
+        parts: list[str] = []
+        for action in actions:
+            call = (
+                f"{action['tool']}({json.dumps(action['args'], separators=(',', ':'))[1:-1]})"
+            )
+            result = action.get("result") or {}
+            if result.get("error") is not None:
+                parts.append(f"{call} ERROR:{result['error']}")
+                continue
+            pos = result.get("position") or result.get("to") or {}
+            bits: list[str] = []
+            if pos:
+                bits.append(f"{pos.get('map_name')} ({pos.get('x')},{pos.get('y')})")
+            if result.get("entered_new_map"):
+                bits.append("map changed")
+            if result.get("moved") is False:
+                bits.append("blocked")
+            parts.append(f"{call} -> {', '.join(bits)}" if bits else call)
+        return "; ".join(parts) or "(no action)"
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from harness.examples.gym_agent import (
     astar,
     parse_text_tool_call,
 )
-from harness.llm import LLMCancelledError
+from harness.llm import LLMCancelledError, LLMResponse
 from harness.meta import FRLG_MILESTONES
 
 
@@ -1572,4 +1572,155 @@ def test_move_tool_does_not_run_ingame_save(monkeypatch) -> None:
         agent._tool_move("UP", 1)
     save.assert_not_called()
     assert "START" not in game.presses
+
+
+def _live_state(map_id: int, map_name: str, x: int, y: int, **status_extra):
+    status = {
+        "game_started": True,
+        "battle": None,
+        "map_id": map_id,
+        "map_name": map_name,
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "exits": [],
+        "connections": {},
+    }
+    status.update(status_extra)
+    return {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {"x": x, "y": y, "joy_ignore": 0, "status_flags5": 0},
+        "status": status,
+    }
+
+
+def test_observation_brief_does_not_mix_stale_map_with_live_coords() -> None:
+    """After a warp, history must not pair the old map name with the new tile."""
+    agent = make_agent()
+    stale = {"map_id": 41, "map_name": "Viridian Pokecenter", "battle": None}
+    live = _live_state(1, "Viridian City", 23, 26)
+    with patch.object(agent, "state", return_value=live):
+        brief = agent._observation_brief(stale)
+    assert brief == "Viridian City (23,26)"
+    assert "Pokecenter" not in brief
+
+
+def test_press_reports_map_change_after_exit_mat() -> None:
+    agent = make_agent()
+    live = _live_state(
+        41,
+        "Viridian Pokecenter",
+        3,
+        7,
+        exits=[{"x": 3, "y": 7, "to": "outside"}, {"x": 4, "y": 7, "to": "outside"}],
+    )
+
+    def fake_press(button: str) -> None:
+        if button == "DOWN":
+            live["status"] = {
+                **live["status"],
+                "map_id": 1,
+                "map_name": "Viridian City",
+            }
+            live["pokemon"] = {"x": 23, "y": 26, "joy_ignore": 0, "status_flags5": 0}
+
+    with patch.object(agent, "state", side_effect=lambda: live), \
+         patch.object(agent, "press", side_effect=fake_press), \
+         patch.object(agent, "sequence"):
+        result = agent._tool_press(["DOWN"])
+    assert result["entered_new_map"] is True
+    assert result["position"] == {
+        "x": 23,
+        "y": 26,
+        "map": 1,
+        "map_name": "Viridian City",
+    }
+
+
+def _goto_response() -> LLMResponse:
+    tool_call = SimpleNamespace(
+        id="call-goto",
+        function=SimpleNamespace(name="goto", arguments='{"x":3,"y":7}'),
+    )
+    raw = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tool_call]))]
+    )
+    return LLMResponse(
+        provider="fake",
+        model="fake-model",
+        content="",
+        reasoning=None,
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        latency_ms=1,
+        attempts=1,
+        raw_response=raw,
+    )
+
+
+def test_history_after_pokecenter_warp_keeps_live_map_and_tool_outcome() -> None:
+    """Cross-turn memory must record the post-warp map and that the map changed.
+
+    The live loop leaves Viridian Pokecenter on the exit mat. The next prompt
+    currently remembers `Viridian Pokecenter (23,26)` and only `goto(3,7)`,
+    which hides the warp and invents an impossible tile.
+    """
+    agent = make_agent()
+    agent._continue_boot_done = True
+    agent._history = [_cached("sys")]
+    live = _live_state(
+        41,
+        "Viridian Pokecenter",
+        3,
+        7,
+        exits=[{"x": 3, "y": 7, "to": "outside"}, {"x": 4, "y": 7, "to": "outside"}],
+        story={"got_starter": True, "oaks_parcel": "delivered", "got_pokedex": True},
+    )
+
+    def fake_goto(tx: int, ty: int) -> dict:
+        live["status"] = {
+            **live["status"],
+            "map_id": 1,
+            "map_name": "Viridian City",
+            "exits": [{"x": 23, "y": 25, "to": "Viridian Pokecenter"}],
+            "connections": {"north": "Route 2", "south": "Route 1"},
+        }
+        live["pokemon"] = {"x": 23, "y": 26, "joy_ignore": 0, "status_flags5": 0}
+        return {
+            "target": {"x": tx, "y": ty},
+            "arrived": False,
+            "position": {"x": 23, "y": 26, "map": 1, "map_name": "Viridian City"},
+            "entered_new_map": True,
+            "in_battle": False,
+        }
+
+    with patch.object(agent, "_recover_lab_softlock", return_value=False), \
+         patch.object(agent, "_step_off_frlg_pallet_door", return_value=False), \
+         patch.object(agent, "_advance_frlg_oak_scene", return_value=False), \
+         patch.object(agent, "_finish_frlg_lab_departure", return_value=False), \
+         patch.object(agent, "_enter_frlg_route1_from_pallet", return_value=False), \
+         patch.object(agent, "_autoplay_continue_save", return_value=0), \
+         patch.object(agent, "_maybe_restore_durable_memory"), \
+         patch.object(agent, "_maybe_commit_boot_snapshot"), \
+         patch.object(agent, "_autoplay_cutscene", return_value=0), \
+         patch.object(agent, "_autoplay_ingame_save", return_value=False), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "take_steering", return_value=[]), \
+         patch.object(agent, "screenshot_bytes", return_value=b"png"), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "_write_overlay_status"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent, "state", side_effect=lambda: live), \
+         patch.object(agent, "_tool_goto", side_effect=fake_goto), \
+         patch.object(agent._llm, "chat", return_value=_goto_response()):
+        assert agent._play_one_turn() is True
+
+    brief = agent._history[-2]["content"]
+    summary = agent._history[-1]["content"]
+    if isinstance(summary, list):
+        summary = summary[0]["text"]
+    assert brief == "Viridian City (23,26)"
+    assert "Pokecenter (23,26)" not in brief
+    assert "goto" in summary
+    assert "Viridian City" in summary
+    assert "map changed" in summary
 
