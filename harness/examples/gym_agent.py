@@ -1394,17 +1394,20 @@ class GymAgent(PokemonAgent):
         return not self._text_box_holds_control()
 
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
-        before_map = self._status().get("map_id")
+        start_map = self._status().get("map_id")
         for button in buttons[:6]:
-            before_xy = self._position(self._status())
+            status_before = self._status()
+            before_map = status_before.get("map_id")
+            before_xy = self._position(status_before)
             facing_before = self._facing_direction()
             learn_wall = button in _DELTA and self._overworld_movement_attempt()
             self.press(button)
             self.sequence([{"type": "wait", "frames": 30}])
             if not learn_wall:
                 continue
-            after_xy = self._position(self._status())
-            after_map = self._status().get("map_id")
+            after_status = self._status()
+            after_xy = self._position(after_status)
+            after_map = after_status.get("map_id")
             if after_xy != before_xy or after_map != before_map:
                 self._forget_wall(before_map, before_xy[0], before_xy[1], button)
                 continue
@@ -1417,7 +1420,7 @@ class GymAgent(PokemonAgent):
         return {
             "pressed": buttons[:6],
             "position": {"x": x, "y": y, "map": after.get("map_id"), "map_name": after.get("map_name")},
-            "entered_new_map": after.get("map_id") != before_map,
+            "entered_new_map": after.get("map_id") != start_map,
             "in_battle": bool(after.get("battle")),
         }
 

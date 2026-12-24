@@ -1637,6 +1637,57 @@ def test_press_reports_map_change_after_exit_mat() -> None:
     }
 
 
+def test_press_forgets_wall_on_destination_map_after_warp() -> None:
+    """A press sequence that warps must heal walls on the map of each step."""
+    agent = make_agent()
+    agent._walls[41] = {"23,26,LEFT"}
+    agent._walls[1] = {"23,26,LEFT"}
+    live = {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {
+            "x": 3,
+            "y": 7,
+            "joy_ignore": 0,
+            "status_flags5": 0,
+            "status_flags7": 0,
+            "font_loaded": 0,
+            "window_y": 0x90,
+            "facing": 0x00,
+        },
+        "status": {
+            "game_started": True,
+            "battle": None,
+            "map_id": 41,
+            "map_name": "Viridian Pokecenter",
+            "exits": [{"x": 3, "y": 7, "to": "outside"}],
+        },
+    }
+
+    def fake_press(button: str) -> None:
+        pokemon = live["pokemon"]
+        if live["status"]["map_id"] == 41 and button == "DOWN":
+            live["status"] = {
+                **live["status"],
+                "map_id": 1,
+                "map_name": "Viridian City",
+            }
+            live["pokemon"] = {**pokemon, "x": 23, "y": 26, "facing": 0x00}
+            return
+        if live["status"]["map_id"] == 1 and button == "LEFT":
+            live["pokemon"] = {**pokemon, "x": 22, "facing": 0x08}
+
+    with patch.object(agent, "state", side_effect=lambda: live), \
+         patch.object(agent, "press", side_effect=fake_press), \
+         patch.object(agent, "sequence"):
+        result = agent._tool_press(["DOWN", "LEFT"])
+
+    assert result["entered_new_map"] is True
+    assert result["position"]["x"] == 22
+    assert result["position"]["map"] == 1
+    assert "23,26,LEFT" in agent._walls[41]
+    assert "23,26,LEFT" not in agent._walls.get(1, set())
+
+
 def _goto_response() -> LLMResponse:
     tool_call = SimpleNamespace(
         id="call-goto",
