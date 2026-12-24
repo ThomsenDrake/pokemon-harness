@@ -38,6 +38,10 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=@CHONK_HOME@ /run/chonk
 PrivateTmp=yes
+# Hide this unit's processes from other users. The stream key is on ffmpeg
+# argv and is visible only to the service user and root.
+ProtectProc=invisible
+ProcSubset=pid
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

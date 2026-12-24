@@ -118,3 +118,7 @@ def test_stream_unit_is_not_bound_to_harness() -> None:
     assert "RuntimeDirectory=chonk" in stream
     assert "RuntimeDirectory=chonk" not in harness
     assert "BindsTo=" not in harness
+    assert "ProtectProc=invisible" in stream
+    assert "ProcSubset=pid" in stream
+    assert "NoNewPrivileges=yes" in stream
+    assert "PrivateTmp=yes" in stream

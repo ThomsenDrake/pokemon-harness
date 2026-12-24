@@ -290,9 +290,9 @@ _start_ffmpeg_file() {
 }
 
 _start_ffmpeg_rtmp() {
-  # Encode settings go to env.stream_rtmp. ffmpeg writes FLV to a pipe; the
-  # publisher reads the stream key from a credential file or the environment
-  # and never places it on ffmpeg argv.
+  # Encode settings and the publish URL are appended by env.stream_rtmp so this
+  # shell never expands X_STREAM_KEY onto an ffmpeg argv that xtrace could print.
+  # ffmpeg pushes RTMP/RTMPS itself. stderr is redacted before it is logged.
   # New session so cleanup can reap the wrapper and ffmpeg together if the
   # encoder is blocked on a FIFO open and the wrapper is killed.
   local VIDEO_IN AUDIO_IN

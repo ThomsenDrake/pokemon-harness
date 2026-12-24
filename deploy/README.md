@@ -87,10 +87,12 @@ unset X_STREAM_KEY
 encrypted blob whose embedded name differs from the file name, so the
 `chonk.` prefix is part of both. systemd decrypts them into
 `$CREDENTIALS_DIRECTORY` for that unit only. The start scripts export the
-The harness start script still exports `MISTRAL_API_KEY` for the agent
-process. The stream start script does **not** export `X_RTMP_URL` or
-`X_STREAM_KEY`; `env.stream_rtmp` reads those two files from
-`$CREDENTIALS_DIRECTORY`. ffmpeg never receives the stream key on argv.
+secret into the service process environment and never print it. The stream
+start script reads `X_RTMP_URL` and `X_STREAM_KEY` from those files.
+`env.stream_rtmp` joins the publish URL in-process and passes it to native
+ffmpeg. The key is on ffmpeg argv and is visible only to the service user
+and root. `ProtectProc=invisible` hides that argv from other users. ffmpeg
+stderr is redacted before it reaches the journal.
 
 ## Install
 
@@ -202,3 +204,6 @@ The units use `Wants=` / `After=` only. Restarting or crashing
 Both units set `NoNewPrivileges=yes`, `ProtectSystem=strict`,
 `ProtectHome=read-only`, `PrivateTmp=yes`, and `ReadWritePaths=` limited to
 `/home/dt-admin/chonk` and `/run/chonk`. <!-- pragma: allowlist secret -->
+`chonk-stream.service` also sets `ProtectProc=invisible` and
+`ProcSubset=pid` so other users cannot read ffmpeg argv. The stream key is
+visible only to the service user and root.

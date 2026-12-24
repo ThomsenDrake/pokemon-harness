@@ -130,7 +130,7 @@ def test_compose_file_output_survives_producer_restart(tmp_path: Path) -> None:
         "POKEMON_STREAM_DURATION": "6",
         "POKEMON_STREAM_HOLD_LAST": "1",
         "POKEMON_STREAM_PYTHON": str(ROOT / ".venv" / "bin" / "python"),
-        "POKEMON_FRAME_SINK_FPS": "30",
+        "POKEMON_FRAME_SINK_FPS": "60",
         "POKEMON_AUDIO_SAMPLE_RATE": "4800",
         "TMPDIR": str(tmp_path),
     }
@@ -148,8 +148,8 @@ def test_compose_file_output_survives_producer_restart(tmp_path: Path) -> None:
         try:
             while time.monotonic() < deadline:
                 os.write(writer, frame)
-                os.write(audio, b"\x10\x10" * 80)
-                time.sleep(1 / 30)
+                os.write(audio, b"\x10\x10" * 40)
+                time.sleep(1 / 60)
         finally:
             os.close(writer)
             os.close(audio)
@@ -190,13 +190,13 @@ def test_compose_file_output_survives_producer_restart(tmp_path: Path) -> None:
     rate = stream["avg_frame_rate"]
     num, den = rate.split("/")
     fps = float(num) / float(den)
-    assert abs(fps - 30.0) < 0.2
+    assert abs(fps - 60.0) < 0.4
     times = [float(frame["pts_time"]) for frame in payload["frames"] if "pts_time" in frame]
-    assert len(times) >= 150
+    assert len(times) >= 300
     deltas = [b - a for a, b in zip(times, times[1:])]
     assert deltas
-    assert max(deltas) < 0.08
-    assert min(deltas) > 0.02
+    assert max(deltas) < 0.04
+    assert min(deltas) > 0.01
 
 
 def test_feeder_keeps_audio_flowing_when_video_pipe_is_full(

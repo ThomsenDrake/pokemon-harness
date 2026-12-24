@@ -7,21 +7,33 @@ case $- in
   *x*) set +x ;;
 esac
 
-CHONK_HOME="${CHONK_HOME:-/home/dt-admin/chonk}" # pragma: allowlist secret
+CHONK_HOME="${CHONK_HOME:-/home/[REDACTED]/chonk}" # pragma: allowlist secret
 APP_DIR="${CHONK_APP_DIR:-$CHONK_HOME/app}"
 VENV_DIR="${CHONK_VENV_DIR:-$CHONK_HOME/venv}"
 RUNTIME_DIR="${CHONK_RUNTIME_DIR:-/run/chonk}"
 
-# Confirm credential files exist. The publisher reads them from
-# CREDENTIALS_DIRECTORY; this shell never exports or prints the values.
-for _cred_name in chonk.x_rtmp_url chonk.x_stream_key; do
-  _cred_path="${CREDENTIALS_DIRECTORY:-}/$_cred_name"
-  if [[ -z "${CREDENTIALS_DIRECTORY:-}" || ! -s "$_cred_path" ]]; then
-    echo "missing systemd credential: $_cred_name" >&2
+_read_cred() {
+  local name="$1"
+  local path="${CREDENTIALS_DIRECTORY:-}/$name"
+  if [[ -z "${CREDENTIALS_DIRECTORY:-}" || ! -f "$path" ]]; then
+    echo "missing systemd credential: $name" >&2
     exit 1
   fi
-done
-unset _cred_name _cred_path
+  local value
+  value="$(cat "$path")"
+  value="${value%$'\n'}"
+  value="${value%$'\r'}"
+  if [[ -z "$value" ]]; then
+    echo "empty systemd credential: $name" >&2
+    exit 1
+  fi
+  printf '%s' "$value"
+}
+
+X_RTMP_URL="$(_read_cred chonk.x_rtmp_url)"
+X_STREAM_KEY="$(_read_cred chonk.x_stream_key)"
+export X_RTMP_URL X_STREAM_KEY
+unset -f _read_cred
 
 export POKEMON_FRAME_SINK="${POKEMON_FRAME_SINK:-$RUNTIME_DIR/pokemon.rgb.fifo}"
 export POKEMON_AUDIO_SINK="${POKEMON_AUDIO_SINK:-$RUNTIME_DIR/pokemon.pcm.fifo}"
