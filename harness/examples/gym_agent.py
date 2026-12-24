@@ -149,7 +149,6 @@ INGAME_SAVE_REQUIRED_LABELS = (
     "max_menu_item",
     "top_menu_x",
     "top_menu_y",
-    "ignore_input_counter",
 )
 
 SYSTEM_PROMPT = """\
@@ -1317,9 +1316,11 @@ class GymAgent(PokemonAgent):
         - game_started / wUpdateSpritesEnabled: a map is entered, not the title
         - wIsInBattle: never save mid-battle
         - wJoyIgnore, wStatusFlags5 BIT_DISABLE_JOYPAD / scripted-movement bits
-        - wWalkCounter, wIgnoreInputCounter, wMovementFlags BIT_STANDING_ON_DOOR
-          / BIT_EXITING_DOOR, warp bits on wStatusFlags3/6/7: not mid-step,
-          mid-warp, or still walking out of a door
+        - wWalkCounter, wMovementFlags BIT_STANDING_ON_DOOR / BIT_EXITING_DOOR,
+          warp bits on wStatusFlags3/6/7: not mid-step, mid-warp, or still
+          walking out of a door. wIgnoreInputCounter is not a gate: pret
+          CountDownIgnoreInputBitReset decrements it every frame and wraps
+          0 to $FF during free roam. Input lock is BIT_DISABLE_JOYPAD.
         - wFontLoaded and hWY: no text box or menu on screen
         - wStatusFlags4 BIT_LINK_CONNECTED: SAVE is RESET in link rooms
         Missing labels fail closed so an incomplete .sym cannot open the menu.
@@ -1344,8 +1345,6 @@ class GymAgent(PokemonAgent):
             return False, "scripted_movement"
         if self._label_int(pokemon, "walk_counter"):
             return False, "mid_step"
-        if self._label_int(pokemon, "ignore_input_counter"):
-            return False, "input_ignored"
         if self._label_int(pokemon, "sprites_enabled") != 1:
             return False, "sprites_disabled"
         if (self._label_int(pokemon, "font_loaded") or 0) & BIT_FONT_LOADED:

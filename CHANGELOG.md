@@ -3,8 +3,8 @@
 ## 2026-12-24
 
 ### Fixed
-- `harness/examples/gym_agent.py` — in-game START→SAVE waits until the overworld is idle (including `BIT_STANDING_ON_DOOR` and `wIgnoreInputCounter`) before pressing START, retries a missed START a bounded number of times, and keeps a failed Pokécenter/interval save pending for a later retry instead of dropping it. Failed lifecycle events now include the observed `top_menu_x`, `top_menu_y`, and `max_menu_item`. pret `DrawStartMenu` values are unchanged: top `(0x0B, 0x02)`, `wMaxMenuItem` 6 without the Pokédex and 7 with it.
-- `tests/test_gym_agent.py` — Pokécenter door-entry save with the Pokédex menu, ignored-START retry, pret RAM label detection, failure payload WRAM, and later retry after a failed event save.
+- `harness/examples/gym_agent.py` — in-game START→SAVE waits until the overworld is idle (including `BIT_STANDING_ON_DOOR`) before pressing START, retries a missed START a bounded number of times, and keeps a failed Pokécenter/interval save pending for a later retry instead of dropping it. Failed lifecycle events now include the observed `top_menu_x`, `top_menu_y`, and `max_menu_item`. pret `DrawStartMenu` values are unchanged: top `(0x0B, 0x02)`, `wMaxMenuItem` 6 without the Pokédex and 7 with it. The save gate does not treat `wIgnoreInputCounter` as an input lock: pret wraps that byte during free roam, and `BIT_DISABLE_JOYPAD` is the actual joypad disable.
+- `tests/test_gym_agent.py` — Pokécenter door-entry save with the Pokédex menu, ignored-START retry, pret RAM label detection, failure payload WRAM, later retry after a failed event save, and a Pokécenter save that still succeeds while `wIgnoreInputCounter` wraps after the door unlocks.
 - `harness/meta.py` — pre-badge milestone selection uses the party and current map, so a Continue on Route 1 with a starter and no badges sets the goal to Viridian City instead of leaving the bedroom. Catch-up still writes one resume checkpoint rather than early milestone saves.
 
 ### Added

@@ -781,7 +781,6 @@ def _safe_overworld_pokemon(**overrides):
         "in_battle": 0,
         "font_loaded": 0,
         "walk_counter": 0,
-        "ignore_input_counter": 0,
         "sprites_enabled": 1,
         "status_flags3": 0,
         "status_flags4": 0,
@@ -832,6 +831,7 @@ class FakeIngameSaveGame:
         second_yes_prompt: bool = False,
         door_lock_frames: int = 0,
         ignored_starts: int = 0,
+        ignore_input_counter: int = 0,
         map_id: int = 12,
         map_name: str = "Route 1",
     ) -> None:
@@ -845,6 +845,7 @@ class FakeIngameSaveGame:
         self.second_yes_prompt = second_yes_prompt
         self.door_lock_frames = door_lock_frames
         self.ignored_starts = ignored_starts
+        self.ignore_input_counter = ignore_input_counter
         self.map_id = map_id
         self.map_name = map_name
         self.yes_prompts_seen = 0
@@ -880,6 +881,7 @@ class FakeIngameSaveGame:
                 # clear in the gap before PlayerStepOutFromDoor, but START is
                 # still ignored while BIT_STANDING_ON_DOOR is set.
                 payload["pokemon"]["movement_flags"] = BIT_STANDING_ON_DOOR
+            payload["pokemon"]["ignore_input_counter"] = self.ignore_input_counter
             return payload
         pokemon = _safe_overworld_pokemon(
             font_loaded=1,
@@ -893,6 +895,7 @@ class FakeIngameSaveGame:
         if self.phase == "saved_text":
             pokemon["max_menu_item"] = 0
             pokemon["menu_state"] = 0
+        pokemon["ignore_input_counter"] = self.ignore_input_counter
         return {
             "rom": {"filename": "pokeblue.gb"},
             "pokemon": pokemon,
@@ -963,6 +966,12 @@ class FakeIngameSaveGame:
                 frames += int(step.get("frames") or 0)
         if frames and self.door_lock_frames > 0:
             self.door_lock_frames = max(0, self.door_lock_frames - frames)
+        # pret CountDownIgnoreInputBitReset: decrement every frame, wrap 0 to $FF.
+        for _ in range(frames):
+            if self.ignore_input_counter == 0:
+                self.ignore_input_counter = 0xFF
+            else:
+                self.ignore_input_counter -= 1
 
 
 def _run_save(agent: GymAgent, game: FakeIngameSaveGame) -> bool:
@@ -1011,8 +1020,12 @@ def test_safe_gating_blocks_battle_text_warp_and_missing_labels() -> None:
     door = _safe_overworld_state(movement_flags=BIT_STANDING_ON_DOOR)
     assert agent._safe_to_ingame_save(door) == (False, "mid_warp")
 
-    ignored = _safe_overworld_state(ignore_input_counter=30)
-    assert agent._safe_to_ingame_save(ignored) == (False, "input_ignored")
+    # pret CountDownIgnoreInputBitReset wraps this byte during free roam.
+    wrapping = _safe_overworld_state(ignore_input_counter=255)
+    assert agent._safe_to_ingame_save(wrapping) == (True, "ok")
+
+    joypad_locked = _safe_overworld_state(status_flags5=1 << 5, ignore_input_counter=30)
+    assert agent._safe_to_ingame_save(joypad_locked) == (False, "scripted_movement")
 
 
 def test_start_menu_save_index_both_layouts() -> None:
@@ -1404,6 +1417,41 @@ def test_pokecenter_entry_waits_out_door_then_saves_with_pokedex(monkeypatch) ->
     assert game.presses[0] == "START"
     assert game.presses.count("DOWN") >= 4
     assert any(item.get("result") == "saved" and item.get("trigger") == "event" for item in emitted)
+
+
+def test_pokecenter_save_succeeds_while_ignore_input_counter_wraps(monkeypatch) -> None:
+    """Free-roam wIgnoreInputCounter must not block a save after the door unlocks.
+
+    pret CountDownIgnoreInputBitReset decrements the byte every frame and wraps
+    0 to $FF. A 30-frame poll from 255 stays odd, so a zero-check never sees
+    an idle overworld even after BIT_STANDING_ON_DOOR clears.
+    """
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    game = FakeIngameSaveGame(
+        has_dex=True,
+        start_cursor=0,
+        door_lock_frames=60,
+        ignore_input_counter=255,
+        map_id=41,
+        map_name="Viridian Pokecenter",
+    )
+    agent._last_save_map_id = 12
+    agent._last_save_badges = ()
+    agent._ingame_save_clock = 100.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0):
+        assert agent._autoplay_ingame_save() is True
+    assert game.door_lock_frames == 0
+    assert game.ignore_input_counter != 0
+    assert game.phase == "overworld"
+    assert game.fingerprint == "after-save"
+    assert game.presses[0] == "START"
 
 
 def test_ingame_save_retries_when_first_start_is_ignored(monkeypatch) -> None:
