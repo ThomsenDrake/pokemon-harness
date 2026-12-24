@@ -369,6 +369,77 @@ def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | No
 _DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
 
 
+def _search_box(
+    start: tuple[int, int],
+    targets: tuple[tuple[int, int], ...] | list[tuple[int, int]],
+    bounds: tuple[int, int] | None,
+    pad: int,
+) -> tuple[int, int, int, int]:
+    """Inclusive `(lo_x, hi_x, lo_y, hi_y)` used by A* and reachability BFS."""
+    if bounds is not None:
+        return 0, bounds[0] - 1, 0, bounds[1] - 1
+    xs = [start[0], *(t[0] for t in targets)]
+    ys = [start[1], *(t[1] for t in targets)]
+    return min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad
+
+
+def _walk_steps(
+    x: int,
+    y: int,
+    walls: set[str],
+    hops: dict[tuple[int, int, str], tuple[int, int]],
+    box: tuple[int, int, int, int],
+) -> list[tuple[str, int, int]]:
+    """Legal steps from `(x, y)` under the same walls, hops, and bounds goto uses."""
+    lo_x, hi_x, lo_y, hi_y = box
+    steps: list[tuple[str, int, int]] = []
+    for direction, (dx, dy) in _DELTA.items():
+        if f"{x},{y},{direction}" in walls:
+            continue
+        hop_land = hops.get((x, y, direction))
+        if hop_land is not None:
+            nx, ny = hop_land
+        else:
+            nx, ny = x + dx, y + dy
+        if not (lo_x <= nx <= hi_x and lo_y <= ny <= hi_y) or nx < 0 or ny < 0:
+            continue
+        steps.append((direction, nx, ny))
+    return steps
+
+
+def reachable_tiles(
+    start: tuple[int, int],
+    walls: set[str],
+    avoid: frozenset[tuple[int, int]] = frozenset(),
+    pad: int = 8,
+    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    bounds: tuple[int, int] | None = None,
+    extra_points: tuple[tuple[int, int], ...] | list[tuple[int, int]] = (),
+) -> set[tuple[int, int]]:
+    """Tiles reachable from `start` in one BFS over goto's walk grid.
+
+    Warp tiles in `avoid` can be stepped onto but not walked through, matching
+    A*'s rule that a path may only *end* on a warp. The start tile is always
+    included, even when the player is standing on a warp.
+    """
+    from collections import deque
+
+    hop_map = hops or {}
+    box = _search_box(start, extra_points, bounds, pad)
+    seen: set[tuple[int, int]] = {start}
+    queue: deque[tuple[int, int]] = deque([start])
+    while queue:
+        x, y = queue.popleft()
+        if (x, y) != start and (x, y) in avoid:
+            continue
+        for _direction, nx, ny in _walk_steps(x, y, walls, hop_map, box):
+            if (nx, ny) in seen:
+                continue
+            seen.add((nx, ny))
+            queue.append((nx, ny))
+    return seen
+
+
 def astar(
     start: tuple[int, int],
     target: tuple[int, int],
@@ -391,15 +462,9 @@ def astar(
     """
     import heapq
 
-    sx, sy = start
     tx, ty = target
     hop_map = hops or {}
-    if bounds is not None:
-        lo_x, lo_y = 0, 0
-        hi_x, hi_y = bounds[0] - 1, bounds[1] - 1
-    else:
-        lo_x, hi_x = min(sx, tx) - pad, max(sx, tx) + pad
-        lo_y, hi_y = min(sy, ty) - pad, max(sy, ty) + pad
+    box = _search_box(start, (target,), bounds, pad)
 
     def h(x: int, y: int) -> int:
         dist = abs(x - tx) + abs(y - ty)
@@ -409,9 +474,9 @@ def astar(
             return (dist + 1) // 2
         return dist
 
-    open_heap: list[tuple[int, int, tuple[int, int]]] = [(h(sx, sy), 0, (sx, sy))]
+    open_heap: list[tuple[int, int, tuple[int, int]]] = [(h(start[0], start[1]), 0, start)]
     came: dict[tuple[int, int], tuple[tuple[int, int], str]] = {}
-    g: dict[tuple[int, int], int] = {(sx, sy): 0}
+    g: dict[tuple[int, int], int] = {start: 0}
     while open_heap:
         _, cost, (x, y) = heapq.heappop(open_heap)
         if (x, y) == (tx, ty):
@@ -423,16 +488,7 @@ def astar(
             return list(reversed(path))
         if cost > g.get((x, y), 1 << 30):
             continue
-        for direction, (dx, dy) in _DELTA.items():
-            if f"{x},{y},{direction}" in walls:
-                continue
-            hop_land = hop_map.get((x, y, direction))
-            if hop_land is not None:
-                nx, ny = hop_land
-            else:
-                nx, ny = x + dx, y + dy
-            if not (lo_x <= nx <= hi_x and lo_y <= ny <= hi_y) or nx < 0 or ny < 0:
-                continue
+        for direction, nx, ny in _walk_steps(x, y, walls, hop_map, box):
             if (nx, ny) in avoid and (nx, ny) != (tx, ty):
                 continue  # warp tile — only ever step onto it if it's the destination
             ng = cost + 1
@@ -978,10 +1034,7 @@ class GymAgent(PokemonAgent):
             )
         exits = status.get("exits") or []
         if exits:
-            lines.append(
-                "EXITS on this map: "
-                + "; ".join(f"({e['x']},{e['y']}) -> {e['to']}" for e in exits[:10])
-            )
+            lines.append("EXITS on this map: " + "; ".join(self._format_exits(status, x, y, exits)))
         conns = status.get("connections") or {}
         if conns:
             lines.append(
@@ -1167,10 +1220,7 @@ class GymAgent(PokemonAgent):
         # Warp tiles to route around: stepping onto a door/stair teleports you, so A* must
         # never path *through* one en route to an unreachable target (that's how the agent
         # accidentally bounced upstairs while heading for a Pallet/Route coordinate).
-        warp_tiles = frozenset(
-            (e["x"], e["y"]) for e in (status.get("exits") or [])
-            if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
-        )
+        warp_tiles = self._warp_tiles(status)
         no_path = False
         seen_plans: set[tuple[Any, ...]] = set()
         for _ in range(64):  # replan cap; progress is enforced by seen_plans
@@ -1182,20 +1232,25 @@ class GymAgent(PokemonAgent):
                 break
             if (x, y) == (tx, ty):
                 break
-            learned = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
-            terrain_walls, hops, bounds = self._collision_constraints(status)
-            map_walls = set(learned) | terrain_walls
+            map_walls, hops, bounds = self._pathing_walls(status, before_map)
             plan_key = (x, y, frozenset(map_walls))
             if plan_key in seen_plans:
                 no_path = True
                 break
             seen_plans.add(plan_key)
+            if (tx, ty) not in reachable_tiles(
+                (x, y), map_walls, avoid=warp_tiles, hops=hops, bounds=bounds,
+                extra_points=((tx, ty),),
+            ):
+                no_path = True
+                break
             path = astar((x, y), (tx, ty), map_walls, avoid=warp_tiles, hops=hops, bounds=bounds)
             if not path:
                 no_path = True
                 break
             # Walk the planned path until a step fails (new wall) or the map changes,
             # then the outer loop re-plans from the new position.
+            learned = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
             walls_before = len(learned)
             for direction in path:
                 if self._position(self._status()) == (tx, ty):
@@ -1245,13 +1300,12 @@ class GymAgent(PokemonAgent):
             if not no_path:
                 # Re-check with the latest learned walls so a blocked approach
                 # that exhausted retries still reports a clear no-path result.
-                learned = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
-                terrain_walls, hops, bounds = self._collision_constraints(after)
+                map_walls, hops, bounds = self._pathing_walls(after, before_map)
                 if isinstance(ax, int) and isinstance(ay, int):
-                    no_path = astar(
-                        (ax, ay), (tx, ty), set(learned) | terrain_walls,
-                        avoid=warp_tiles, hops=hops, bounds=bounds,
-                    ) is None
+                    no_path = (tx, ty) not in reachable_tiles(
+                        (ax, ay), map_walls, avoid=warp_tiles, hops=hops, bounds=bounds,
+                        extra_points=((tx, ty),),
+                    )
             if no_path:
                 result["no_path"] = True
                 result["blocked_at"] = {"x": ax, "y": ay}
@@ -1299,6 +1353,66 @@ class GymAgent(PokemonAgent):
                     if not (0 <= nx < width and 0 <= ny < height) or (nx, ny) in impassable:
                         walls.add(f"{x},{y},{direction}")
         return walls, hops, (width, height)
+
+    def _warp_tiles(self, status: dict[str, Any]) -> frozenset[tuple[int, int]]:
+        return frozenset(
+            (e["x"], e["y"]) for e in (status.get("exits") or [])
+            if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
+        )
+
+    def _pathing_walls(
+        self, status: dict[str, Any], map_id: Any
+    ) -> tuple[set[str], dict[tuple[int, int, str], tuple[int, int]], tuple[int, int] | None]:
+        """Learned walls plus live collision, matching goto's planner inputs."""
+        learned = self._walls.get(map_id, set()) if isinstance(map_id, int) else set()
+        terrain_walls, hops, bounds = self._collision_constraints(status)
+        return set(learned) | terrain_walls, hops, bounds
+
+    def _format_exits(
+        self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
+    ) -> list[str]:
+        """Keep listed exit order; append whether goto can reach each tile from here."""
+        reachable: set[tuple[int, int]] | None = None
+        unbounded_reach: dict[tuple[int, int], bool] | None = None
+        if isinstance(x, int) and isinstance(y, int):
+            walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
+            warps = self._warp_tiles(status)
+            points = [
+                (e["x"], e["y"])
+                for e in exits
+                if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
+            ]
+            if bounds is not None:
+                # Shared map bounds: one flood fill covers every exit.
+                reachable = reachable_tiles(
+                    (x, y), walls, avoid=warps, hops=hops, bounds=bounds,
+                    extra_points=points,
+                )
+            else:
+                # Without collision, goto pads a box around start and that one
+                # target. A union box over every exit would admit detours goto
+                # still rejects, so each displayed exit uses goto's own box.
+                unbounded_reach = {}
+                for exit_tile in exits[:10]:
+                    ex, ey = exit_tile.get("x"), exit_tile.get("y")
+                    if isinstance(ex, int) and isinstance(ey, int):
+                        unbounded_reach[(ex, ey)] = (ex, ey) in reachable_tiles(
+                            (x, y), walls, avoid=warps, hops=hops, bounds=None,
+                            extra_points=((ex, ey),),
+                        )
+        parts: list[str] = []
+        for exit_tile in exits[:10]:
+            item = f"({exit_tile['x']},{exit_tile['y']}) -> {exit_tile['to']}"
+            ex, ey = exit_tile.get("x"), exit_tile.get("y")
+            if isinstance(ex, int) and isinstance(ey, int):
+                if reachable is not None:
+                    item += " reachable" if (ex, ey) in reachable else " not reachable from here"
+                elif unbounded_reach is not None:
+                    item += (
+                        " reachable" if unbounded_reach.get((ex, ey)) else " not reachable from here"
+                    )
+            parts.append(item)
+        return parts
 
     def _is_exit_near(self, status: dict[str, Any], tx: int, ty: int) -> bool:
         for e in status.get("exits") or []:
