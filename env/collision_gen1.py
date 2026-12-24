@@ -4,6 +4,9 @@ Walk tiles are 16x16. Passability uses the bottom-left 8x8 tile of each walk
 cell, matched against the current tileset's collision list (pret CheckTilePassable).
 OVERWORLD ledges are directional: HandleLedges only hops in the facing direction
 listed in LedgeTiles, landing two walk tiles away.
+Land tile-pair collisions (pret TilePairCollisionsLand) block a step between two
+walkable tiles whose bottom-left 8x8 ids match a pair for the current tileset,
+in either order.
 """
 from __future__ import annotations
 
@@ -19,6 +22,11 @@ OVERWORLD_TILESET = 0
 MAX_MAP_BLOCKS = 128
 COLLISION_LIST_LIMIT = 256
 BLOCK_BYTES = 16
+# pret pokered/pokeblue: TilePairCollisionsLand at 00:0c7e, water table follows.
+TILE_PAIR_COLLISIONS_LAND = 0x0C7E
+PAIR_TABLE_LIMIT = 64
+# pret tileset ids run through PLATEAU (0x17); leave headroom for Yellow.
+MAX_PAIR_TILESET_ID = 0x1F
 
 # pret data/tilesets/ledge_tiles.asm: standing tile, ledge tile, hop direction.
 _LEDGE_HOPS: tuple[tuple[int, int, str], ...] = (
@@ -144,12 +152,60 @@ def read_collision_gen1(
                         }
                     )
 
+    pair_edges = land_pair_edges(
+        tile_ids,
+        {(x, y) for x, y in impassable},
+        tileset,
+        _read_land_pair_table(symbols, rom_byte),
+    )
+
     return {
         "width": width,
         "height": height,
         "impassable": impassable,
         "hops": hops,
+        "pair_edges": pair_edges,
     }
+
+
+def land_pair_edges(
+    tile_ids: list[list[int]],
+    impassable: set[tuple[int, int]],
+    tileset: int,
+    pairs: list[tuple[int, int, int]],
+) -> list[dict[str, Any]]:
+    """Blocked directed steps between adjacent walk tiles that match a land pair."""
+    blocked_pairs = {
+        frozenset((tile_a, tile_b))
+        for entry_tileset, tile_a, tile_b in pairs
+        if entry_tileset == tileset
+    }
+    if not blocked_pairs or not tile_ids or not tile_ids[0]:
+        return []
+
+    height = len(tile_ids)
+    width = len(tile_ids[0])
+    edges: list[dict[str, Any]] = []
+    seen: set[tuple[int, int, str]] = set()
+    opposite = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
+    for y in range(height):
+        for x in range(width):
+            if (x, y) in impassable:
+                continue
+            standing = tile_ids[y][x]
+            for direction, (dx, dy) in _DELTA.items():
+                nx, ny = x + dx, y + dy
+                if not (0 <= nx < width and 0 <= ny < height) or (nx, ny) in impassable:
+                    continue
+                if frozenset((standing, tile_ids[ny][nx])) not in blocked_pairs:
+                    continue
+                for ex, ey, edir in ((x, y, direction), (nx, ny, opposite[direction])):
+                    key = (ex, ey, edir)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    edges.append({"x": ex, "y": ey, "dir": edir})
+    return edges
 
 
 def _read_u16(read_byte: ReadByte, address: int) -> int | None:
@@ -167,3 +223,42 @@ def _read_collision_list(rom_byte: Callable[[int], int], address: int) -> set[in
             return tiles
         tiles.add(value)
     return set()
+
+
+def _read_land_pair_table(
+    symbols: SymbolMap,
+    rom_byte: Callable[[int], int],
+) -> list[tuple[int, int, int]]:
+    """Load TilePairCollisionsLand from the pret symbol or the known bank-0 offset."""
+    candidates: list[int] = []
+    labeled = symbols.address("TilePairCollisionsLand")
+    if labeled is not None:
+        candidates.append(labeled)
+    if TILE_PAIR_COLLISIONS_LAND not in candidates:
+        candidates.append(TILE_PAIR_COLLISIONS_LAND)
+    for address in candidates:
+        if not (0 <= address < 0x4000):
+            continue
+        table = _parse_land_pair_table(rom_byte, address)
+        if table is not None:
+            return table
+    return []
+
+
+def _parse_land_pair_table(
+    rom_byte: Callable[[int], int],
+    address: int,
+) -> list[tuple[int, int, int]] | None:
+    entries: list[tuple[int, int, int]] = []
+    offset = 0
+    while offset < PAIR_TABLE_LIMIT:
+        tileset = rom_byte(address + offset)
+        if tileset == 0xFF:
+            return entries
+        if tileset > MAX_PAIR_TILESET_ID or offset + 2 >= PAIR_TABLE_LIMIT:
+            return None
+        entries.append(
+            (tileset, rom_byte(address + offset + 1), rom_byte(address + offset + 2))
+        )
+        offset += 3
+    return None

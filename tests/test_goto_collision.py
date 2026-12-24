@@ -24,6 +24,7 @@ class GridGame:
         blocked: set[tuple[int, int]] | None = None,
         ledges: dict[tuple[int, int], str] | None = None,
         npcs: set[tuple[int, int]] | None = None,
+        pair_edges: list[dict[str, Any]] | None = None,
     ) -> None:
         self.width = width
         self.height = height
@@ -37,6 +38,7 @@ class GridGame:
         self.blocked = set(blocked or ())
         self.ledges = dict(ledges or {})
         self.npcs = set(npcs or ())
+        self.pair_edges = list(pair_edges or [])
         self.frames = 0
         self.attempts = 0
         self.failed_attempts = 0
@@ -73,6 +75,7 @@ class GridGame:
             "height": self.height,
             "impassable": [[x, y] for x, y in impassable],
             "hops": hops,
+            "pair_edges": list(self.pair_edges),
         }
 
     def state(self) -> dict[str, Any]:
@@ -374,3 +377,25 @@ def test_blocked_overworld_step_still_records_wall() -> None:
     assert result["moved"] is False
     assert (game.x, game.y) == (1, 2)
     assert "1,2,RIGHT" in agent._walls.get(_MAP_ID, set())
+
+
+def test_pair_edges_join_collision_walls_for_goto() -> None:
+    agent = make_agent()
+    # Both tiles stay walkable; the engine still blocks the step between them.
+    game = GridGame(
+        3,
+        1,
+        start=(0, 0),
+        pair_edges=[
+            {"x": 0, "y": 0, "dir": "RIGHT"},
+            {"x": 1, "y": 0, "dir": "LEFT"},
+        ],
+    )
+    walls, hops, bounds = agent._collision_constraints(game.state()["status"])
+    assert "0,0,RIGHT" in walls
+    assert "1,0,LEFT" in walls
+    assert hops == {}
+    assert bounds == (3, 1)
+    result = _run_goto(agent, game, 2, 0)
+    assert result.get("no_path") is True
+    assert (game.x, game.y) == (0, 0)

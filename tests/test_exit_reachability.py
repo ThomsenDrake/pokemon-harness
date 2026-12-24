@@ -158,3 +158,18 @@ def test_reachable_tiles_agrees_with_astar_including_warps_and_ledges() -> None:
     assert "(2,1) -> upper pocket not reachable from here" in up_text
     up_goto = _run_goto(make_agent(), up, 2, 1)
     assert up_goto.get("no_path") is True
+
+
+def test_pair_edges_mark_a_listed_exit_unreachable() -> None:
+    game = GridGame(
+        3,
+        1,
+        start=(0, 0),
+        pair_edges=[
+            {"x": 0, "y": 0, "dir": "RIGHT"},
+            {"x": 1, "y": 0, "dir": "LEFT"},
+        ],
+    )
+    exits = [{"x": 2, "y": 0, "to": "Mt Moon B1F"}]
+    text = _observe(make_agent(), game, exits)
+    assert "(2,0) -> Mt Moon B1F not reachable from here" in text
