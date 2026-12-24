@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from env.frame_sink import FrameSink, FrameSinkConfig, write_stream_status
+from env.rtmp_client import RtmpPublisher
 from env.stream_rtmp import (
     RTMP_FPS,
     RTMP_GOP,
@@ -22,6 +23,14 @@ from env.stream_rtmp import (
 ROOT = Path(__file__).resolve().parents[1]
 DUMMY_KEY = "dummy-stream-key-do-not-leak-9f3a"
 DUMMY_URL = "rtmp://127.0.0.1:1/live/"
+
+
+def test_rtmp_ping_request_gets_a_response() -> None:
+    publisher = RtmpPublisher(DUMMY_URL, DUMMY_KEY)
+    sent: list[tuple[object, ...]] = []
+    publisher._send_message = lambda *args: sent.append(args)  # type: ignore[method-assign]
+    publisher._handle_control(4, b"\x00\x06\x00\x00\x00\x2a")
+    assert sent == [(2, 4, 0, b"\x00\x07\x00\x00\x00\x2a", 0)]
 
 
 def test_join_rtmp_url_strips_trailing_slash() -> None:

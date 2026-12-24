@@ -63,10 +63,6 @@ fi
 
 # Same cadence as FrameSinkConfig: POKEMON_FRAME_SINK_FPS or GB_CGB_FPS.
 FPS="$("$PYTHON" -c "import os; from env.frame_sink import GB_CGB_FPS; print(os.environ.get('POKEMON_FRAME_SINK_FPS', GB_CGB_FPS))")"
-FEED_FPS="$FPS"
-if [[ "$MODE" == "rtmp" ]]; then
-  FEED_FPS=60
-fi
 
 # Live FIFOs are created here so the stream can start before the harness.
 if [[ ! -e "$SINK" ]]; then
@@ -88,9 +84,17 @@ if [[ "$MODE" == "rtmp" && -z "$AUDIO_SINK" ]]; then
   exit 1
 fi
 
+# Hold-last is required for the live RTMP push. File recordings keep the
+# previous EOF behavior unless POKEMON_STREAM_HOLD_LAST=1 is set.
 USE_FEEDER=0
 if [[ -p "$SINK" ]]; then
-  USE_FEEDER=1
+  if [[ "$MODE" == "rtmp" || "${POKEMON_STREAM_HOLD_LAST:-}" == "1" ]]; then
+    USE_FEEDER=1
+  fi
+fi
+FEED_FPS="$FPS"
+if [[ "$USE_FEEDER" -eq 1 && "$MODE" == "rtmp" ]]; then
+  FEED_FPS=60
 fi
 
 eval "$("$PYTHON" -m env.stream_overlay --layout-env --width "$OUT_W" --height "$OUT_H")"

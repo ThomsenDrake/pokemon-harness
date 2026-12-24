@@ -12,7 +12,7 @@ import argparse
 import errno
 import fcntl
 import os
-import select
+import queue
 import signal
 import stat
 import sys
@@ -161,7 +161,6 @@ class StreamFeeder:
         self._stop = threading.Event()
         self._video_out_fd = -1
         self._audio_out_fd = -1
-        self._audio_open_thread: threading.Thread | None = None
 
     def start_inputs(self) -> None:
         self.video_in.open()
@@ -221,27 +220,57 @@ class StreamFeeder:
 
     def run(self) -> None:
         self.start_inputs()
-        # ffmpeg may open inputs one at a time and wait for the first video
-        # packet before attaching the audio reader. Open audio in the
-        # background so video can start and unblock that probe.
-        self._video_out_fd = _open_fifo_write(self.video_out, self._stop)
-        if self.audio_out is not None:
-            audio_out = self.audio_out
+        # Video and audio writers run independently so a full pipe on one
+        # input cannot stall the other while ffmpeg probes or encodes.
+        video_q: queue.Queue[bytes | None] = queue.Queue(maxsize=2)
+        audio_q: queue.Queue[bytes | None] = queue.Queue(maxsize=8)
+        writer_failed = threading.Event()
 
-            def _open_audio() -> None:
+        def _writer(path: Path, pending: queue.Queue[bytes | None], attr: str) -> None:
+            try:
+                fd = _open_fifo_write(path, self._stop)
+            except RuntimeError:
+                writer_failed.set()
+                return
+            setattr(self, attr, fd)
+            try:
+                while not self._stop.is_set():
+                    try:
+                        packet = pending.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if packet is None:
+                        break
+                    if not _write_all(fd, packet, self._stop):
+                        writer_failed.set()
+                        break
+            finally:
                 try:
-                    self._audio_out_fd = _open_fifo_write(audio_out, self._stop)
-                except RuntimeError:
-                    self._audio_out_fd = -1
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, -1)
 
-            self._audio_open_thread = threading.Thread(
-                target=_open_audio, name="feeder-audio-open", daemon=True
+        video_thread = threading.Thread(
+            target=_writer,
+            args=(self.video_out, video_q, "_video_out_fd"),
+            name="feeder-video-out",
+            daemon=True,
+        )
+        video_thread.start()
+        audio_thread = None
+        if self.audio_out is not None:
+            audio_thread = threading.Thread(
+                target=_writer,
+                args=(self.audio_out, audio_q, "_audio_out_fd"),
+                name="feeder-audio-out",
+                daemon=True,
             )
-            self._audio_open_thread.start()
+            audio_thread.start()
         interval = 1.0 / self.fps
         next_at = time.perf_counter()
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not writer_failed.is_set():
                 now = time.perf_counter()
                 if now < next_at:
                     time.sleep(min(next_at - now, interval))
@@ -250,14 +279,18 @@ class StreamFeeder:
                 if next_at < time.perf_counter() - interval:
                     next_at = time.perf_counter()
                 self.pump_inputs()
-                packet = self.next_audio_packet()
-                if not _write_all(self._video_out_fd, self.last_frame, self._stop):
-                    break
+                _enqueue_latest(video_q, self.last_frame)
                 self.frames_emitted += 1
-                if self._audio_out_fd >= 0 and packet:
-                    if not _write_all(self._audio_out_fd, packet, self._stop):
-                        break
+                if self.audio_out is not None:
+                    _enqueue_latest(audio_q, self.next_audio_packet())
         finally:
+            self._stop.set()
+            _enqueue_latest(video_q, None)
+            if self.audio_out is not None:
+                _enqueue_latest(audio_q, None)
+            video_thread.join(timeout=1.0)
+            if audio_thread is not None:
+                audio_thread.join(timeout=1.0)
             write_source_alive(self.alive_path, False)
             self.stop()
 
@@ -282,6 +315,21 @@ def _open_fifo_write(path: Path, stop: threading.Event) -> int:
                 pass
         return fd
     raise RuntimeError("feeder stopped before FIFO reader attached")
+
+
+def _enqueue_latest(pending: queue.Queue[bytes | None], packet: bytes | None) -> None:
+    try:
+        pending.put_nowait(packet)
+        return
+    except queue.Full:
+        try:
+            pending.get_nowait()
+        except queue.Empty:
+            pass
+    try:
+        pending.put_nowait(packet)
+    except queue.Full:
+        pass
 
 
 def _write_all(fd: int, data: bytes, stop: threading.Event) -> bool:

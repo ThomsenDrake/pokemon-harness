@@ -7,6 +7,7 @@ pipe; this module speaks RTMP in-process.
 from __future__ import annotations
 
 import os
+import select
 import socket
 import ssl
 import struct
@@ -76,6 +77,9 @@ class RtmpPublisher:
         self._stream_id = 0
         self._tx_chunk = DEFAULT_CHUNK_SIZE
         self._rx: dict[int, dict[str, int]] = {}
+        self._bytes_received = 0
+        self._ack_window = 2_500_000
+        self._last_ack = 0
 
     def connect(self) -> None:
         host, port, app, stream, tls = split_publish_target(self._url, self._key)
@@ -95,13 +99,15 @@ class RtmpPublisher:
         self._stream_id = int(self._wait_for_result(2) or 1)
         self._send_publish(stream)
         self._wait_for_publish()
-        sock.settimeout(None)
+        # Keep a write deadline so a stalled ingest cannot freeze the compositor.
+        sock.settimeout(self._timeout_s)
 
     def send_flv_stream(self, source: IO[bytes]) -> None:
         header = _read_exact(source, 13)
         if len(header) < 13 or header[:3] != b"FLV":
             raise RtmpError("encoder did not produce an FLV stream")
         while True:
+            self._drain_control()
             tag_header = _read_exact(source, 11)
             if len(tag_header) < 11:
                 return
@@ -116,6 +122,41 @@ class RtmpPublisher:
                 return
             if tag_type in (8, 9, 18):
                 self._send_message(6 if tag_type == 9 else 4, tag_type, self._stream_id, payload, timestamp)
+
+    def _drain_control(self) -> None:
+        sock = self._require_sock()
+        while self._socket_readable(sock):
+            msg = self._read_message(time.monotonic() + self._timeout_s)
+            if msg is None:
+                return
+            self._handle_control(*msg)
+            if self._bytes_received - self._last_ack >= self._ack_window:
+                self._send_message(2, 3, 0, self._bytes_received.to_bytes(4, "big"), 0)
+                self._last_ack = self._bytes_received
+
+    def _handle_control(self, msg_type: int, payload: bytes) -> None:
+        if msg_type == 5 and len(payload) >= 4:
+            window = int.from_bytes(payload[:4], "big")
+            if window > 0:
+                self._ack_window = window
+            return
+        if msg_type == 4 and len(payload) >= 6:
+            event = int.from_bytes(payload[:2], "big")
+            if event == 6:
+                # Ping Request -> Ping Response, echo the server timestamp.
+                self._send_message(2, 4, 0, b"\x00\x07" + payload[2:6], 0)
+
+    def _socket_readable(self, sock: socket.socket | ssl.SSLSocket) -> bool:
+        pending = getattr(sock, "pending", None)
+        if callable(pending):
+            pending_n = pending()
+            if isinstance(pending_n, int) and pending_n > 0:
+                return True
+        try:
+            ready, _, _ = select.select([sock], [], [], 0)
+        except (OSError, ValueError):
+            return False
+        return bool(ready)
 
     def close(self) -> None:
         sock = self._sock
@@ -219,6 +260,7 @@ class RtmpPublisher:
         timestamp: int,
     ) -> None:
         sock = self._require_sock()
+        sock.settimeout(self._timeout_s)
         ts = timestamp if timestamp < 0xFFFFFF else 0xFFFFFF
         header = bytes([(0 << 6) | (csid & 0x3F)])
         header += ts.to_bytes(3, "big")
@@ -302,9 +344,10 @@ class RtmpPublisher:
         if msg_type == 1 and len(payload) >= 4:
             self._chunk_size = int.from_bytes(payload[:4], "big") or DEFAULT_CHUNK_SIZE
         elif msg_type == 5 and len(payload) >= 4:
-            self._tx_chunk = max(DEFAULT_CHUNK_SIZE, self._tx_chunk)
-        elif msg_type == 6:
-            pass
+            window = int.from_bytes(payload[:4], "big")
+            if window > 0:
+                self._ack_window = window
+        self._bytes_received += 1 + len(payload)
         return msg_type, bytes(payload)
 
     def _require_sock(self) -> socket.socket | ssl.SSLSocket:

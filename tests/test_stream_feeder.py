@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import signal
 import subprocess
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from env.stream_feeder import FRAME_SIZE, StreamFeeder, ensure_fifo
 
@@ -125,6 +128,7 @@ def test_compose_file_output_survives_producer_restart(tmp_path: Path) -> None:
         "POKEMON_STREAM_STATUS_PATH": str(status_path),
         "POKEMON_STREAM_OVERLAY_FIFO": str(overlay_fifo),
         "POKEMON_STREAM_DURATION": "6",
+        "POKEMON_STREAM_HOLD_LAST": "1",
         "POKEMON_STREAM_PYTHON": str(ROOT / ".venv" / "bin" / "python"),
         "POKEMON_FRAME_SINK_FPS": "30",
         "POKEMON_AUDIO_SAMPLE_RATE": "4800",
@@ -193,3 +197,108 @@ def test_compose_file_output_survives_producer_restart(tmp_path: Path) -> None:
     assert deltas
     assert max(deltas) < 0.08
     assert min(deltas) > 0.02
+
+
+def test_feeder_keeps_audio_flowing_when_video_pipe_is_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video_in = tmp_path / "in.rgb.fifo"
+    audio_in = tmp_path / "in.pcm.fifo"
+    video_out = tmp_path / "out.rgb.fifo"
+    audio_out = tmp_path / "out.pcm.fifo"
+    for path in (video_in, audio_in, video_out, audio_out):
+        ensure_fifo(path)
+
+    real_fcntl = fcntl.fcntl
+
+    def _no_enlarge(fd: int, cmd: int, arg: int = 0):
+        if cmd == getattr(fcntl, "F_SETPIPE_SZ", -1):
+            raise OSError("pipe enlarge disabled")
+        return real_fcntl(fd, cmd, arg)
+
+    monkeypatch.setattr("env.stream_feeder.fcntl.fcntl", _no_enlarge)
+
+    feeder = StreamFeeder(
+        video_in=video_in,
+        audio_in=audio_in,
+        video_out=video_out,
+        audio_out=audio_out,
+        fps=30.0,
+        sample_rate=4800,
+    )
+    thread = threading.Thread(target=feeder.run, name="feeder", daemon=True)
+    thread.start()
+
+    audio_bytes = bytearray()
+    stop_reader = threading.Event()
+    video_fd = os.open(video_out, os.O_RDONLY)
+    audio_fd = os.open(audio_out, os.O_RDONLY)
+    os.set_blocking(audio_fd, False)
+
+    def _drain_audio() -> None:
+        while not stop_reader.is_set():
+            try:
+                chunk = os.read(audio_fd, 4096)
+            except BlockingIOError:
+                time.sleep(0.01)
+                continue
+            if not chunk:
+                return
+            audio_bytes.extend(chunk)
+
+    reader = threading.Thread(target=_drain_audio, name="audio-reader", daemon=True)
+    reader.start()
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(audio_bytes) < 1600:
+            time.sleep(0.02)
+        assert len(audio_bytes) >= 1600, "audio stalled while the unread video pipe filled"
+    finally:
+        stop_reader.set()
+        feeder._stop.set()
+        os.close(video_fd)
+        os.close(audio_fd)
+        thread.join(timeout=2)
+        reader.join(timeout=2)
+
+
+def test_file_fifo_compose_exits_on_producer_eof(tmp_path: Path) -> None:
+    video_fifo = tmp_path / "v.rgb.fifo"
+    overlay_fifo = tmp_path / "o.rgba.fifo"
+    status_path = tmp_path / "status.json"
+    out_mp4 = tmp_path / "eof.mp4"
+    os.mkfifo(video_fifo)
+    os.mkfifo(overlay_fifo)
+    status_path.write_text(
+        '{"location":"Pallet Town","action":"wait","reasoning":"hold"}',
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "POKEMON_STREAM_STATUS_PATH": str(status_path),
+        "POKEMON_STREAM_OVERLAY_FIFO": str(overlay_fifo),
+        "POKEMON_STREAM_PYTHON": str(ROOT / ".venv" / "bin" / "python"),
+        "POKEMON_FRAME_SINK_FPS": "30",
+        "TMPDIR": str(tmp_path),
+    }
+    env.pop("POKEMON_STREAM_HOLD_LAST", None)
+    proc = subprocess.Popen(
+        [str(ROOT / "scripts" / "stream_compose.sh"), str(video_fifo), str(out_mp4)],
+        env=env,
+        start_new_session=True,
+    )
+    frame = bytes([40, 80, 160] * 160 * 144)
+    try:
+        writer = os.open(video_fifo, os.O_WRONLY)
+        try:
+            for _ in range(24):
+                os.write(writer, frame)
+        finally:
+            os.close(writer)
+        rc = proc.wait(timeout=15)
+    except Exception:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=5)
+        raise
+    assert rc == 0
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
