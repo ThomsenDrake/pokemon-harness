@@ -1,8 +1,9 @@
 """RTMP publish helpers: join ingest URL, redact secrets, run ffmpeg.
 
 The stream key and joined publish URL stay in this process. Callers pass
-ffmpeg input/filter arguments only; this module appends encode settings and
-the destination so a traced shell never expands the key.
+ffmpeg input/filter arguments only; this module appends encode settings.
+ffmpeg writes FLV to a pipe; the RTMP client reads the destination from a
+credential file or the environment and never places the key on argv.
 """
 from __future__ import annotations
 
@@ -11,7 +12,10 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Sequence
+
+from env.rtmp_client import RtmpError, publish_flv, read_rtmp_secrets
 
 # 60 fps keeps the ~59.73 Hz Game Boy source instead of dropping every other frame.
 RTMP_FPS = 60
@@ -33,15 +37,10 @@ def require_rtmp_env(
     url: str | None = None,
     key: str | None = None,
 ) -> tuple[str, str]:
-    raw_url = os.environ.get("X_RTMP_URL", "") if url is None else url
-    raw_key = os.environ.get("X_STREAM_KEY", "") if key is None else key
-    cleaned_url = raw_url.strip()
-    cleaned_key = raw_key.strip()
-    if not cleaned_url:
-        raise MissingStreamEnv("X_RTMP_URL is not set")
-    if not cleaned_key:
-        raise MissingStreamEnv("X_STREAM_KEY is not set")
-    return cleaned_url, cleaned_key
+    try:
+        return read_rtmp_secrets(url=url, key=key)
+    except RtmpError as exc:
+        raise MissingStreamEnv(str(exc)) from exc
 
 
 def join_rtmp_url(url: str, key: str) -> str:
@@ -167,16 +166,12 @@ class _StreamRedactor:
 def run_ffmpeg(ffmpeg_argv: Sequence[str], *, url: str, key: str, with_audio: bool) -> int:
     if not ffmpeg_argv:
         raise SystemExit("ffmpeg arguments are required")
-    publish = join_rtmp_url(url, key)
-    cmd = [*ffmpeg_argv, *rtmp_output_args(with_audio=with_audio)]
-    # Protocol options must sit immediately before the output URL.
-    cmd.extend(publish_protocol_args(url))
-    cmd.append(publish)
+    cmd = [*ffmpeg_argv, *rtmp_output_args(with_audio=with_audio), "pipe:1"]
     redactor = _StreamRedactor(secret_values(url, key))
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
 
@@ -193,10 +188,8 @@ def run_ffmpeg(ffmpeg_argv: Sequence[str], *, url: str, key: str, with_audio: bo
     def _forward(signum: int, _frame: object) -> None:
         _stop_ffmpeg()
 
-    previous_int = signal.signal(signal.SIGINT, _forward)
-    previous_term = signal.signal(signal.SIGTERM, _forward)
-    assert proc.stderr is not None
-    try:
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
         while True:
             chunk = proc.stderr.read(4096)
             if not chunk:
@@ -209,12 +202,30 @@ def run_ffmpeg(ffmpeg_argv: Sequence[str], *, url: str, key: str, with_audio: bo
         if tail:
             sys.stderr.buffer.write(tail)
             sys.stderr.buffer.flush()
-        return int(proc.wait())
+
+    previous_int = signal.signal(signal.SIGINT, _forward)
+    previous_term = signal.signal(signal.SIGTERM, _forward)
+    stderr_thread = threading.Thread(target=_drain_stderr, name="ffmpeg-stderr", daemon=True)
+    stderr_thread.start()
+    assert proc.stdout is not None
+    publish_error = False
+    try:
+        publish_flv(proc.stdout, url, key)
+        rc = int(proc.wait())
+        return rc if rc != 0 else 0
+    except (RtmpError, OSError, TimeoutError):
+        publish_error = True
+        _stop_ffmpeg()
+        return 1
     finally:
         signal.signal(signal.SIGINT, previous_int)
         signal.signal(signal.SIGTERM, previous_term)
         if proc.poll() is None:
             _stop_ffmpeg()
+        stderr_thread.join(timeout=1.0)
+        if publish_error:
+            sys.stderr.write("RTMP publish failed\n")
+            sys.stderr.flush()
 
 
 def main(argv: list[str] | None = None) -> int:

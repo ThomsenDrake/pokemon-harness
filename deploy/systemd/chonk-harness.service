@@ -22,9 +22,6 @@ Environment=POKEMON_AUDIO_SINK=/run/chonk/pokemon.pcm.fifo
 Environment=POKEMON_STREAM_STATUS_PATH=/run/chonk/status.json
 EnvironmentFile=-@CHONK_HOME@/chonk.env
 LoadCredentialEncrypted=chonk.mistral_api_key:/etc/credstore.encrypted/chonk.mistral_api_key
-RuntimeDirectory=chonk
-RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=restart
 ExecStart=@CHONK_HOME@/app/deploy/chonk-harness-start.sh
 Restart=always
 RestartSec=3

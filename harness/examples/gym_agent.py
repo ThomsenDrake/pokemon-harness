@@ -1927,7 +1927,12 @@ class GymAgent(PokemonAgent):
             for a in actions
         ) or "(no action)"
         self.emit("actions", {"tool_calls": actions, "summary": summary})
-        self._write_overlay_status(status, last_response, summary)
+        overlay_reasoning = None
+        if llm_failed:
+            overlay_reasoning = "chonk is thinking..."
+        elif last_response is not None:
+            overlay_reasoning = getattr(last_response, "reasoning", None)
+        self._write_overlay_status(status, last_response, summary, reasoning=overlay_reasoning)
 
         # Cross-turn history: text-only observation + action summary.
         with self._lock:
@@ -1950,6 +1955,7 @@ class GymAgent(PokemonAgent):
         status: dict[str, Any],
         response: Any,
         summary: str,
+        reasoning: str | None = None,
     ) -> None:
         from pathlib import Path
 
@@ -1975,7 +1981,9 @@ class GymAgent(PokemonAgent):
                     for mon in party
                 ],
                 "action": summary,
-                "reasoning": getattr(response, "reasoning", None) if response else None,
+                "reasoning": reasoning
+                if reasoning is not None
+                else (getattr(response, "reasoning", None) if response else None),
                 "model": getattr(response, "model", None) if response else self._meta.model(),
             },
         )

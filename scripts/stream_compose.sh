@@ -63,10 +63,21 @@ fi
 
 # Same cadence as FrameSinkConfig: POKEMON_FRAME_SINK_FPS or GB_CGB_FPS.
 FPS="$("$PYTHON" -c "import os; from env.frame_sink import GB_CGB_FPS; print(os.environ.get('POKEMON_FRAME_SINK_FPS', GB_CGB_FPS))")"
+FEED_FPS="$FPS"
+if [[ "$MODE" == "rtmp" ]]; then
+  FEED_FPS=60
+fi
 
+# Live FIFOs are created here so the stream can start before the harness.
+if [[ ! -e "$SINK" ]]; then
+  mkfifo -m 600 "$SINK"
+fi
 if [[ ! -p "$SINK" && ! -f "$SINK" ]]; then
   echo "Video sink not found: $SINK (create with: mkfifo \"$SINK\")" >&2
   exit 1
+fi
+if [[ -n "$AUDIO_SINK" && ! -e "$AUDIO_SINK" ]]; then
+  mkfifo -m 600 "$AUDIO_SINK"
 fi
 if [[ -n "$AUDIO_SINK" && ! -p "$AUDIO_SINK" && ! -f "$AUDIO_SINK" ]]; then
   echo "Audio sink not found: $AUDIO_SINK (create with: mkfifo \"$AUDIO_SINK\")" >&2
@@ -75,6 +86,11 @@ fi
 if [[ "$MODE" == "rtmp" && -z "$AUDIO_SINK" ]]; then
   echo "RTMP publish requires POKEMON_AUDIO_SINK" >&2
   exit 1
+fi
+
+USE_FEEDER=0
+if [[ -p "$SINK" ]]; then
+  USE_FEEDER=1
 fi
 
 eval "$("$PYTHON" -m env.stream_overlay --layout-env --width "$OUT_W" --height "$OUT_H")"
@@ -103,8 +119,13 @@ fi
 RAW_PROBE=(-probesize 32 -analyzeduration 0)
 
 OVERLAY_PID=""
+FEEDER_PID=""
 FFMPEG_PID=""
 STOPPING=0
+FEEDER_RGB=""
+FEEDER_PCM=""
+ALIVE_PATH=""
+CREATED_FEEDER_DIR=""
 _stop_pid() {
   local pid="$1"
   if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
@@ -145,11 +166,15 @@ cleanup() {
   else
     _stop_pid "$FFMPEG_PID"
   fi
+  _stop_pid "$FEEDER_PID"
   _stop_pid "$OVERLAY_PID"
   if [[ -n "$CREATED_OVERLAY_DIR" ]]; then
     rm -rf "$CREATED_OVERLAY_DIR"
   elif [[ "$CREATED_OVERLAY_FIFO" -eq 1 ]]; then
     rm -f "$OVERLAY_FIFO"
+  fi
+  if [[ -n "$CREATED_FEEDER_DIR" ]]; then
+    rm -rf "$CREATED_FEEDER_DIR"
   fi
 }
 trap cleanup EXIT
@@ -167,9 +192,46 @@ _start_overlay() {
     --fifo "$OVERLAY_FIFO" \
     --width "$OUT_W" \
     --height "$OUT_H" \
-    --fps "$FPS" \
+    --fps "$FEED_FPS" \
     >/dev/null &
   OVERLAY_PID=$!
+}
+
+_start_feeder() {
+  if [[ "$USE_FEEDER" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ -n "$FEEDER_PID" ]] && kill -0 "$FEEDER_PID" 2>/dev/null; then
+    return 0
+  fi
+  if [[ -z "$CREATED_FEEDER_DIR" ]]; then
+    CREATED_FEEDER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pokemon_feeder.XXXXXX")"
+    chmod 700 "$CREATED_FEEDER_DIR"
+    FEEDER_RGB="$CREATED_FEEDER_DIR/feed.rgb.fifo"
+    FEEDER_PCM="$CREATED_FEEDER_DIR/feed.pcm.fifo"
+    ALIVE_PATH="$CREATED_FEEDER_DIR/source_alive"
+    mkfifo -m 600 "$FEEDER_RGB"
+    if [[ -n "$AUDIO_SINK" ]]; then
+      mkfifo -m 600 "$FEEDER_PCM"
+    fi
+    export POKEMON_STREAM_SOURCE_ALIVE_PATH="$ALIVE_PATH"
+  fi
+  local AUDIO_IN_ARGS=()
+  local AUDIO_OUT_ARGS=()
+  if [[ -n "$AUDIO_SINK" ]]; then
+    AUDIO_IN_ARGS=(--audio-in "$AUDIO_SINK")
+    AUDIO_OUT_ARGS=(--audio-out "$FEEDER_PCM")
+  fi
+  "$PYTHON" -m env.stream_feeder \
+    --video-in "$SINK" \
+    "${AUDIO_IN_ARGS[@]}" \
+    --video-out "$FEEDER_RGB" \
+    "${AUDIO_OUT_ARGS[@]}" \
+    --fps "$FEED_FPS" \
+    --sample-rate "$AUDIO_RATE" \
+    --alive-path "$ALIVE_PATH" \
+    >/dev/null &
+  FEEDER_PID=$!
 }
 
 # Game is integer-scaled with nearest-neighbor, then the HUD is overlaid.
@@ -177,26 +239,45 @@ _start_overlay() {
 FILTER="[0:v]scale=${GAME_W}:${GAME_H}:flags=neighbor,pad=${OVERLAY_W}:${OVERLAY_H}:${GAME_X}:${GAME_Y}:${PAD_COLOR}[base];[1:v]format=rgba[ov];[base][ov]overlay=0:0:format=auto:shortest=1,format=yuv420p[v]"
 RTMP_FILTER="[0:v]scale=${GAME_W}:${GAME_H}:flags=neighbor,pad=${OVERLAY_W}:${OVERLAY_H}:${GAME_X}:${GAME_Y}:${PAD_COLOR}[base];[1:v]format=rgba[ov];[base][ov]overlay=0:0:format=auto:shortest=1,fps=60,format=yuv420p[v]"
 
+_video_input() {
+  if [[ "$USE_FEEDER" -eq 1 ]]; then
+    printf '%s' "$FEEDER_RGB"
+  else
+    printf '%s' "$SINK"
+  fi
+}
+
+_audio_input() {
+  if [[ "$USE_FEEDER" -eq 1 ]]; then
+    printf '%s' "$FEEDER_PCM"
+  else
+    printf '%s' "$AUDIO_SINK"
+  fi
+}
+
 _start_ffmpeg_file() {
   # Output target: local file. RTMP publish uses the branch below.
   local FFMPEG_OUT=(-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p)
+  local VIDEO_IN AUDIO_IN
+  VIDEO_IN="$(_video_input)"
+  AUDIO_IN="$(_audio_input)"
   if [[ -n "$AUDIO_SINK" ]]; then
     ffmpeg -hide_banner -loglevel info -y \
       "${RAW_PROBE[@]}" -thread_queue_size 512 \
-      "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
+      "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FEED_FPS" -i "$VIDEO_IN" \
       "${RAW_PROBE[@]}" -thread_queue_size 512 \
-      -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
+      -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FEED_FPS" -i "$OVERLAY_FIFO" \
       "${RAW_PROBE[@]}" -thread_queue_size 512 \
-      "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
+      "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_IN" \
       -filter_complex "$FILTER" -map "[v]" -map 2:a \
       "${FFMPEG_OUT[@]}" -c:a aac -b:a 128k -shortest \
       "$OUT" &
   else
     ffmpeg -hide_banner -loglevel info -y \
       "${RAW_PROBE[@]}" -thread_queue_size 512 \
-      "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
+      "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FEED_FPS" -i "$VIDEO_IN" \
       "${RAW_PROBE[@]}" -thread_queue_size 512 \
-      -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
+      -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FEED_FPS" -i "$OVERLAY_FIFO" \
       -filter_complex "$FILTER" -map "[v]" \
       "${FFMPEG_OUT[@]}" \
       "$OUT" &
@@ -205,22 +286,27 @@ _start_ffmpeg_file() {
 }
 
 _start_ffmpeg_rtmp() {
-  # Encode settings and the publish URL are appended by env.stream_rtmp so this
-  # shell never expands X_STREAM_KEY onto an ffmpeg argv that xtrace could print.
+  # Encode settings go to env.stream_rtmp. ffmpeg writes FLV to a pipe; the
+  # publisher reads the stream key from a credential file or the environment
+  # and never places it on ffmpeg argv.
   # New session so cleanup can reap the wrapper and ffmpeg together if the
   # encoder is blocked on a FIFO open and the wrapper is killed.
+  local VIDEO_IN AUDIO_IN
+  VIDEO_IN="$(_video_input)"
+  AUDIO_IN="$(_audio_input)"
   setsid "$PYTHON" -m env.stream_rtmp --with-audio --run-ffmpeg -- \
     ffmpeg -hide_banner -loglevel warning -stats -nostdin -y \
     "${RAW_PROBE[@]}" -thread_queue_size 512 \
-    "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FPS" -i "$SINK" \
+    "${DURATION_ARGS[@]}" -f rawvideo -pix_fmt rgb24 -video_size "${WIDTH}x${HEIGHT}" -framerate "$FEED_FPS" -i "$VIDEO_IN" \
     "${RAW_PROBE[@]}" -thread_queue_size 512 \
-    -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FPS" -i "$OVERLAY_FIFO" \
+    -f rawvideo -pix_fmt rgba -video_size "${OVERLAY_W}x${OVERLAY_H}" -framerate "$FEED_FPS" -i "$OVERLAY_FIFO" \
     "${RAW_PROBE[@]}" -thread_queue_size 512 \
-    "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_SINK" \
+    "${DURATION_ARGS[@]}" -f s8 -ar "$AUDIO_RATE" -ac 2 -i "$AUDIO_IN" \
     -filter_complex "$RTMP_FILTER" -map "[v]" -map 2:a &
   FFMPEG_PID=$!
 }
 
+_start_feeder
 _start_overlay
 
 if [[ "$MODE" == "file" ]]; then
@@ -243,6 +329,7 @@ while true; do
   if [[ "$STOPPING" -eq 1 ]]; then
     exit 143
   fi
+  _start_feeder
   _start_overlay
   started_at="$(date +%s)"
   _start_ffmpeg_rtmp

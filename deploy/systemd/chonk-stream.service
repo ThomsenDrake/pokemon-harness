@@ -1,9 +1,7 @@
 [Unit]
 Description=Chonk RTMP stream compositor
-After=chonk-harness.service
-Requires=chonk-harness.service
-BindsTo=chonk-harness.service
-PartOf=chonk-harness.service
+After=network-online.target chonk-harness.service
+Wants=network-online.target chonk-harness.service
 # Flaky ingest must not permanently stop the unit.
 StartLimitIntervalSec=0
 
@@ -22,6 +20,9 @@ Environment=POKEMON_STREAM_PYTHON=@CHONK_HOME@/venv/bin/python
 EnvironmentFile=-@CHONK_HOME@/chonk.env
 LoadCredentialEncrypted=chonk.x_rtmp_url:/etc/credstore.encrypted/chonk.x_rtmp_url
 LoadCredentialEncrypted=chonk.x_stream_key:/etc/credstore.encrypted/chonk.x_stream_key
+RuntimeDirectory=chonk
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ExecStart=@CHONK_HOME@/app/deploy/chonk-stream-start.sh
 Restart=always
 RestartSec=5

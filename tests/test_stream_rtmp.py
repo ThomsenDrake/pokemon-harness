@@ -199,6 +199,14 @@ def test_failed_rtmp_push_redacts_key_and_exits_nonzero(tmp_path: Path) -> None:
     frame = bytes([40, 80, 160] * 160 * 144)
     sink.start()
     try:
+        inspect_deadline = time.monotonic() + 8
+        while time.monotonic() < inspect_deadline:
+            cmdline = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True)
+            if str(overlay_fifo) in cmdline.stdout or "feed.rgb.fifo" in cmdline.stdout:
+                assert DUMMY_KEY not in cmdline.stdout
+                assert join_rtmp_url(DUMMY_URL, DUMMY_KEY) not in cmdline.stdout
+                break
+            time.sleep(0.05)
         deadline = time.monotonic() + 45
         while proc.poll() is None and time.monotonic() < deadline:
             sink.submit_rgb24(frame)
@@ -253,7 +261,7 @@ def test_rtmp_cancel_before_frames_reaps_ffmpeg(tmp_path: Path) -> None:
         ffmpeg_seen = False
         while time.monotonic() < deadline:
             leftover = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True)
-            if str(video_fifo) in leftover.stdout:
+            if str(overlay_fifo) in leftover.stdout or "feed.rgb.fifo" in leftover.stdout:
                 ffmpeg_seen = True
                 break
             time.sleep(0.05)
@@ -265,9 +273,11 @@ def test_rtmp_cancel_before_frames_reaps_ffmpeg(tmp_path: Path) -> None:
             proc.kill()
             proc.wait(timeout=5)
     leftover = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True)
-    assert str(video_fifo) not in leftover.stdout
+    assert str(overlay_fifo) not in leftover.stdout
     leftover_py = subprocess.run(["pgrep", "-af", "env.stream_rtmp"], capture_output=True, text=True)
-    assert str(video_fifo) not in leftover_py.stdout
+    assert str(overlay_fifo) not in leftover_py.stdout
+    leftover_feeder = subprocess.run(["pgrep", "-af", "env.stream_feeder"], capture_output=True, text=True)
+    assert str(video_fifo) not in leftover_feeder.stdout
 
 
 def test_stalled_rtmp_handshake_times_out(tmp_path: Path) -> None:
