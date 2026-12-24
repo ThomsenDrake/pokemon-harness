@@ -21,3 +21,41 @@ def test_symbol_parser_reads_pokemon_labels(fake_sym: Path) -> None:
     assert labels["x"] == 3
     assert labels["party_count"] == 0
 
+
+def test_symbol_parser_reads_gen1_battle_move_labels(tmp_path: Path) -> None:
+    # Addresses from pret pokeblue.sym.
+    sym = tmp_path / "pokeblue.sym"
+    sym.write_text(
+        "\n".join(
+            [
+                "00:CC26 wCurrentMenuItem",
+                "00:CC28 wMaxMenuItem",
+                "00:CC2E wPlayerMoveListIndex",
+                "00:CCDC wPlayerSelectedMove",
+                "00:CFD2 wPlayerMoveNum",
+                "00:CD6C wNumMovesMinusOne",
+                "00:CCDB wMoveMenuType",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    symbols = parse_sym_file(sym)
+    memory = {
+        0xCC26: 2,  # 1-based cursor on slot 2 (Tail Whip)
+        0xCC28: 3,
+        0xCC2E: 1,
+        0xCCDC: 39,
+        0xCFD2: 39,
+        0xCD6C: 1,
+        0xCCDB: 0,
+    }
+    labels = read_pokemon_labels(symbols, lambda address: memory.get(address, 0))
+    assert labels["menu_state"] == 2
+    assert labels["max_menu_item"] == 3
+    assert labels["player_move_list_index"] == 1
+    assert labels["player_selected_move"] == 39
+    assert labels["player_move_num"] == 39
+    assert labels["num_moves_minus_one"] == 1
+    assert labels["move_menu_type"] == 0
+

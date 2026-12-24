@@ -3,11 +3,14 @@
 ## 2026-12-24
 
 ### Fixed
+- `harness/examples/gym_agent.py` — Gen 1 `battle_move(slot)` now treats the FIGHT list cursor as 1-based (`wCurrentMenuItem` = `wPlayerMoveListIndex+1`; pokeblue.sym `cc26`/`cc2e`). The old 0-based target made slot 1 press UP and wrap onto Tail Whip. The tool waits until the move list is actually open, steps UP/DOWN to the requested slot, verifies the cursor, then reports the move read back from `wPlayerSelectedMove` (`ccdc`).
 - `harness/examples/gym_agent.py` — in-game START→SAVE waits until the overworld is idle (including `BIT_STANDING_ON_DOOR`) before pressing START, retries a missed START a bounded number of times, and keeps a failed Pokécenter/interval save pending for a later retry instead of dropping it. Failed lifecycle events now include the observed `top_menu_x`, `top_menu_y`, and `max_menu_item`. pret `DrawStartMenu` values are unchanged: top `(0x0B, 0x02)`, `wMaxMenuItem` 6 without the Pokédex and 7 with it. The save gate does not treat `wIgnoreInputCounter` as an input lock: pret wraps that byte during free roam, and `BIT_DISABLE_JOYPAD` is the actual joypad disable.
 - `tests/test_gym_agent.py` — Pokécenter door-entry save with the Pokédex menu, ignored-START retry, pret RAM label detection, failure payload WRAM, later retry after a failed event save, and a Pokécenter save that still succeeds while `wIgnoreInputCounter` wraps after the door unlocks.
 - `harness/meta.py` — pre-badge milestone selection uses the party and current map, so a Continue on Route 1 with a starter and no badges sets the goal to Viridian City instead of leaving the bedroom. Catch-up still writes one resume checkpoint rather than early milestone saves.
 
 ### Added
+- `env/symbols.py` — expose `wPlayerMoveListIndex`, `wPlayerSelectedMove`, `wPlayerMoveNum`, `wNumMovesMinusOne`, and `wMoveMenuType` on `/api/state` so the Gym Agent can read the FIGHT cursor and the move that was actually used.
+- `tests/test_battle_move.py` — RAM-driven Gen 1 FIGHT menu: remembered Tail Whip cursor, slot 1 must use Tackle, delayed menu open, and the previous 0-based navigation selecting Tail Whip.
 - `harness/examples/gym_agent.py`, `env/stream_privacy.py`, `env/stream_overlay.py` — overlay status includes the current goal label. The field is allowlisted and sanitized before it can reach the HUD.
 
 ## 2026-12-23
