@@ -1309,7 +1309,7 @@ class GymAgent(PokemonAgent):
                 }
             )
         if len(parsed) > MAX_FAILED_GOTOS:
-            parsed = sorted(parsed, key=lambda entry: entry["last_turn"])[-MAX_FAILED_GOTOS:]
+            parsed = parsed[-MAX_FAILED_GOTOS:]
         return parsed
 
     def _reachable_from(
@@ -1324,12 +1324,27 @@ class GymAgent(PokemonAgent):
             bounds=bounds,
         )
 
+    def _same_pocket(
+        self,
+        status: dict[str, Any],
+        x: int,
+        y: int,
+        seed_x: int,
+        seed_y: int,
+    ) -> bool:
+        """True when both tiles can walk to each other on goto's directed grid."""
+        if (x, y) == (seed_x, seed_y):
+            return True
+        if (seed_x, seed_y) not in self._reachable_from(status, x, y):
+            return False
+        return (x, y) in self._reachable_from(status, seed_x, seed_y)
+
     def _cap_failed_gotos(self) -> None:
         if len(self._failed_gotos) <= MAX_FAILED_GOTOS:
             return
-        self._failed_gotos = sorted(
-            self._failed_gotos, key=lambda entry: entry["last_turn"]
-        )[-MAX_FAILED_GOTOS:]
+        # Oldest-to-newest insertion order, not last_turn: resume resets the
+        # turn counter, so a new failure can have a smaller turn number.
+        self._failed_gotos = self._failed_gotos[-MAX_FAILED_GOTOS:]
 
     def _record_failed_goto(
         self,
@@ -1348,17 +1363,17 @@ class GymAgent(PokemonAgent):
             and y >= 0
         ):
             return
-        reachable = self._reachable_from(status, x, y)
         turn = int(self._turn_counter or 0)
-        for entry in self._failed_gotos:
+        for index, entry in enumerate(self._failed_gotos):
             if (
                 entry["map_id"] == map_id
                 and entry["tx"] == tx
                 and entry["ty"] == ty
-                and (entry["seed_x"], entry["seed_y"]) in reachable
+                and self._same_pocket(status, x, y, entry["seed_x"], entry["seed_y"])
             ):
                 entry["count"] += 1
                 entry["last_turn"] = turn
+                self._failed_gotos.append(self._failed_gotos.pop(index))
                 self._durable_memory_dirty = True
                 return
         self._failed_gotos.append(
@@ -1390,7 +1405,6 @@ class GymAgent(PokemonAgent):
             and isinstance(y, int)
         ):
             return
-        reachable = self._reachable_from(status, x, y)
         kept = [
             entry
             for entry in self._failed_gotos
@@ -1398,7 +1412,7 @@ class GymAgent(PokemonAgent):
                 entry["map_id"] == map_id
                 and entry["tx"] == tx
                 and entry["ty"] == ty
-                and (entry["seed_x"], entry["seed_y"]) in reachable
+                and self._same_pocket(status, x, y, entry["seed_x"], entry["seed_y"])
             )
         ]
         if len(kept) != len(self._failed_gotos):
@@ -1420,9 +1434,8 @@ class GymAgent(PokemonAgent):
         visible: list[dict[str, int]] = []
         changed = False
         for entry in self._failed_gotos:
-            same_area = (
-                entry["map_id"] == map_id
-                and (entry["seed_x"], entry["seed_y"]) in reachable
+            same_area = entry["map_id"] == map_id and self._same_pocket(
+                status, x, y, entry["seed_x"], entry["seed_y"]
             )
             if same_area and (entry["tx"], entry["ty"]) in reachable:
                 changed = True
@@ -3375,7 +3388,7 @@ class GymAgent(PokemonAgent):
         bad advice ('just press A'). Wipe both and state plainly what failed."""
         if self._loop_streak < 10:
             return False
-        if status.get("battle"):
+        if status.get("battle") or self._loop_count_paused(status):
             return False
         state = self.state()
         pokemon = state.get("pokemon") or {}
@@ -3393,7 +3406,9 @@ class GymAgent(PokemonAgent):
                 if not line.startswith(CIRCUIT_BREAKER_PREFIX)
             ]
             kept.append(breaker_line)
-            self._notes = "\n".join(kept).strip()[-MAX_NOTES_CHARS:]
+            # Keep every unrelated note. The breaker line is extra, not a reason
+            # to drop older scratchpad or human-steer text.
+            self._notes = "\n".join(kept).strip()
             self._durable_memory_dirty = True
         self._loop_streak = 0
         self.emit("lifecycle", {"status": "circuit_breaker", "position": position})

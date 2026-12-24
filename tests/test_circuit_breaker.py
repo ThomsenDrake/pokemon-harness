@@ -114,3 +114,19 @@ def test_breaker_preserves_unrelated_notes() -> None:
     assert "Mt Moon ladder at (5,7) is the lower floor" in agent._notes
     assert "[HUMAN] check the center first" in agent._notes
     assert agent._notes.count(CIRCUIT_BREAKER_PREFIX) == 1
+
+
+def test_breaker_keeps_a_full_scratchpad() -> None:
+    agent = make_agent()
+    human = "[HUMAN] the Mt Moon ladder is the north one"
+    filler = "n" * (1200 - len(human) - 1)
+    agent._notes = f"{human}\n{filler}"
+    assert len(agent._notes) == 1200
+    agent._loop_streak = 10
+    game = GridGame(5, 5, start=(2, 2))
+    overworld = _overworld_state(game)
+    with patch.object(agent, "state", return_value=overworld), patch.object(agent, "emit"):
+        assert agent._circuit_breaker(overworld["status"]) is True
+    assert human in agent._notes
+    assert filler in agent._notes
+    assert CIRCUIT_BREAKER_PREFIX in agent._notes

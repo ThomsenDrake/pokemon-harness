@@ -7,7 +7,7 @@ from unittest.mock import patch
 from harness.durable_memory import atomic_write_json, load_memory_file
 from harness.examples.gym_agent import MAX_FAILED_GOTO_LINES, MAX_FAILED_GOTOS
 from tests.test_exit_reachability import _observe, _split_map
-from tests.test_goto_collision import GridGame, _MAP_ID, _run_goto
+from tests.test_goto_collision import GridGame, _MAP_ID, _ledge_map, _run_goto
 from tests.test_gym_agent import make_agent
 
 
@@ -149,6 +149,43 @@ def test_failed_gotos_line_is_capped_and_omits_listed_exits() -> None:
     assert "(0,8)" not in line
     assert "(1,8)" not in line
     assert "goto failed 9x from this area" in _exits_line(text)
+
+
+def test_ledge_does_not_merge_or_erase_the_lower_pocket_failure() -> None:
+    agent = make_agent()
+    below = _ledge_map(start=(2, 3))
+    failed = _run_goto(agent, below, 2, 1)
+    assert failed.get("no_path") is True
+    assert len(agent._failed_gotos) == 1
+
+    above = _ledge_map(start=(2, 1))
+    above_text = _observe(agent, above, [{"x": 2, "y": 1, "to": "upper pocket"}])
+    # The upper tile is reachable from here, but that must not delete the
+    # lower pocket's failure: the ledge only walks one way.
+    assert len(agent._failed_gotos) == 1
+    assert "goto failed" not in above_text
+
+    below_text = _observe(agent, below, [{"x": 2, "y": 1, "to": "upper pocket"}])
+    assert "goto failed 1x from this area" in below_text
+    assert len(agent._failed_gotos) == 1
+
+
+def test_resume_keeps_a_new_failure_when_the_store_is_full() -> None:
+    agent = make_agent()
+    game = _split_map(start=(1, 2))
+    status = game.state()["status"]
+    for i in range(MAX_FAILED_GOTOS):
+        agent._turn_counter = 40 + i
+        agent._record_failed_goto(_MAP_ID, 1, 2, 20 + i, 1, status)
+    assert len(agent._failed_gotos) == MAX_FAILED_GOTOS
+    oldest = agent._failed_gotos[0]["tx"]
+
+    agent._turn_counter = 1
+    agent._record_failed_goto(_MAP_ID, 1, 2, 99, 1, status)
+    assert len(agent._failed_gotos) == MAX_FAILED_GOTOS
+    assert agent._failed_gotos[-1]["tx"] == 99
+    assert agent._failed_gotos[-1]["last_turn"] == 1
+    assert all(entry["tx"] != oldest for entry in agent._failed_gotos)
 
 
 def test_failed_goto_store_is_capped() -> None:
