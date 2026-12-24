@@ -12,7 +12,9 @@ Wraps an agent's run with game-aware supervision derived from RAM (via the env
   objective instead of a vague "play the game". After the first badge, the
   current milestone is chosen from game state (party, map, badge flags, and
   Champion state), not from a turn counter, so a Continue from a save resumes
-  on the right goal.
+  on the right goal. Gen 1 story steps (starter, Oak's Parcel, Pokédex, gyms)
+  follow the event flags and bag the observation already reads; a reached
+  list restored from memory cannot override those flags.
 - **Recovery**: detects party wipes (blackout) and prolonged lack of progress,
   and rolls the emulator + agent memory back to the last milestone checkpoint
   (bounded per milestone so it cannot loop forever).
@@ -53,6 +55,55 @@ def _has_real_pokemon(status: Status) -> bool:
     return any((mon.get("level") or 0) >= 1 for mon in _party(status))
 
 
+def _story(status: Status) -> dict[str, Any] | None:
+    story = status.get("story")
+    return story if isinstance(story, dict) else None
+
+
+def _story_got_starter(status: Status) -> bool:
+    story = _story(status)
+    return bool(story and story.get("got_starter"))
+
+
+def _starter_obtained(status: Status) -> bool:
+    return _has_real_pokemon(status) or _story_got_starter(status)
+
+
+def _parcel_received(status: Status) -> bool:
+    story = _story(status)
+    if story is not None and story.get("oaks_parcel") in ("received", "delivered"):
+        return True
+    if "Oak's Parcel" in (status.get("key_items") or []):
+        return True
+    return any(
+        isinstance(item, dict) and item.get("id") == 0x46
+        for item in (status.get("bag") or [])
+    )
+
+
+def _parcel_delivered(status: Status) -> bool | None:
+    """True/False from Gen 1 story flags; None when those flags are unavailable."""
+    story = _story(status)
+    if story is None:
+        return None
+    if story.get("got_pokedex") or story.get("oaks_parcel") == "delivered":
+        return True
+    if "Pokedex" in (status.get("key_items") or []):
+        return True
+    return any(
+        isinstance(item, dict) and item.get("id") == 0x09
+        for item in (status.get("bag") or [])
+    )
+
+
+def _deliver_parcel_reached(status: Status, done: set[str]) -> bool:
+    delivered = _parcel_delivered(status)
+    if delivered is not None:
+        return delivered
+    # Fire Red / unlabeled .sym: keep the lab-entry heuristic.
+    return "viridian-city" in done and _map_id(status) == 40
+
+
 @dataclass(frozen=True)
 class Milestone:
     key: str
@@ -88,7 +139,7 @@ MILESTONES: list[Milestone] = [
         "(it confirms YES and declines the nickname for you — do NOT mash A). Your rival "
         "will then challenge you — fight with battle_move(1) until it ends; win or lose, "
         "the story continues.",
-        lambda s, done: _has_real_pokemon(s),
+        lambda s, done: _starter_obtained(s),
     ),
     Milestone(
         "route-1",
@@ -108,11 +159,11 @@ MILESTONES: list[Milestone] = [
     Milestone(
         "deliver-parcel",
         "Deliver Oak's Parcel",
-        "In Viridian City, enter the POKE MART (blue roof, east side). The clerk hands you "
-        "Oak's Parcel. Walk all the way SOUTH back through Route 1 to Pallet Town and into "
-        "Oak's lab; talk to Oak (press A facing him) to deliver the parcel and receive the "
-        "Pokedex. Heal at your mom's house next door if your Pokemon are weak.",
-        lambda s, done: "viridian-city" in done and _map_id(s) == 40,
+        "If KEY ITEMS does not list Oak's Parcel, enter the Viridian City POKE MART "
+        "(blue roof, east side) so the clerk can hand it to you. While holding the "
+        "parcel, go to Oak's Lab in Pallet Town (south through Route 1), stand facing "
+        "Professor Oak, and press A to deliver the parcel and receive the Pokedex.",
+        _deliver_parcel_reached,
     ),
     Milestone(
         "route-2",
@@ -288,6 +339,7 @@ def _elite_four_beaten(status: Status) -> bool:
 
 
 def _owned_badges(status: Status) -> set[str]:
+    """Badge bits only. Gym-defeat events fire before the badge is awarded."""
     return {str(name) for name in (status.get("badges") or [])}
 
 
@@ -331,7 +383,7 @@ def ram_proven_milestones(status: Status) -> set[str]:
 
     proven: set[str] = set()
     map_id = _map_id(status)
-    starter = _has_real_pokemon(status)
+    starter = _starter_obtained(status)
     if starter:
         proven |= _keys_through(_PRE_BADGE_ORDER, "get-starter")
     elif map_id in _HOUSE_1F_MAPS:
@@ -340,7 +392,7 @@ def ram_proven_milestones(status: Status) -> set[str]:
         proven |= _keys_through(_PRE_BADGE_ORDER, "exit-house")
 
     if not starter:
-        return proven
+        return _apply_story_flags(status, proven)
     if map_id in _ROUTE1_MAPS:
         proven |= _keys_through(_PRE_BADGE_ORDER, "route-1")
     elif map_id in _VIRIDIAN_MAPS:
@@ -357,7 +409,58 @@ def ram_proven_milestones(status: Status) -> set[str]:
             proven.add("pewter-gym")
     elif _max_level(status) >= 10 and "pewter-city" in proven:
         proven.add("ready-for-gym")
+    return _apply_story_flags(status, proven)
+
+
+_PRE_BADGE_FROM_PARCEL = _PRE_BADGE_ORDER[_PRE_BADGE_ORDER.index("deliver-parcel") :]
+_PRE_BADGE_FROM_STARTER = _PRE_BADGE_ORDER[_PRE_BADGE_ORDER.index("get-starter") :]
+
+
+def _apply_story_flags(status: Status, proven: set[str]) -> set[str]:
+    """Story flags beat map heuristics for starter / parcel / Pokédex progress."""
+    if _story(status) is None:
+        return proven
+    delivered = bool(_parcel_delivered(status))
+    if delivered:
+        proven |= _keys_through(_PRE_BADGE_ORDER, "deliver-parcel")
+    elif _parcel_received(status):
+        proven |= _keys_through(_PRE_BADGE_ORDER, "viridian-city")
+    if not delivered:
+        proven -= set(_PRE_BADGE_FROM_PARCEL)
     return proven
+
+
+def contradicted_reached_keys(status: Status, reached: list[str]) -> list[str]:
+    """Reached keys that Gen 1 event flags / badges say are not actually done."""
+    if not status or status.get("game_started") is False:
+        return []
+    reached_set = set(reached)
+    drop: list[str] = []
+    badges = _owned_badges(status)
+    champion = _champion_beaten(status)
+    story = _story(status)
+
+    if story is not None and not badges and not champion:
+        if not _starter_obtained(status):
+            drop.extend(key for key in _PRE_BADGE_FROM_STARTER if key in reached_set)
+        elif not _parcel_delivered(status):
+            drop.extend(key for key in _PRE_BADGE_FROM_PARCEL if key in reached_set)
+
+    if not champion:
+        missing_earlier = False
+        for name in BADGE_ORDER:
+            key = f"{name.lower()}-badge"
+            if name not in badges:
+                missing_earlier = True
+            if missing_earlier and key in reached_set and key not in drop:
+                drop.append(key)
+        if missing_earlier:
+            for key in ("elite-four", "champion"):
+                if key in reached_set and key not in drop:
+                    drop.append(key)
+    elif "champion" in reached_set and not champion:
+        drop.append("champion")
+    return drop
 
 
 # Pokemon Fire Red (Gen 3) journey. Same keys/labels as MILESTONES (so the UI journey
@@ -549,6 +652,7 @@ class MetaHarness:
         """Update progress; returns {'rolled_back': bool, 'over_budget': bool}."""
         s = self.state
         self._last_status = status
+        self.reconcile_story_milestones(status)
         s.turns += 1
         s.turns_since_progress += 1
         done = set(s.reached)
@@ -736,6 +840,41 @@ class MetaHarness:
 
     def note_status(self, status: Status) -> None:
         self._last_status = status
+        self.reconcile_story_milestones(status)
+
+    def reconcile_story_milestones(self, status: Status) -> list[str]:
+        """Drop reached milestones that live event flags / badges contradict.
+
+        Memory restored from disk can claim deliver-parcel after a lab visit
+        that never set EVENT_OAK_GOT_PARCEL. Flags win, and the correction is
+        logged so a stale snapshot cannot send the agent north of Viridian.
+        """
+        dropped = contradicted_reached_keys(status, self.state.reached)
+        if not dropped:
+            return []
+        drop_set = set(dropped)
+        self.state.reached = [key for key in self.state.reached if key not in drop_set]
+        reasons: list[str] = []
+        story = _story(status)
+        if "get-starter" in drop_set:
+            reasons.append("starter flag 0x22 is unset")
+        if "deliver-parcel" in drop_set:
+            reasons.append("Oak got parcel flag 0x38 is unset and the Pokedex is not held")
+        if any(key.endswith("-badge") or key in {"elite-four", "champion"} for key in drop_set):
+            reasons.append("badge/gym flags do not match the reached list")
+        if story is None and "deliver-parcel" not in drop_set and "get-starter" not in drop_set:
+            reasons.append("badge flags contradict memory")
+        detail = "; ".join(reasons) if reasons else "game flags contradict memory"
+        self._emit(
+            "warning",
+            {
+                "message": (
+                    f"Unmarked milestones {dropped}: {detail}. "
+                    "Event flags win over restored memory."
+                )
+            },
+        )
+        return dropped
 
     def current_milestone(self, status: Status | None = None) -> Milestone | None:
         status = status if status is not None else self._last_status
@@ -758,9 +897,15 @@ class MetaHarness:
                 if elite_four is not None:
                     return elite_four
         proven = ram_proven_milestones(status) if status else set()
-        done = set(self.state.reached) | proven
+        reached = list(self.state.reached)
+        if status:
+            contradicted = set(contradicted_reached_keys(status, reached))
+            reached = [key for key in reached if key not in contradicted]
+        done = set(reached) | proven
         for milestone in self.milestones:
             if milestone.key not in done:
+                # Earliest story step whose flag is unset: skip a later key that
+                # memory still lists if an earlier flag-gated step is open.
                 return milestone
         return None
 
