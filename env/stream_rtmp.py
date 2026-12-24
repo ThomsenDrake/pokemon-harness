@@ -2,7 +2,8 @@
 
 The stream key and joined publish URL stay in this process. Callers pass
 ffmpeg input/filter arguments only; this module appends encode settings and
-the destination so a traced shell never expands the key.
+the destination so a traced shell never expands the key. ffmpeg pushes
+RTMP/RTMPS itself. stderr is redacted before it reaches the journal.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 # 60 fps keeps the ~59.73 Hz Game Boy source instead of dropping every other frame.
 RTMP_FPS = 60
@@ -29,12 +31,26 @@ class MissingStreamEnv(ValueError):
     """Raised when X_RTMP_URL or X_STREAM_KEY is absent. Message names the variable only."""
 
 
+def _read_cred_file(name: str) -> str:
+    directory = os.environ.get("CREDENTIALS_DIRECTORY", "")
+    if not directory:
+        return ""
+    try:
+        return (Path(directory) / name).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def require_rtmp_env(
     url: str | None = None,
     key: str | None = None,
 ) -> tuple[str, str]:
     raw_url = os.environ.get("X_RTMP_URL", "") if url is None else url
     raw_key = os.environ.get("X_STREAM_KEY", "") if key is None else key
+    if url is None and not raw_url.strip():
+        raw_url = _read_cred_file("chonk.x_rtmp_url")
+    if key is None and not raw_key.strip():
+        raw_key = _read_cred_file("chonk.x_stream_key")
     cleaned_url = raw_url.strip()
     cleaned_key = raw_key.strip()
     if not cleaned_url:

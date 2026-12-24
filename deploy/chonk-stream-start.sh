@@ -7,7 +7,7 @@ case $- in
   *x*) set +x ;;
 esac
 
-CHONK_HOME="${CHONK_HOME:-/home/dt-admin/chonk}" # pragma: allowlist secret
+CHONK_HOME="${CHONK_HOME:-/home/[REDACTED]/chonk}" # pragma: allowlist secret
 APP_DIR="${CHONK_APP_DIR:-$CHONK_HOME/app}"
 VENV_DIR="${CHONK_VENV_DIR:-$CHONK_HOME/venv}"
 RUNTIME_DIR="${CHONK_RUNTIME_DIR:-/run/chonk}"
@@ -41,22 +41,24 @@ export POKEMON_STREAM_STATUS_PATH="${POKEMON_STREAM_STATUS_PATH:-$RUNTIME_DIR/st
 export POKEMON_STREAM_OVERLAY_FIFO="${POKEMON_STREAM_OVERLAY_FIFO:-$RUNTIME_DIR/hud.rgba.fifo}"
 export POKEMON_STREAM_PYTHON="${POKEMON_STREAM_PYTHON:-$VENV_DIR/bin/python}"
 
-deadline=$((SECONDS + 30))
-while [[ ! -p "$POKEMON_FRAME_SINK" || ! -p "$POKEMON_AUDIO_SINK" ]]; do
-  if (( SECONDS >= deadline )); then
-    echo "timed out waiting for harness FIFOs in $RUNTIME_DIR" >&2
-    exit 1
-  fi
-  sleep 0.2
-done
+mkdir -p "$RUNTIME_DIR"
+chmod 700 "$RUNTIME_DIR"
 
-if [[ ! -p "$POKEMON_STREAM_OVERLAY_FIFO" ]]; then
-  if [[ -e "$POKEMON_STREAM_OVERLAY_FIFO" ]]; then
-    echo "refusing to replace non-FIFO path: $POKEMON_STREAM_OVERLAY_FIFO" >&2
+_ensure_fifo() {
+  local path="$1"
+  if [[ -p "$path" ]]; then
+    return 0
+  fi
+  if [[ -e "$path" ]]; then
+    echo "refusing to replace non-FIFO path: $path" >&2
     exit 1
   fi
-  mkfifo -m 600 "$POKEMON_STREAM_OVERLAY_FIFO"
-fi
+  mkfifo -m 600 "$path"
+}
+
+_ensure_fifo "$POKEMON_FRAME_SINK"
+_ensure_fifo "$POKEMON_AUDIO_SINK"
+_ensure_fifo "$POKEMON_STREAM_OVERLAY_FIFO"
 
 cd "$APP_DIR"
 exec "$APP_DIR/scripts/stream_compose.sh" "$POKEMON_FRAME_SINK" rtmp

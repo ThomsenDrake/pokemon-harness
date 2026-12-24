@@ -10,6 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS_START = ROOT / "deploy" / "chonk-harness-start.sh"
 STREAM_START = ROOT / "deploy" / "chonk-stream-start.sh"
+HARNESS_UNIT = ROOT / "deploy" / "systemd" / "chonk-harness.service"
+STREAM_UNIT = ROOT / "deploy" / "systemd" / "chonk-stream.service"
 
 
 def _creds(directory: Path, names: tuple[str, ...]) -> None:
@@ -103,3 +105,20 @@ def test_stream_start_leaves_a_regular_overlay_file_intact(tmp_path: Path) -> No
     assert "refusing to replace non-FIFO path" in result.stderr
     assert overlay.read_bytes() == b"captured-hud"
     assert stat.S_ISREG(overlay.stat().st_mode)
+
+
+def test_stream_unit_is_not_bound_to_harness() -> None:
+    stream = STREAM_UNIT.read_text(encoding="utf-8")
+    harness = HARNESS_UNIT.read_text(encoding="utf-8")
+    assert "BindsTo=" not in stream
+    assert "PartOf=" not in stream
+    assert "Requires=chonk-harness.service" not in stream
+    assert "Wants=network-online.target chonk-harness.service" in stream
+    assert "Restart=always" in stream
+    assert "RuntimeDirectory=chonk" in stream
+    assert "RuntimeDirectory=chonk" not in harness
+    assert "BindsTo=" not in harness
+    assert "ProtectProc=invisible" in stream
+    assert "ProcSubset=pid" in stream
+    assert "NoNewPrivileges=yes" in stream
+    assert "PrivateTmp=yes" in stream

@@ -15,9 +15,9 @@ This tree is installed by you on the host. Layout:
 | `/home/dt-admin/chonk/roms/pokeblue.sav.live` | periodic/stop SRAM writeback; loaded on boot when newer and valid; original `.sav` stays unchanged | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.sym` | pret RAM labels (`POKEMON_SYM_PATH`) | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/chonk.env` | non-secret settings, including `POKEMON_BUDGET_USD` | <!-- pragma: allowlist secret -->
-| `/run/chonk/` | runtime FIFOs and overlay status, mode 0700 |
+| `/run/chonk/` | runtime FIFOs and overlay status, mode 0700; owned by the stream unit |
 | `/etc/systemd/system/chonk-harness.service` | backend + gym agent |
-| `/etc/systemd/system/chonk-stream.service` | `scripts/stream_compose.sh` in RTMP mode |
+| `/etc/systemd/system/chonk-stream.service` | hold-last compositor + RTMP publisher |
 | `/etc/credstore.encrypted/chonk.*` | host-key encrypted credentials |
 
 Units run as `dt-admin`. They write only under `~/chonk` and `/run/chonk`. <!-- pragma: allowlist secret -->
@@ -87,8 +87,12 @@ unset X_STREAM_KEY
 encrypted blob whose embedded name differs from the file name, so the
 `chonk.` prefix is part of both. systemd decrypts them into
 `$CREDENTIALS_DIRECTORY` for that unit only. The start scripts export the
-values into the process environment and never print them. The RTMP publisher
-keeps PR 8's redaction: the stream key and joined URL are not logged.
+secret into the service process environment and never print it. The stream
+start script reads `X_RTMP_URL` and `X_STREAM_KEY` from those files.
+`env.stream_rtmp` joins the publish URL in-process and passes it to native
+ffmpeg. The key is on ffmpeg argv and is visible only to the service user
+and root. `ProtectProc=invisible` hides that argv from other users. ffmpeg
+stderr is redacted before it reaches the journal.
 
 ## Install
 
@@ -133,11 +137,38 @@ If the Mistral key is missing or the API errors, the gym agent emits
 cd ~/chonk/app
 git pull
 ~/chonk/venv/bin/python -m pip install -e ~/chonk/app
-sudo systemctl restart chonk-harness.service chonk-stream.service
+sudo systemctl restart chonk-harness.service
 ```
 
 `git pull` alone is enough for editable Python code; reinstall if
-`pyproject.toml` dependencies changed. Restart both units after an update.
+`pyproject.toml` dependencies changed. After the one-time stream switchover
+below, restart **only** `chonk-harness` for gameplay updates. Restarting the
+harness must not restart the stream.
+
+### One-time switchover (stream stays independent of harness restarts)
+
+This change edits both unit files. `daemon-reload` is required. Switching
+over needs **one** final `chonk-stream` restart; that restart drops the
+current RTMP session. After it, harness restarts leave the broadcast up.
+
+```bash
+cd ~/chonk/app
+git pull
+~/chonk/venv/bin/python -m pip install -e ~/chonk/app
+# install.sh writes the new units, but do not let a casual update restart
+# the live stream twice. Render and install units, then:
+sudo systemctl daemon-reload
+sudo systemctl restart chonk-stream.service
+sudo systemctl restart chonk-harness.service
+```
+
+Confirm the stream unit is no longer bound to the harness:
+
+```bash
+systemctl show chonk-stream.service -p Requires -p BindsTo -p PartOf -p Wants -p After
+systemctl restart chonk-harness.service
+systemctl is-active chonk-stream.service   # must stay active
+```
 
 ## Logs and health
 
@@ -156,18 +187,23 @@ The backend listens on `127.0.0.1:8000` only.
 ## Unit relationship
 
 `chonk-harness.service` starts uvicorn, the gym agent, and
-`POST /api/harness/<id>/play`. It creates the RGB/PCM FIFOs under `/run/chonk`.
+`POST /api/harness/<id>/play`. It writes RGB/PCM into FIFOs under `/run/chonk`.
 
-`chonk-harness.service` `Wants=` the stream, so a harness restart brings the
-compositor back. `chonk-stream.service` is `Requires=` / `BindsTo=` / `After=`
-the harness. If the harness stops, the stream stops with it. If the stream
-dies, the harness keeps running and systemd restarts the stream.
-`Restart=always` with `StartLimitIntervalSec=0` keeps retrying a flaky X
-ingest instead of giving up. `stream_compose.sh` already reconnects ffmpeg a
-few times before exiting nonzero so the supervisor can take over.
+`chonk-stream.service` owns `/run/chonk`, holds those FIFOs open, and feeds
+ffmpeg at a constant 60 fps. If the harness writer disappears, the feeder
+repeats the last frame and silent audio so the RTMP push never sees EOF.
+The overlay keeps the last `status.json` and shows `chonk is rebooting` in
+the thoughts panel until fresh frames return.
+
+The units use `Wants=` / `After=` only. Restarting or crashing
+`chonk-harness` does **not** stop `chonk-stream`. `chonk-stream` keeps
+`Restart=always` with `StartLimitIntervalSec=0`.
 
 ## Hardening
 
 Both units set `NoNewPrivileges=yes`, `ProtectSystem=strict`,
 `ProtectHome=read-only`, `PrivateTmp=yes`, and `ReadWritePaths=` limited to
 `/home/dt-admin/chonk` and `/run/chonk`. <!-- pragma: allowlist secret -->
+`chonk-stream.service` also sets `ProtectProc=invisible` and
+`ProcSubset=pid` so other users cannot read ffmpeg argv. The stream key is
+visible only to the service user and root.

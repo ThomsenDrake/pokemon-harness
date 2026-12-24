@@ -225,6 +225,45 @@ def test_failed_rtmp_push_redacts_key_and_exits_nonzero(tmp_path: Path) -> None:
     assert str(tmp_path) not in leftover_py.stdout
 
 
+def test_ffmpeg_stderr_redacts_dummy_key() -> None:
+    env = {
+        **os.environ,
+        "X_RTMP_URL": DUMMY_URL,
+        "X_STREAM_KEY": DUMMY_KEY,
+    }
+    joined = join_rtmp_url(DUMMY_URL, DUMMY_KEY)
+    proc = subprocess.run(
+        [
+            str(ROOT / ".venv" / "bin" / "python"),
+            "-m",
+            "env.stream_rtmp",
+            "--run-ffmpeg",
+            "--",
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "info",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x144:rate=30",
+            "-t",
+            "0.2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(ROOT),
+        timeout=15,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert DUMMY_KEY not in combined
+    assert joined not in combined
+    assert "[redacted]" in proc.stderr
+
+
 def test_rtmp_cancel_before_frames_reaps_ffmpeg(tmp_path: Path) -> None:
     video_fifo = tmp_path / "v.rgb.fifo"
     audio_fifo = tmp_path / "a.pcm.fifo"
@@ -253,7 +292,7 @@ def test_rtmp_cancel_before_frames_reaps_ffmpeg(tmp_path: Path) -> None:
         ffmpeg_seen = False
         while time.monotonic() < deadline:
             leftover = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True)
-            if str(video_fifo) in leftover.stdout:
+            if str(overlay_fifo) in leftover.stdout or "feed.rgb.fifo" in leftover.stdout:
                 ffmpeg_seen = True
                 break
             time.sleep(0.05)
@@ -265,9 +304,11 @@ def test_rtmp_cancel_before_frames_reaps_ffmpeg(tmp_path: Path) -> None:
             proc.kill()
             proc.wait(timeout=5)
     leftover = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True)
-    assert str(video_fifo) not in leftover.stdout
+    assert str(overlay_fifo) not in leftover.stdout
     leftover_py = subprocess.run(["pgrep", "-af", "env.stream_rtmp"], capture_output=True, text=True)
-    assert str(video_fifo) not in leftover_py.stdout
+    assert str(overlay_fifo) not in leftover_py.stdout
+    leftover_feeder = subprocess.run(["pgrep", "-af", "env.stream_feeder"], capture_output=True, text=True)
+    assert str(video_fifo) not in leftover_feeder.stdout
 
 
 def test_stalled_rtmp_handshake_times_out(tmp_path: Path) -> None:
@@ -360,3 +401,119 @@ def test_stalled_rtmp_handshake_times_out(tmp_path: Path) -> None:
     combined = (stdout or "") + (stderr or "")
     assert proc.returncode not in (0, None)
     assert DUMMY_KEY not in combined
+
+
+def test_native_rtmp_survives_producer_restart(tmp_path: Path) -> None:
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    out_flv = tmp_path / "listen.flv"
+    listen = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-listen",
+            "1",
+            "-i",
+            f"rtmp://127.0.0.1:{port}/live/smoke",
+            "-c",
+            "copy",
+            "-y",
+            str(out_flv),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    time.sleep(0.4)
+
+    video_fifo = tmp_path / "v.rgb.fifo"
+    audio_fifo = tmp_path / "a.pcm.fifo"
+    overlay_fifo = tmp_path / "o.rgba.fifo"
+    status_path = tmp_path / "status.json"
+    os.mkfifo(video_fifo)
+    os.mkfifo(audio_fifo)
+    os.mkfifo(overlay_fifo)
+    write_stream_status(status_path, {"location": "Pallet Town", "action": "wait", "reasoning": "hold"})
+    env = _compose_env(
+        X_RTMP_URL=f"rtmp://127.0.0.1:{port}/live",
+        X_STREAM_KEY="smoke",
+        POKEMON_AUDIO_SINK=str(audio_fifo),
+        POKEMON_STREAM_STATUS_PATH=str(status_path),
+        POKEMON_STREAM_OVERLAY_FIFO=str(overlay_fifo),
+        POKEMON_STREAM_DURATION="6",
+        POKEMON_FRAME_SINK_FPS="60",
+        POKEMON_AUDIO_SAMPLE_RATE="4800",
+        TMPDIR=str(tmp_path),
+    )
+    proc = subprocess.Popen(
+        [str(ROOT / "scripts" / "stream_compose.sh"), str(video_fifo), "rtmp"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    frame = bytes([40, 80, 160] * 160 * 144)
+
+    def _pump(seconds: float) -> None:
+        writer = os.open(video_fifo, os.O_WRONLY)
+        audio = os.open(audio_fifo, os.O_WRONLY)
+        deadline = time.monotonic() + seconds
+        try:
+            while time.monotonic() < deadline:
+                os.write(writer, frame)
+                os.write(audio, b"\x10\x10" * 40)
+                time.sleep(1 / 60)
+        finally:
+            os.close(writer)
+            os.close(audio)
+
+    size_during_gap = 0
+    try:
+        time.sleep(0.5)
+        _pump(1.5)
+        time.sleep(1.5)
+        assert proc.poll() is None, "RTMP compose exited while the producer was down"
+        assert listen.poll() is None, "RTMP listener exited while the producer was down"
+        size_during_gap = out_flv.stat().st_size if out_flv.exists() else 0
+        _pump(1.5)
+        rc = proc.wait(timeout=12)
+        listen.wait(timeout=8)
+    except Exception:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=5)
+        if listen.poll() is None:
+            listen.kill()
+            listen.wait(timeout=5)
+        raise
+    stdout, stderr = proc.communicate(timeout=5)
+    combined = (stdout or "") + (stderr or "")
+    assert "smoke" not in combined
+    assert rc == 0, combined
+    assert listen.returncode == 0
+    assert out_flv.is_file() and out_flv.stat().st_size > size_during_gap
+    probe_out = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1",
+            str(out_flv),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    duration = float(probe_out.stdout.strip().split("=")[-1])
+    assert duration >= 5.0

@@ -10,6 +10,26 @@
 - `deploy/chonk.env.example`, `docs/streaming.md`, `README.md` — document `POKEMON_STOP_AFTER_BADGE`.
 - `ui/src/journey/JourneyPanel.tsx` — journey dots continue through Champion. The tracker scrolls horizontally when the track is wider than the panel.
 - `agents.yaml` — gym agent description now says it plays toward the Elite Four.
+- `env/stream_feeder.py` — stream-side hold-last feeder. Opens harness RGB/PCM FIFOs `O_RDWR`, repeats the last frame at a constant rate with silent audio when the writer disappears, and resumes when the harness returns.
+- `env/stream_privacy.py` — allowlist and redact overlay/status text so paths, hosts, URLs, keys, and tracebacks cannot reach the HUD.
+- `tests/test_stream_feeder.py` — feeder keeps emitting after the writer exits and resumes; audio still flows when the video pipe is full; local compose file output stays continuous across a producer restart at 60 fps; FIFO file recordings still end on producer EOF.
+- `tests/test_stream_privacy.py` — sanitizer redacts paths/hosts/URLs/keys/tracebacks; error dumps become `chonk is thinking...`; overlay shows `chonk is rebooting` while the source is down.
+- `tests/test_stream_rtmp.py` — ffmpeg stderr redacts a dummy stream key; native RTMP publish stays up across a producer restart.
+
+### Changed
+- `deploy/systemd/chonk-stream.service`, `deploy/systemd/chonk-harness.service` — stream is `Wants=`/`After=` the harness only. Restarting `chonk-harness` no longer stops the RTMP push. The stream unit owns `/run/chonk`.
+- `deploy/chonk-stream-start.sh` — creates runtime FIFOs immediately, does not wait for the harness, and reads RTMP credentials without printing them.
+- `deploy/systemd/chonk-stream.service` — `ProtectProc=invisible` and `ProcSubset=pid` so other users cannot read ffmpeg argv.
+- `scripts/stream_compose.sh` — live RTMP FIFO inputs go through the feeder; ffmpeg reads feeder outputs instead of the harness pipes. File recordings keep EOF-driven capture unless `POKEMON_STREAM_HOLD_LAST=1`. RTMP uses 60 fps only when the feeder is producing frames.
+- `env/stream_rtmp.py` — native ffmpeg RTMP/RTMPS publish (`-f flv`, `-rw_timeout`, `-tls_verify 1`). The joined URL is built in-process; stderr is redacted before logging.
+- `env/frame_sink.py`, `env/stream_overlay.py`, `harness/examples/gym_agent.py` — sanitize status at write and parse; LLM failures write `chonk is thinking...`.
+- `deploy/README.md`, `docs/streaming.md` — document the independent stream unit, one-time switchover (`daemon-reload` + one stream restart), and hold-last behavior.
+- `env/stream_feeder.py` — video and audio writers run independently so a full pipe on one input cannot stall the other during ffmpeg probe/startup.
+
+### Removed
+- `env/rtmp_client.py` — hand-rolled RTMP publisher. ffmpeg pushes RTMP/RTMPS natively.
+
+### Added
 - `harness/examples/gym_agent.py` — deterministic Gen 1 START→SAVE between turns while a matching `POKEMON_SAV_PATH` is loaded. Interval `POKEMON_INGAME_SAVE_INTERVAL_SEC` defaults to 1800s (`0` disables). Also saves after a new badge or a map change into a Pokécenter. Safe-gate uses pret labels (`wIsInBattle`, `wJoyIgnore`, `wStatusFlags3/4/5/6/7`, `wWalkCounter`, `wFontLoaded`, `hWY`, warp/door bits). START menu SAVE is found from `wCurrentMenuItem` and `wMaxMenuItem` (6 without the Pokédex, 7 with it). YES is confirmed from the two-option cursor. SRAM fingerprint change verifies the write; failures back out with B. Observations tell the model saving is automatic.
 - `env/symbols.py`, `env/runtime.py`, `env/emulator.py` — expose the save-gate RAM labels and a Gen 1 SRAM checksum/fingerprint on `/api/state` so the agent can verify a write without dumping cartridge RAM.
 - `tests/test_gym_agent.py` — safe-gating, both START menu layouts, YES confirm, SRAM verification, B back-out, 1800s default interval, disable at 0, skip without a matching save, skip when cartridge SRAM is invalid, and a Boulder Badge save before journey completion.
