@@ -9,12 +9,20 @@ from tests.test_goto_collision import GridGame, _MAP_ID, _ledge_map, _run_goto
 from tests.test_gym_agent import make_agent
 
 
-def _observe(agent, game: GridGame, exits: list[dict[str, Any]], connections: dict[str, str] | None = None) -> str:
+def _observe(
+    agent,
+    game: GridGame,
+    exits: list[dict[str, Any]],
+    connections: dict[str, str] | None = None,
+    crossings: dict[str, list[list[int]]] | None = None,
+) -> str:
     def state() -> dict[str, Any]:
         payload = game.state()
         payload["status"]["exits"] = exits
         if connections is not None:
             payload["status"]["connections"] = connections
+        if crossings is not None:
+            payload["status"]["collision"]["crossings"] = crossings
         return payload
 
     with patch.object(agent, "state", side_effect=state):
@@ -79,7 +87,7 @@ def test_map_edge_exits_and_connections_stay_listed() -> None:
         "(5,0) -> Route 4 reachable not taken yet; "
         "(3,5) -> outside reachable not taken yet"
     )
-    assert "CONNECTIONS: north -> Route 4, east -> Route 3" in text
+    assert "CONNECTIONS: north -> Route 4 (reachable), east -> Route 3 (reachable)" in text
     # An edge warp is a standable tile; goto must still be able to walk onto it.
     arrived = _run_goto(make_agent(), GridGame(6, 6, start=(3, 3)), 0, 2)
     assert arrived["arrived"] is True
@@ -93,7 +101,7 @@ def test_map_edge_exits_and_connections_stay_listed() -> None:
         "EXITS on this map: (0,2) -> outside not reachable from here not taken yet;"
     )
     assert "(5,0) -> Route 4 reachable not taken yet" in sealed_line
-    assert "CONNECTIONS: north -> Route 4" in sealed
+    assert "CONNECTIONS: north -> Route 4 (reachable)" in sealed
 
 
 def test_without_collision_bounds_matches_goto_target_box() -> None:
@@ -158,6 +166,92 @@ def test_reachable_tiles_agrees_with_astar_including_warps_and_ledges() -> None:
     assert "(2,1) -> upper pocket not reachable from here" in up_text
     up_goto = _run_goto(make_agent(), up, 2, 1)
     assert up_goto.get("no_path") is True
+
+
+def _route4_like_map(start: tuple[int, int]) -> GridGame:
+    # Solid wall down x=3 splits the map; the west pocket can walk the south
+    # edge but not the east edge.
+    blocked = {(3, y) for y in range(5)}
+    return GridGame(7, 5, start, blocked=blocked)
+
+
+def test_split_map_marks_only_the_local_connection_reachable() -> None:
+    game = _route4_like_map(start=(1, 2))
+    text = _observe(
+        make_agent(),
+        game,
+        exits=[],
+        connections={"south": "Route 3", "east": "Cerulean City"},
+    )
+    assert (
+        "CONNECTIONS: south -> Route 3 (reachable), east -> Cerulean City (not reachable from here)"
+        in text
+    )
+    south = _run_goto(make_agent(), _route4_like_map(start=(1, 2)), 1, 4)
+    assert south["arrived"] is True
+    east = _run_goto(make_agent(), _route4_like_map(start=(1, 2)), 6, 2)
+    assert east.get("no_path") is True
+
+
+def test_open_map_marks_both_connections_reachable() -> None:
+    game = GridGame(6, 6, start=(3, 3))
+    text = _observe(
+        make_agent(),
+        game,
+        exits=[],
+        connections={"north": "Route 4", "east": "Route 3"},
+    )
+    assert "CONNECTIONS: north -> Route 4 (reachable), east -> Route 3 (reachable)" in text
+    north = _run_goto(make_agent(), GridGame(6, 6, start=(3, 3)), 3, 0)
+    assert north["arrived"] is True
+    east = _run_goto(make_agent(), GridGame(6, 6, start=(3, 3)), 5, 3)
+    assert east["arrived"] is True
+
+
+def test_reachable_edge_with_blocked_crossing_is_not_reachable() -> None:
+    game = GridGame(6, 6, start=(3, 3))
+    text = _observe(
+        make_agent(),
+        game,
+        exits=[],
+        connections={"south": "Route 21", "north": "Route 1"},
+        crossings={
+            "south": [],
+            "north": [[x, 0] for x in range(6)],
+        },
+    )
+    assert (
+        "CONNECTIONS: south -> Route 21 (not reachable from here), north -> Route 1 (reachable)"
+        in text
+    )
+    south_edge = _run_goto(make_agent(), GridGame(6, 6, start=(3, 3)), 3, 5)
+    assert south_edge["arrived"] is True
+
+
+def test_learned_outward_walls_make_a_connection_unreachable() -> None:
+    agent = make_agent()
+    game = GridGame(6, 6, start=(3, 3))
+    open_text = _observe(agent, game, exits=[], connections={"south": "Route 21"})
+    assert "CONNECTIONS: south -> Route 21 (reachable)" in open_text
+
+    agent._walls[_MAP_ID] = {f"{x},5,DOWN" for x in range(6)}
+    sealed = _observe(agent, game, exits=[], connections={"south": "Route 21"})
+    assert "CONNECTIONS: south -> Route 21 (not reachable from here)" in sealed
+
+
+def test_connection_with_no_walkable_edge_tiles_is_not_reachable() -> None:
+    blocked = {(5, y) for y in range(6)}
+    game = GridGame(6, 6, start=(3, 3), blocked=blocked)
+    text = _observe(
+        make_agent(),
+        game,
+        exits=[],
+        connections={"east": "Cerulean City", "south": "Route 3"},
+    )
+    assert (
+        "CONNECTIONS: east -> Cerulean City (not reachable from here), south -> Route 3 (reachable)"
+        in text
+    )
 
 
 def test_pair_edges_mark_a_listed_exit_unreachable() -> None:

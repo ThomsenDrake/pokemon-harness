@@ -27,6 +27,22 @@ TILE_PAIR_COLLISIONS_LAND = 0x0C7E
 PAIR_TABLE_LIMIT = 64
 # pret tileset ids run through PLATEAU (0x17); leave headroom for Yellow.
 MAX_PAIR_TILESET_ID = 0x1F
+NUM_TILESETS = 24
+TILESET_ENTRY_BYTES = 12
+MAP_HEADER_BYTES = 10
+CONNECTION_HEADER_BYTES = 11
+# pret pokered/pokeblue ROM tables. Used when the .sym omits the labels.
+MAP_HEADER_POINTERS = 0x01AE
+MAP_HEADER_BANKS = 0x423D
+MAP_HEADER_BANKS_BANK = 3
+TILESETS = 0x47BE
+TILESETS_BANK = 3
+_CONNECTION_SPECS = (
+    ("north", "wNorthConnectedMap", "wNorthConnectedMapYAlignment", "wNorthConnectedMapXAlignment"),
+    ("south", "wSouthConnectedMap", "wSouthConnectedMapYAlignment", "wSouthConnectedMapXAlignment"),
+    ("west", "wWestConnectedMap", "wWestConnectedMapYAlignment", "wWestConnectedMapXAlignment"),
+    ("east", "wEastConnectedMap", "wEastConnectedMapYAlignment", "wEastConnectedMapXAlignment"),
+)
 
 # pret data/tilesets/ledge_tiles.asm: standing tile, ledge tile, hop direction.
 _LEDGE_HOPS: tuple[tuple[int, int, str], ...] = (
@@ -152,20 +168,33 @@ def read_collision_gen1(
                         }
                     )
 
+    pair_table = _read_land_pair_table(symbols, rom_byte)
     pair_edges = land_pair_edges(
         tile_ids,
         {(x, y) for x, y in impassable},
         tileset,
-        _read_land_pair_table(symbols, rom_byte),
+        pair_table,
     )
 
-    return {
+    payload: dict[str, Any] = {
         "width": width,
         "height": height,
         "impassable": impassable,
         "hops": hops,
         "pair_edges": pair_edges,
     }
+    crossings = _connection_crossings(
+        symbols,
+        read_byte,
+        read_rom_byte,
+        tile_ids,
+        {(x, y) for x, y in impassable},
+        tileset,
+        pair_table,
+    )
+    if crossings is not None:
+        payload["crossings"] = crossings
+    return payload
 
 
 def land_pair_edges(
@@ -206,6 +235,182 @@ def land_pair_edges(
                     seen.add(key)
                     edges.append({"x": ex, "y": ey, "dir": edir})
     return edges
+
+
+def _s8(value: int) -> int:
+    return value - 256 if value >= 128 else value
+
+
+def _rom_table_addr(symbols: SymbolMap, name: str, fallback: int) -> int:
+    labeled = symbols.address(name)
+    return labeled if labeled is not None else fallback
+
+
+def _make_rom_reader(
+    read_byte: ReadByte,
+    read_rom_byte: ReadRomByte | None,
+) -> Callable[[int, int], int] | None:
+    if read_rom_byte is None:
+        return None
+
+    def rom_byte(bank: int, address: int) -> int:
+        if address < 0x4000:
+            return int(read_rom_byte(0, address))
+        return int(read_rom_byte(bank, address))
+
+    return rom_byte
+
+
+def _read_neighbor_grid(
+    rom_byte: Callable[[int, int], int],
+    symbols: SymbolMap,
+    map_id: int,
+) -> tuple[int, int, list[list[int]], set[int], int] | None:
+    """Decode one map's walk grid from ROM headers, blocks, and tileset collision."""
+    if not (0 <= map_id <= 0xFF):
+        return None
+    header_ptrs = _rom_table_addr(symbols, "MapHeaderPointers", MAP_HEADER_POINTERS)
+    header_banks = _rom_table_addr(symbols, "MapHeaderBanks", MAP_HEADER_BANKS)
+    tilesets = _rom_table_addr(symbols, "Tilesets", TILESETS)
+    banks_bank = 0 if header_banks < 0x4000 else MAP_HEADER_BANKS_BANK
+    tilesets_bank = 0 if tilesets < 0x4000 else TILESETS_BANK
+    try:
+        map_bank = rom_byte(banks_bank, header_banks + map_id)
+        header = rom_byte(0, header_ptrs + map_id * 2) | (
+            rom_byte(0, header_ptrs + map_id * 2 + 1) << 8
+        )
+        tileset = rom_byte(map_bank, header)
+        height_blocks = rom_byte(map_bank, header + 1)
+        width_blocks = rom_byte(map_bank, header + 2)
+        blocks_ptr = rom_byte(map_bank, header + 3) | (rom_byte(map_bank, header + 4) << 8)
+    except Exception:
+        return None
+    if not (1 <= width_blocks <= MAX_MAP_BLOCKS and 1 <= height_blocks <= MAX_MAP_BLOCKS):
+        return None
+    if not (0 <= tileset < NUM_TILESETS):
+        return None
+    entry = tilesets + tileset * TILESET_ENTRY_BYTES
+    try:
+        tileset_bank = rom_byte(tilesets_bank, entry)
+        tileset_blocks = rom_byte(tilesets_bank, entry + 1) | (
+            rom_byte(tilesets_bank, entry + 2) << 8
+        )
+        coll_ptr = rom_byte(tilesets_bank, entry + 5) | (rom_byte(tilesets_bank, entry + 6) << 8)
+    except Exception:
+        return None
+
+    def tileset_byte(address: int) -> int:
+        bank = 0 if address < 0x4000 else tileset_bank
+        return rom_byte(bank, address)
+
+    passable = _read_collision_list(tileset_byte, coll_ptr)
+    if not passable:
+        return None
+
+    width = width_blocks * 2
+    height = height_blocks * 2
+    tile_ids = [[0] * width for _ in range(height)]
+    try:
+        for y in range(height):
+            for x in range(width):
+                block_id = rom_byte(
+                    0 if blocks_ptr < 0x4000 else map_bank,
+                    blocks_ptr + (y // 2) * width_blocks + (x // 2),
+                )
+                local_x = (x % 2) * 2
+                local_y = (y % 2) * 2 + 1
+                tile_ids[y][x] = tileset_byte(
+                    tileset_blocks + block_id * BLOCK_BYTES + local_y * 4 + local_x
+                )
+    except Exception:
+        return None
+    return width, height, tile_ids, passable, tileset
+
+
+def _landing_tile(
+    direction: str,
+    x: int,
+    y: int,
+    x_align: int,
+    y_align: int,
+) -> tuple[int, int]:
+    if direction in ("north", "south"):
+        return x + x_align, y_align
+    return x_align, y + y_align
+
+
+def _connection_crossings(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    read_rom_byte: ReadRomByte | None,
+    tile_ids: list[list[int]],
+    impassable: set[tuple[int, int]],
+    tileset: int,
+    pair_table: list[tuple[int, int, int]],
+) -> dict[str, list[list[int]]] | None:
+    """Source-edge tiles whose outward step lands on a legal neighbor tile."""
+    needed = ["wCurMapConnections", *(spec[1] for spec in _CONNECTION_SPECS)]
+    if any(symbols.address(name) is None for name in needed):
+        return None
+    rom_byte = _make_rom_reader(read_byte, read_rom_byte)
+    if rom_byte is None:
+        return None
+    if not tile_ids or not tile_ids[0]:
+        return None
+
+    height = len(tile_ids)
+    width = len(tile_ids[0])
+    pair_set = {
+        frozenset((tile_a, tile_b))
+        for entry_tileset, tile_a, tile_b in pair_table
+        if entry_tileset == tileset
+    }
+    crossings: dict[str, list[list[int]]] = {}
+    neighbor_cache: dict[int, tuple[int, int, list[list[int]], set[int], int] | None] = {}
+
+    for direction, map_label, y_label, x_label in _CONNECTION_SPECS:
+        map_addr = symbols.address(map_label)
+        y_addr = symbols.address(y_label)
+        x_addr = symbols.address(x_label)
+        if map_addr is None or y_addr is None or x_addr is None:
+            return None
+        try:
+            dest = read_byte(map_addr)
+            y_align = _s8(read_byte(y_addr))
+            x_align = _s8(read_byte(x_addr))
+        except Exception:
+            return None
+        if dest == 0xFF:
+            continue
+        if dest not in neighbor_cache:
+            neighbor_cache[dest] = _read_neighbor_grid(rom_byte, symbols, dest)
+        neighbor = neighbor_cache[dest]
+        legal: list[list[int]] = []
+        if neighbor is None:
+            crossings[direction] = legal
+            continue
+        n_width, n_height, n_tiles, n_passable, _n_tileset = neighbor
+        if direction == "north":
+            sources = [(x, 0) for x in range(width)]
+        elif direction == "south":
+            sources = [(x, height - 1) for x in range(width)]
+        elif direction == "west":
+            sources = [(0, y) for y in range(height)]
+        else:
+            sources = [(width - 1, y) for y in range(height)]
+        for sx, sy in sources:
+            if (sx, sy) in impassable:
+                continue
+            lx, ly = _landing_tile(direction, sx, sy, x_align, y_align)
+            if not (0 <= lx < n_width and 0 <= ly < n_height):
+                continue
+            if n_tiles[ly][lx] not in n_passable:
+                continue
+            if pair_set and frozenset((tile_ids[sy][sx], n_tiles[ly][lx])) in pair_set:
+                continue
+            legal.append([sx, sy])
+        crossings[direction] = legal
+    return crossings
 
 
 def _read_u16(read_byte: ReadByte, address: int) -> int | None:
