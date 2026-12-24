@@ -458,18 +458,23 @@ def unexplored_edges(
     bounds: tuple[int, int] | None = None,
     pad: int = 8,
     cap: int = MAX_UNEXPLORED_EDGES,
+    avoid: frozenset[tuple[int, int]] = frozenset(),
 ) -> list[tuple[int, int]]:
     """Reachable unvisited tiles one walk-step from a visited reachable tile.
 
     Neighbours use the same walk grid as `reachable_tiles` (walls, hops, bounds).
-    Results are nearest to `start` first, then capped. Tiles outside `reachable`
-    are omitted, so a disconnected pocket is not listed.
+    Warp tiles in `avoid` can be destinations, but they are not expanded unless
+    the player is standing on one — matching the flood fill. Results are nearest
+    to `start` first, then capped. Tiles outside `reachable` are omitted, so a
+    disconnected pocket is not listed.
     """
     hop_map = hops or {}
     box = _search_box(start, (), bounds, pad)
     found: set[tuple[int, int]] = set()
     for vx, vy in visited:
         if (vx, vy) not in reachable:
+            continue
+        if (vx, vy) != start and (vx, vy) in avoid:
             continue
         for _direction, nx, ny in _walk_steps(vx, vy, walls, hop_map, box):
             if (nx, ny) in reachable and (nx, ny) not in visited:
@@ -1247,11 +1252,29 @@ class GymAgent(PokemonAgent):
             return
         if x < 0 or y < 0:
             return
+        self._remember_tile(map_id, x, y)
+
+    def _remember_tile(self, map_id: int, x: int, y: int) -> None:
         tiles = self._tiles.setdefault(map_id, set())
         if (x, y) in tiles:
             return
         tiles.add((x, y))
         self._durable_memory_dirty = True
+
+    def _used_warp_sources(self, map_id: int) -> set[tuple[int, int]]:
+        sources: set[tuple[int, int]] = set()
+        prefix = f"{map_id},"
+        for key in self._warps:
+            if not key.startswith(prefix):
+                continue
+            parts = key.split(",")
+            if len(parts) != 3:
+                continue
+            try:
+                sources.add((int(parts[1]), int(parts[2])))
+            except ValueError:
+                continue
+        return sources
 
     def _format_explored(self, status: dict[str, Any], x: Any, y: Any) -> list[str]:
         """Factual coverage of tiles reachable from here. No routing advice."""
@@ -1259,6 +1282,10 @@ class GymAgent(PokemonAgent):
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
             return []
         walls, hops, bounds = self._pathing_walls(status, map_id)
+        # Without live collision bounds the flood fill is an optimistic pad
+        # around the player, not the tiles that can actually be reached.
+        if bounds is None:
+            return []
         warps = self._warp_tiles(status)
         reachable = reachable_tiles(
             (x, y), walls, avoid=warps, hops=hops, bounds=bounds,
@@ -1267,12 +1294,14 @@ class GymAgent(PokemonAgent):
             return []
         visited = set(self._tiles.get(map_id, ()))
         visited.add((x, y))
+        # A confirmed warp means the player stood on that source tile.
+        visited.update(self._used_warp_sources(map_id))
         stood = len(visited & reachable)
         lines = [
             f"EXPLORED: you have stood on {stood} of {len(reachable)} tiles you can reach on this map"
         ]
         edges = unexplored_edges(
-            reachable, visited, (x, y), walls, hops=hops, bounds=bounds,
+            reachable, visited, (x, y), walls, hops=hops, bounds=bounds, avoid=warps,
         )
         if edges:
             listed = ", ".join(f"({ex},{ey})" for ex, ey in edges)
@@ -1444,6 +1473,7 @@ class GymAgent(PokemonAgent):
             "y": dst_y,
             "name": dst_name,
         }
+        self._remember_tile(src_map, src_tile[0], src_tile[1])
         self._durable_memory_dirty = True
 
     def _should_wait_for_pending_warp(

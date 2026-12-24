@@ -12,6 +12,7 @@ from harness.examples.gym_agent import (
 )
 from tests.test_goto_collision import GridGame, _MAP_ID, _run_goto, _run_move
 from tests.test_gym_agent import make_agent
+from tests.test_warp_memory import WarpGame, _run_press as _run_warp_press
 
 
 def _observe(agent, game: GridGame) -> str:
@@ -247,3 +248,92 @@ def test_observation_lists_explored_counts_and_capped_edges() -> None:
     section = f"{explored}\n{edges}".lower()
     assert "go here" not in section
     assert "walk to" not in section
+
+
+def test_observation_omits_explored_without_collision_bounds() -> None:
+    agent = make_agent()
+    state = {
+        "rom": {"filename": "pokefirered.gba"},
+        "pokemon": {"x": 6, "y": 6, "joy_ignore": 0, "walk_counter": 0},
+        "status": {
+            "game_started": True,
+            "map_id": 1025,
+            "map_name": "Pallet Town Red's House 2F",
+            "party": [],
+            "badges": [],
+            "money": 0,
+            "exits": [{"x": 6, "y": 1, "to": "Pallet Town Red's House 1F"}],
+            "connections": {},
+        },
+    }
+    with patch.object(agent, "state", return_value=state):
+        text = agent._observation_text(state["status"])
+    assert "EXPLORED:" not in text
+    assert "UNEXPLORED EDGES:" not in text
+
+
+def test_unexplored_edges_do_not_expand_through_visited_warps() -> None:
+    warps = frozenset({(2, 1)})
+    reachable = reachable_tiles((1, 1), set(), avoid=warps, bounds=(5, 3))
+    assert (3, 1) in reachable
+    visited = {(1, 1), (2, 1)}
+    edges = unexplored_edges(
+        reachable, visited, (1, 1), set(), bounds=(5, 3), avoid=warps, cap=-1
+    )
+    assert (3, 1) not in edges
+    assert (2, 0) not in edges
+    assert (2, 2) not in edges
+    assert set(edges) == {(0, 1), (1, 0), (1, 2)}
+
+
+def test_taken_ladder_source_is_recorded_and_not_listed_unexplored() -> None:
+    agent = make_agent()
+    game = WarpGame()
+    _run_warp_press(agent, game, ["UP"])
+    assert (5, 5) in agent._tiles[59]
+
+    back = GridGame(12, 12, start=(5, 6))
+    back.state = lambda: {  # type: ignore[method-assign]
+        **GridGame.state(back),
+        "status": {
+            **GridGame.state(back)["status"],
+            "map_id": 59,
+            "map_name": "Mt Moon 1f",
+            "exits": [{"x": 5, "y": 5, "to": "Mt Moon B1F"}],
+        },
+    }
+    text = _observe(agent, back)
+    assert "(5,5) -> Mt Moon B1F" in text and "used, leads to" in text
+    edges = next(
+        (line for line in text.splitlines() if line.startswith("UNEXPLORED EDGES:")),
+        "",
+    )
+    assert "(5,5)" not in edges
+
+
+def test_old_warp_memory_does_not_list_used_source_as_unexplored() -> None:
+    agent = make_agent()
+    agent._warps["14,5,5"] = {
+        "map_id": 60,
+        "x": 25,
+        "y": 9,
+        "name": "Mt Moon B1F",
+    }
+    game = GridGame(12, 12, start=(5, 6))
+    game.state = lambda: {  # type: ignore[method-assign]
+        **GridGame.state(game),
+        "status": {
+            **GridGame.state(game)["status"],
+            "exits": [{"x": 5, "y": 5, "to": "Mt Moon B1F"}],
+        },
+    }
+    agent._tiles[_MAP_ID] = {(5, 6)}
+    text = _observe(agent, game)
+    edges = next(
+        (line for line in text.splitlines() if line.startswith("UNEXPLORED EDGES:")),
+        "",
+    )
+    assert "(5,5)" not in edges
+    explored = next(line for line in text.splitlines() if line.startswith("EXPLORED:"))
+    # Current tile plus the used ladder source.
+    assert "you have stood on 2 of" in explored
