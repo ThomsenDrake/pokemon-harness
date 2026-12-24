@@ -22,7 +22,8 @@ W_BATTLE_MON_PP = 0xD02D
 
 TACKLE = 33
 TAIL_WHIP = 39
-MOVE_NAMES = {TACKLE: "Tackle", TAIL_WHIP: "Tail Whip"}
+STRUGGLE = 165
+MOVE_NAMES = {TACKLE: "Tackle", TAIL_WHIP: "Tail Whip", STRUGGLE: "Struggle"}
 
 # pret DisplayBattleMenu / MoveSelectionMenu .regularmenu
 ACTION_MENU_Y = 0x0E
@@ -47,10 +48,12 @@ class FakeGen1BattleMenu:
         start: str = "action",
         open_delay_polls: int = 0,
         moves: tuple[int, int] = (TACKLE, TAIL_WHIP),
+        pp: tuple[int, int] = (35, 30),
+        struggle_menu_return_polls: int = 0,
     ) -> None:
         self.ram: dict[int, int] = {}
         self.moves = list(moves) + [0, 0]
-        self.pp = [35, 30, 0, 0]
+        self.pp = list(pp) + [0, 0]
         self.enemy_hp = 12
         self.my_hp = 20
         self.phase = start
@@ -58,6 +61,10 @@ class FakeGen1BattleMenu:
         self._pending_open = 0
         self.presses: list[str] = []
         self.selected_move_id = 0
+        self.fight_confirms = 0
+        self.my_loaded = start != "intro"
+        self.struggle_menu_return_polls = struggle_menu_return_polls
+        self._struggle_return = 0
         self.ram[W_IS_IN_BATTLE] = 1
         self.ram[W_PLAYER_MOVE_LIST_INDEX] = remembered_index
         self.ram[W_MOVE_MENU_TYPE] = 0
@@ -67,13 +74,16 @@ class FakeGen1BattleMenu:
             self.ram[W_BATTLE_MON_PP + offset] = self.pp[offset]
         if start == "moves":
             self._open_move_menu()
-        elif start == "text":
+        elif start in {"text", "intro"}:
             self._show_text()
         else:
             self._open_action_menu(cursor=0, column="left")
 
     def _num_moves(self) -> int:
         return sum(1 for move_id in self.moves if move_id)
+
+    def _all_pp_zero(self) -> bool:
+        return all(self.pp[index] <= 0 for index, move_id in enumerate(self.moves) if move_id)
 
     def _write_moves(self) -> None:
         for offset, move_id in enumerate(self.moves):
@@ -125,6 +135,11 @@ class FakeGen1BattleMenu:
         # Frames pass on wait/state reads, not on the button that started FIGHT.
         if self.phase == "opening":
             self._maybe_finish_open()
+        elif self.phase == "struggle_anim" and self._struggle_return > 0:
+            self._struggle_return -= 1
+            if self._struggle_return == 0:
+                # Opponent replied; the next action menu is ready.
+                self._open_action_menu(cursor=0, column="left")
 
     def state(self) -> dict:
         self._tick_open_delay()
@@ -156,14 +171,16 @@ class FakeGen1BattleMenu:
                 "enemy_level": 3,
                 "enemy_hp": self.enemy_hp,
                 "enemy_max_hp": 12,
-                "my": {
+            }
+            # pret loads wBattleMon after wIsInBattle is already set.
+            if self.my_loaded:
+                battle["my"] = {
                     "species": "Squirtle",
                     "level": 5,
                     "hp": self.my_hp,
                     "max_hp": 20,
                     "moves": moves,
-                },
-            }
+                }
         return {
             "rom": {"filename": "pokeblue.gb"},
             "pokemon": pokemon,
@@ -193,6 +210,7 @@ class FakeGen1BattleMenu:
             return
         if self.phase == "text":
             if button in {"A", "B"}:
+                self.my_loaded = True
                 self._open_action_menu(cursor=0, column="left")
             return
         if self.phase == "action":
@@ -201,7 +219,7 @@ class FakeGen1BattleMenu:
         if self.phase == "moves":
             self._press_moves(button)
             return
-        if self.phase == "anim" and button == "A":
+        if self.phase in {"anim", "struggle_anim"} and button == "A":
             self.phase = "done"
             self.ram[W_IS_IN_BATTLE] = 0
 
@@ -224,7 +242,21 @@ class FakeGen1BattleMenu:
             elif raw == 2:
                 selected = 1
             if selected == 0:
-                if self.open_delay_polls:
+                self.fight_confirms += 1
+                if self._all_pp_zero():
+                    # pret AnyMoveToSelect: Struggle, MoveSelectionMenu returns.
+                    self.ram[W_PLAYER_SELECTED_MOVE] = STRUGGLE
+                    self.ram[W_PLAYER_MOVE_NUM] = STRUGGLE
+                    self.selected_move_id = STRUGGLE
+                    self.enemy_hp = max(0, self.enemy_hp - 2)
+                    self.ram[W_TOP_MENU_ITEM_Y] = 0
+                    self.ram[W_MAX_MENU_ITEM] = 0
+                    if self.struggle_menu_return_polls:
+                        self.phase = "struggle_anim"
+                        self._struggle_return = self.struggle_menu_return_polls
+                    else:
+                        self.phase = "anim"
+                elif self.open_delay_polls:
                     self._pending_open = self.open_delay_polls
                     self.phase = "opening"
                 else:
@@ -265,9 +297,13 @@ class FakeGen1BattleMenu:
             self.ram[W_PLAYER_SELECTED_MOVE] = move_id
             self.ram[W_PLAYER_MOVE_NUM] = move_id
             self.selected_move_id = move_id
-            if self.pp[index] > 0:
-                self.pp[index] -= 1
-                self._write_moves()
+            if self.pp[index] <= 0:
+                # pret SelectMenuItem .noPP: keep the highlighted id/slot and
+                # reopen MoveSelectionMenu instead of committing the turn.
+                self._open_move_menu()
+                return
+            self.pp[index] -= 1
+            self._write_moves()
             if move_id == TACKLE:
                 self.enemy_hp = max(0, self.enemy_hp - 4)
             self.phase = "anim"
@@ -401,3 +437,46 @@ def test_battle_move_reports_actual_move_from_wram() -> None:
     assert result["selected_move_id"] == TACKLE
     assert result["selected_move"] == "Tackle"
     assert result["selected_slot"] == 1
+
+
+def test_battle_move_advances_intro_before_active_mon_loads() -> None:
+    """wIsInBattle is set before wBattleMon; battle_move must still send input."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(remembered_index=0, start="intro")
+    assert "my" not in (game.state()["status"]["battle"] or {})
+    result = _run_battle_move(agent, game, 1)
+    assert game.my_loaded
+    assert game.selected_name == "Tackle"
+    assert result.get("selected_move") == "Tackle"
+    assert "error" not in result
+
+
+def test_battle_move_zero_pp_is_not_reported_as_used() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(remembered_index=0, start="action", pp=(0, 30))
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("error")
+    assert "PP" in result["error"]
+    assert game.fight_confirms == 1
+    assert game.phase != "anim"
+    assert game.pp[0] == 0
+    assert game.enemy_hp == 12
+
+
+def test_battle_move_reports_automatic_struggle() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(
+        remembered_index=1,
+        start="action",
+        pp=(0, 0),
+        struggle_menu_return_polls=4,
+    )
+    result = _run_battle_move(agent, game, 1)
+    assert game.selected_move_id == STRUGGLE
+    assert result.get("selected_move") == "Struggle"
+    assert result.get("selected_move_id") == STRUGGLE
+    assert result.get("selected_slot") is None
+    assert result.get("struggle") is True
+    assert "error" not in result
+    # One FIGHT confirm: a timeout retry must not start a second Struggle turn.
+    assert game.fight_confirms == 1
