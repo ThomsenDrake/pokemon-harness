@@ -3,6 +3,8 @@
 ## 2026-12-24
 
 ### Fixed
+- `harness/examples/gym_agent.py` — CONNECTIONS now tags each outdoor edge `reachable` or `not reachable from here`. A connection is reachable when any walkable tile on that map edge is in the same flood fill EXITS uses (collision, learned walls, ledge hops, tile-pair edges, warp avoidance). Split maps such as Route 4's west pocket no longer list an unreachable far edge as if it could be walked. Goal and milestone text are unchanged.
+- `tests/test_exit_reachability.py` — split-map connections, an open map with both edges reachable, a fully blocked edge, and the existing map-edge listing checks.
 - `harness/examples/gym_agent.py` — EXITS now labels a warp the agent has used as `used, leads to <map> (x,y)` instead of `leads to <map> (x,y), been there`. The old wording treated a recorded landing as proof the destination was covered. Unused warps still say `not taken yet`; reachable / not-reachable-from-here tags are unchanged.
 - `harness/examples/gym_agent.py` — VISITED MAPS lists maps the agent has entered, without claiming they are already explored or telling the agent not to backtrack. `_world` records map visits, not seen tiles.
 - `tests/test_warp_memory.py`, `tests/test_gym_agent.py` — assert the new EXITS and VISITED MAPS strings.
