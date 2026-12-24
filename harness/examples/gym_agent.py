@@ -89,6 +89,7 @@ def _stop_after_badge_enabled() -> bool:
 MOVE_SETTLE_FRAMES = 24
 MAX_NOTES_CHARS = 1200
 MAX_WALLS_PER_MAP = 200
+MAX_UNEXPLORED_EDGES = 8
 # After a map-id change, fade/walk-out can still hold the pre-warp tile.
 WARP_SETTLE_POLL_FRAMES = 8
 MAX_WARP_SETTLE_POLLS = 24
@@ -448,6 +449,49 @@ def reachable_tiles(
     return seen
 
 
+def unexplored_edges(
+    reachable: set[tuple[int, int]],
+    visited: set[tuple[int, int]],
+    start: tuple[int, int],
+    walls: set[str],
+    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    bounds: tuple[int, int] | None = None,
+    pad: int = 8,
+    cap: int = MAX_UNEXPLORED_EDGES,
+    avoid: frozenset[tuple[int, int]] = frozenset(),
+) -> list[tuple[int, int]]:
+    """Reachable unvisited tiles one walk-step from a visited reachable tile.
+
+    Neighbours use the same walk grid as `reachable_tiles` (walls, hops, bounds).
+    Warp tiles in `avoid` can be destinations, but they are not expanded unless
+    the player is standing on one — matching the flood fill. Results are nearest
+    to `start` first, then capped. Tiles outside `reachable` are omitted, so a
+    disconnected pocket is not listed.
+    """
+    hop_map = hops or {}
+    box = _search_box(start, (), bounds, pad)
+    found: set[tuple[int, int]] = set()
+    for vx, vy in visited:
+        if (vx, vy) not in reachable:
+            continue
+        if (vx, vy) != start and (vx, vy) in avoid:
+            continue
+        for _direction, nx, ny in _walk_steps(vx, vy, walls, hop_map, box):
+            if (nx, ny) in reachable and (nx, ny) not in visited:
+                found.add((nx, ny))
+    ordered = sorted(
+        found,
+        key=lambda tile: (
+            abs(tile[0] - start[0]) + abs(tile[1] - start[1]),
+            tile[1],
+            tile[0],
+        ),
+    )
+    if cap < 0:
+        return ordered
+    return ordered[:cap]
+
+
 def astar(
     start: tuple[int, int],
     target: tuple[int, int],
@@ -577,6 +621,9 @@ class GymAgent(PokemonAgent):
         # Warp tiles the player actually used: "src_map,src_x,src_y" -> dest.
         # Reverse links are not inferred; only observed transitions are stored.
         self._warps: dict[str, dict[str, Any]] = {}
+        # Tiles the player has stood on, per map. Unique coords only, so the
+        # record saturates at the walkable tiles actually visited.
+        self._tiles: dict[int, set[tuple[int, int]]] = {}
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -644,6 +691,7 @@ class GymAgent(PokemonAgent):
                 "walls": {str(k): sorted(v) for k, v in self._walls.items()},
                 "world": {str(k): v for k, v in self._world.items()},
                 "warps": {k: dict(v) for k, v in sorted(self._warps.items())},
+                "tiles": self._encode_tiles(self._tiles),
                 "meta": self._meta.serialize(),
             }
 
@@ -675,6 +723,7 @@ class GymAgent(PokemonAgent):
                     int(k): v for k, v in world.items() if isinstance(v, dict)
                 }
             self._warps = self._parse_warps(data.get("warps"))
+            self._tiles = self._parse_tiles(data.get("tiles"))
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
             if isinstance(data.get("history"), list):
@@ -798,6 +847,7 @@ class GymAgent(PokemonAgent):
             self._walls = {}
             self._world = {}
             self._warps = {}
+            self._tiles = {}
         self._meta.restore({})
 
     def _prepare_durable_memory(self) -> None:
@@ -1057,6 +1107,7 @@ class GymAgent(PokemonAgent):
         if self._world:
             visited = ", ".join(sorted({e.get("name", "?") for e in self._world.values()}))
             lines.append(f"VISITED MAPS: {visited}")
+        lines.extend(self._format_explored(status, x, y))
         walls = self._nearby_walls(map_id, x, y)
         if walls:
             lines.append(f"KNOWN WALLS (from failed moves): {'; '.join(walls)}")
@@ -1139,6 +1190,123 @@ class GymAgent(PokemonAgent):
         if conns:
             entry["connections"].update(conns)
         self._durable_memory_dirty = True
+
+    @staticmethod
+    def _encode_tiles(tiles: dict[int, set[tuple[int, int]]]) -> dict[str, list[list[int]]]:
+        encoded: dict[str, list[list[int]]] = {}
+        for map_id, coords in tiles.items():
+            encoded[str(map_id)] = [
+                [x, y] for x, y in sorted(coords, key=lambda tile: (tile[1], tile[0]))
+            ]
+        return encoded
+
+    @staticmethod
+    def _parse_tiles(raw: Any) -> dict[int, set[tuple[int, int]]]:
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[int, set[tuple[int, int]]] = {}
+        for key, value in raw.items():
+            try:
+                map_id = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(value, list):
+                continue
+            coords: set[tuple[int, int]] = set()
+            for item in value:
+                tile = GymAgent._parse_tile_coord(item)
+                if tile is not None:
+                    coords.add(tile)
+            if coords:
+                parsed[map_id] = coords
+        return parsed
+
+    @staticmethod
+    def _parse_tile_coord(item: Any) -> tuple[int, int] | None:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            x, y = item[0], item[1]
+            if isinstance(x, int) and isinstance(y, int) and x >= 0 and y >= 0:
+                return x, y
+            return None
+        if isinstance(item, str) and "," in item:
+            left, right = item.split(",", 1)
+            try:
+                x, y = int(left), int(right)
+            except ValueError:
+                return None
+            if x >= 0 and y >= 0:
+                return x, y
+        return None
+
+    def _record_tile_visit(self, status: dict[str, Any] | None = None) -> None:
+        """Remember the tile the player is standing on, if the position is settled."""
+        if status is None:
+            status = self._status()
+        if status.get("game_started") is False:
+            return
+        if self._warp_in_progress():
+            return
+        map_id = status.get("map_id")
+        x, y = self._position(status)
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return
+        if x < 0 or y < 0:
+            return
+        self._remember_tile(map_id, x, y)
+
+    def _remember_tile(self, map_id: int, x: int, y: int) -> None:
+        tiles = self._tiles.setdefault(map_id, set())
+        if (x, y) in tiles:
+            return
+        tiles.add((x, y))
+        self._durable_memory_dirty = True
+
+    def _used_warp_sources(self, map_id: int) -> set[tuple[int, int]]:
+        sources: set[tuple[int, int]] = set()
+        prefix = f"{map_id},"
+        for key in self._warps:
+            if not key.startswith(prefix):
+                continue
+            parts = key.split(",")
+            if len(parts) != 3:
+                continue
+            try:
+                sources.add((int(parts[1]), int(parts[2])))
+            except ValueError:
+                continue
+        return sources
+
+    def _format_explored(self, status: dict[str, Any], x: Any, y: Any) -> list[str]:
+        """Factual coverage of tiles reachable from here. No routing advice."""
+        map_id = status.get("map_id")
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return []
+        walls, hops, bounds = self._pathing_walls(status, map_id)
+        # Without live collision bounds the flood fill is an optimistic pad
+        # around the player, not the tiles that can actually be reached.
+        if bounds is None:
+            return []
+        warps = self._warp_tiles(status)
+        reachable = reachable_tiles(
+            (x, y), walls, avoid=warps, hops=hops, bounds=bounds,
+        )
+        if not reachable:
+            return []
+        visited = set(self._tiles.get(map_id, ()))
+        visited.add((x, y))
+        # A confirmed warp means the player stood on that source tile.
+        visited.update(self._used_warp_sources(map_id))
+        stood = len(visited & reachable)
+        lines = [
+            f"EXPLORED: you have stood on {stood} of {len(reachable)} tiles you can reach on this map"
+        ]
+        edges = unexplored_edges(
+            reachable, visited, (x, y), walls, hops=hops, bounds=bounds, avoid=warps,
+        )
+        if edges:
+            listed = ", ".join(f"({ex},{ey})" for ex, ey in edges)
+            lines.append(f"UNEXPLORED EDGES: {listed}")
+        return lines
 
     @staticmethod
     def _parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
@@ -1305,6 +1473,7 @@ class GymAgent(PokemonAgent):
             "y": dst_y,
             "name": dst_name,
         }
+        self._remember_tile(src_map, src_tile[0], src_tile[1])
         self._durable_memory_dirty = True
 
     def _should_wait_for_pending_warp(
@@ -1375,6 +1544,7 @@ class GymAgent(PokemonAgent):
             return False
         self._forget_wall(before_map, px, py, direction)
         self._record_taken_warp(src_status, (px, py), direction)
+        self._record_tile_visit()
         return True
 
     def _is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:
@@ -1824,37 +1994,41 @@ class GymAgent(PokemonAgent):
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         start_map = self._status().get("map_id")
         for button in buttons[:6]:
-            status_before = self._snapshot_status()
-            before_map = status_before.get("map_id")
-            before_xy = self._position(status_before)
-            facing_before = self._facing_direction()
-            learn_wall = button in _DELTA and self._overworld_movement_attempt()
-            self.press(button)
-            self.sequence([{"type": "wait", "frames": 30}])
-            after_status = self._status()
-            after_map = after_status.get("map_id")
-            direction = button if button in _DELTA else None
-            if after_map != before_map:
-                if learn_wall:
-                    self._forget_wall(before_map, before_xy[0], before_xy[1], button)
+            try:
+                status_before = self._snapshot_status()
+                before_map = status_before.get("map_id")
+                before_xy = self._position(status_before)
+                facing_before = self._facing_direction()
+                learn_wall = button in _DELTA and self._overworld_movement_attempt()
+                self.press(button)
+                self.sequence([{"type": "wait", "frames": 30}])
+                after_status = self._status()
+                after_map = after_status.get("map_id")
+                direction = button if button in _DELTA else None
+                if after_map != before_map:
+                    if learn_wall:
+                        self._forget_wall(before_map, before_xy[0], before_xy[1], button)
+                    self._record_taken_warp(status_before, before_xy, direction)
+                    continue
                 self._record_taken_warp(status_before, before_xy, direction)
-                continue
-            self._record_taken_warp(status_before, before_xy, direction)
-            if self._status().get("map_id") != before_map:
-                if learn_wall:
+                if self._status().get("map_id") != before_map:
+                    if learn_wall:
+                        self._forget_wall(before_map, before_xy[0], before_xy[1], button)
+                    continue
+                if not learn_wall:
+                    continue
+                after_xy = self._position(after_status)
+                if after_xy != before_xy:
                     self._forget_wall(before_map, before_xy[0], before_xy[1], button)
-                continue
-            if not learn_wall:
-                continue
-            after_xy = self._position(after_status)
-            if after_xy != before_xy:
-                self._forget_wall(before_map, before_xy[0], before_xy[1], button)
-                continue
-            # A first press that only turns the player is not a wall. Record the
-            # edge only when the player was already facing that direction.
-            if facing_before == button:
-                self._record_wall(before_map, before_xy[0], before_xy[1], button)
+                    continue
+                # A first press that only turns the player is not a wall. Record the
+                # edge only when the player was already facing that direction.
+                if facing_before == button:
+                    self._record_wall(before_map, before_xy[0], before_xy[1], button)
+            finally:
+                self._record_tile_visit()
         after = self._status()
+        self._record_tile_visit(after)
         x, y = self._position(after)
         return {
             "pressed": buttons[:6],
@@ -3218,6 +3392,7 @@ class GymAgent(PokemonAgent):
                 self._durable_memory_dirty = True
         status = self._status()
         self._update_world(status)
+        self._record_tile_visit(status)
         observation = self._observation_text(status, steer=steer)
         if self._circuit_breaker(status):
             # Context was wiped — rebuild the observation with the fresh notes.
