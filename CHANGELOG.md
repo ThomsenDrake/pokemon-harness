@@ -2,6 +2,10 @@
 
 ## 2026-12-24
 
+### Fixed
+- `harness/examples/gym_agent.py` — cross-turn history now records one live snapshot after the action. The brief previously paired the pre-warp map name with post-warp coordinates (`Viridian Pokecenter (23,26)`), and the action line dropped the tool result, so the next turn could not see that the map had changed. `press` now reports `entered_new_map` like `move`/`goto`.
+- `tests/test_gym_agent.py` — recorded Pokécenter exit-mat warp: brief stays on Viridian City, `press(DOWN)` reports the map change, and history keeps the live map plus `map changed`.
+
 ### Added
 - `harness/durable_memory.py`, `harness/examples/gym_agent.py` — Gym Agent notes, known walls, visited maps, milestones, and the current goal persist to a save-keyed JSON file across harness restarts. Default path is `<POKEMON_SAV_PATH>.memory.json`, or `states/shared/agent-memory.json` when no battery save is set; `POKEMON_AGENT_MEMORY_PATH` overrides it. Writes are atomic and happen on change (and at least every 30s while dirty). Load waits until WRAM identity is readable, then ignores the file when player name, trainer ID, ROM stem, or play time show it belongs to a different or later save. The file stores game memory only — no conversation history and no environment secrets.
 - `env/gamestate.py` — Gen 1 `wEventFlags` story bits (starter, Oak's Parcel received/delivered, Pokédex, gym leaders) and `wNumBagItems`/`wBagItems` key items, using pret labels. pokeblue.sym: `wEventFlags` `d747`, `wNumBagItems` `d31d`, `wBagItems` `d31e`, `wPlayerID` `d359`. Observations add compact `STORY:` and `KEY ITEMS:` lines.
