@@ -404,3 +404,59 @@ def test_delivered_parcel_and_pokedex_select_route_toward_brock() -> None:
     )
     assert pewter is not None and pewter.key == "ready-for-gym"
     assert "Brock" in pewter.goal or "level 10" in pewter.goal
+
+
+def test_brock_defeat_flag_does_not_checkpoint_boulder_before_badge_bit() -> None:
+    """EVENT_BEAT_BROCK is set during TM dialogue, before wObtainedBadges."""
+    memory: dict[int, int] = {
+        0xD35E: 54,  # Pewter Gym
+        0xD732: 0b0000_0001,
+        0xCFCB: 1,
+        0xD057: 0,
+        0xD356: 0,  # badge bit still clear
+        0xD163: 1,
+        0xD16B: 0xB0,
+        0xD16B + 2: 20,
+        0xD16B + 33: 12,
+        0xD16B + 35: 24,
+    }
+    _set_event(memory, 0x22)
+    _set_event(memory, 0x38)
+    _set_event(memory, 0x25)
+    _set_event(memory, 0x77)  # EVENT_BEAT_BROCK
+    symbols = SymbolMap(labels=dict(_STORY_RAM_LABELS))
+    during_reward = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert during_reward["badges"] == []
+    assert during_reward["story"]["gyms_beaten"] == ["Brock"]
+
+    meta, events, saved, _ = make_meta()
+    meta.restore(
+        {
+            "reached": [
+                "leave-bedroom",
+                "exit-house",
+                "get-starter",
+                "route-1",
+                "viridian-city",
+                "deliver-parcel",
+                "route-2",
+                "viridian-forest",
+                "pewter-city",
+                "ready-for-gym",
+                "pewter-gym",
+            ]
+        }
+    )
+    current = meta.current_milestone(during_reward)
+    assert current is not None and current.key == "boulder-badge"
+    meta.observe(during_reward, 0.2)
+    assert "boulder-badge" not in meta.state.reached
+    assert all("boulder-badge" not in name for name in saved)
+
+    memory[0xD356] = 0b0000_0001  # Boulder badge awarded
+    after_badge = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert after_badge["badges"] == ["Boulder"]
+    meta.observe(after_badge, 0.3)
+    assert "boulder-badge" in meta.state.reached
+    assert "ms-11-boulder-badge" in saved
+    assert any(e[0] == "milestone" and e[1]["key"] == "boulder-badge" for e in events)

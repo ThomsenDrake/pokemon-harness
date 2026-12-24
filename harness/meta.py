@@ -104,19 +104,6 @@ def _deliver_parcel_reached(status: Status, done: set[str]) -> bool:
     return "viridian-city" in done and _map_id(status) == 40
 
 
-# pret gym-beat events (already decoded into story.gyms_beaten) map onto badges.
-_GYM_BADGE: tuple[tuple[str, str], ...] = (
-    ("Brock", "Boulder"),
-    ("Misty", "Cascade"),
-    ("Lt. Surge", "Thunder"),
-    ("Erika", "Rainbow"),
-    ("Koga", "Soul"),
-    ("Sabrina", "Marsh"),
-    ("Blaine", "Volcano"),
-    ("Giovanni", "Earth"),
-)
-
-
 @dataclass(frozen=True)
 class Milestone:
     key: str
@@ -352,14 +339,8 @@ def _elite_four_beaten(status: Status) -> bool:
 
 
 def _owned_badges(status: Status) -> set[str]:
-    owned = {str(name) for name in (status.get("badges") or [])}
-    story = _story(status)
-    if story is not None:
-        gyms = {str(name) for name in (story.get("gyms_beaten") or [])}
-        for gym, badge in _GYM_BADGE:
-            if gym in gyms:
-                owned.add(badge)
-    return owned
+    """Badge bits only. Gym-defeat events fire before the badge is awarded."""
+    return {str(name) for name in (status.get("badges") or [])}
 
 
 def _keys_through(order: tuple[str, ...], last_key: str) -> set[str]:
