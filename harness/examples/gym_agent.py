@@ -142,6 +142,9 @@ BIT_FLY_WARP = 1 << 3
 BIT_DUNGEON_WARP = 1 << 4
 BIT_ESCAPE_WARP = 1 << 6
 BIT_FORCED_WARP = 1 << 2
+# pret constants/ram_constants.asm wStatusFlags7. CheckFightingMapTrainers sets
+# this when a trainer spots the player, before DisplayTextID and wIsInBattle.
+BIT_TRAINER_BATTLE = 1 << 3
 BIT_STANDING_ON_DOOR = 1 << 0
 BIT_EXITING_DOOR = 1 << 1
 BIT_FONT_LOADED = 1 << 0
@@ -1098,6 +1101,7 @@ class GymAgent(PokemonAgent):
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
             self._record_wall(before_map, px, py, direction)
             return False
+        self._forget_wall(before_map, px, py, direction)
         return True
 
     def _is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:
@@ -1303,23 +1307,67 @@ class GymAgent(PokemonAgent):
                 return True
         return False
 
+    def _text_box_holds_control(self) -> bool:
+        """True when Gen 1 wFontLoaded / hWY show a text box or menu.
+
+        Same labels press() already uses before learning a wall. Missing labels
+        are not treated as a text box, so Fire Red move/goto can still record.
+        """
+        pokemon = self.state().get("pokemon") or {}
+        font_loaded = pokemon.get("font_loaded")
+        window_y = pokemon.get("window_y")
+        if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
+            return True
+        return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
+
+    def _script_holds_movement(self) -> bool:
+        """True when a script, trainer sight, or joypad lock owns movement.
+
+        pret CheckFightingMapTrainers writes PAD_CTRL_PAD to wJoyIgnore, then
+        DisplayEnemyTrainerTextAndStartBattle clears it before DisplayTextID
+        and before wIsInBattle. wStatusFlags7 BIT_TRAINER_BATTLE stays set for
+        that whole engage. wStatusFlags5 script bits match the in-game save gate.
+        """
+        if self._input_locked():
+            return True
+        pokemon = self.state().get("pokemon") or {}
+        flags5 = pokemon.get("status_flags5")
+        if isinstance(flags5, int) and flags5 & (
+            BIT_SCRIPTED_NPC_MOVEMENT | BIT_DISABLE_JOYPAD | BIT_SCRIPTED_MOVEMENT_STATE
+        ):
+            return True
+        flags7 = pokemon.get("status_flags7")
+        return bool(isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE)
+
     def _record_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> None:
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
-            return
-        # A failed move while the game holds the input lock (cutscene/dialog)
-        # says nothing about walls.
-        if self._input_locked():
             return
         # Battle menus also ignore overworld movement. This can happen when a wild
         # encounter interrupts goto mid-path; recording those failed directions
         # poisons A* with fake walls around grass tiles.
         if self._status().get("battle"):
             return
+        # A failed move while a text box, trainer-sight script, or input lock
+        # holds control says nothing about walls.
+        if self._script_holds_movement() or self._text_box_holds_control():
+            return
         walls = self._walls.setdefault(map_id, set())
         if len(walls) < MAX_WALLS_PER_MAP:
             walls.add(f"{x},{y},{direction}")
         self._purge_boxed_tiles(walls, x, y)
         self._durable_memory_dirty = True
+
+    def _forget_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> None:
+        """Drop a learned edge after a later step from that tile succeeds."""
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return
+        walls = self._walls.get(map_id)
+        if not walls:
+            return
+        key = f"{x},{y},{direction}"
+        if key in walls:
+            walls.discard(key)
+            self._durable_memory_dirty = True
 
     @staticmethod
     def _purge_boxed_tiles(walls: set[str], x: int, y: int) -> None:
@@ -1336,17 +1384,14 @@ class GymAgent(PokemonAgent):
 
     def _overworld_movement_attempt(self) -> bool:
         """True only when a directional press is an overworld step, not a menu move."""
-        status = self._status()
-        if status.get("battle") or self._input_locked():
+        if self._status().get("battle") or self._script_holds_movement():
             return False
         pokemon = self.state().get("pokemon") or {}
         font_loaded = pokemon.get("font_loaded")
         window_y = pokemon.get("window_y")
         if not isinstance(font_loaded, int) or not isinstance(window_y, int):
             return False
-        if font_loaded & BIT_FONT_LOADED:
-            return False
-        return window_y == WINDOW_HIDDEN_Y
+        return not self._text_box_holds_control()
 
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         before_map = self._status().get("map_id")
@@ -1361,6 +1406,7 @@ class GymAgent(PokemonAgent):
             after_xy = self._position(self._status())
             after_map = self._status().get("map_id")
             if after_xy != before_xy or after_map != before_map:
+                self._forget_wall(before_map, before_xy[0], before_xy[1], button)
                 continue
             # A first press that only turns the player is not a wall. Record the
             # edge only when the player was already facing that direction.

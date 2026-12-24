@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import patch
 
-from harness.examples.gym_agent import GymAgent, astar
+from harness.examples.gym_agent import BIT_TRAINER_BATTLE, GymAgent, astar
 from tests.test_gym_agent import make_agent
 
 
@@ -31,6 +31,9 @@ class GridGame:
         self.facing = 0x0C  # SPRITE_FACING_RIGHT
         self.font_loaded = 0
         self.window_y = 0x90
+        self.joy_ignore = 0
+        self.status_flags5 = 0
+        self.status_flags7 = 0
         self.blocked = set(blocked or ())
         self.ledges = dict(ledges or {})
         self.npcs = set(npcs or ())
@@ -77,8 +80,9 @@ class GridGame:
             "pokemon": {
                 "x": self.x,
                 "y": self.y,
-                "joy_ignore": 0,
-                "status_flags5": 0,
+                "joy_ignore": self.joy_ignore,
+                "status_flags5": self.status_flags5,
+                "status_flags7": self.status_flags7,
                 "walk_counter": 0,
                 "direction": 0,
                 "facing": self.facing,
@@ -102,6 +106,8 @@ class GridGame:
             return
         self.attempts += 1
         self.facing = {"DOWN": 0x00, "UP": 0x04, "LEFT": 0x08, "RIGHT": 0x0C}[button]
+        if self._movement_ignored():
+            return
         dx, dy = _DELTA[button]
         nx, ny = self.x + dx, self.y + dy
         hop_dir = self.ledges.get((nx, ny))
@@ -117,6 +123,15 @@ class GridGame:
             return
         self.failed_attempts += 1
         self.failed_from.append((self.x, self.y, button))
+
+    def _movement_ignored(self) -> bool:
+        # Gen 1 ignores directional input while a text box, joypad lock, or
+        # trainer-sight script owns the player. Position stays put.
+        if self.joy_ignore or self.font_loaded or self.window_y != 0x90:
+            return True
+        if self.status_flags7 & BIT_TRAINER_BATTLE:
+            return True
+        return False
 
     def sequence(self, steps: list[dict[str, Any]]) -> dict[str, Any]:
         for step in steps:
@@ -137,6 +152,13 @@ def _run_press(agent: GymAgent, game: GridGame, buttons: list[str]) -> dict[str,
          patch.object(agent, "press", side_effect=game.press), \
          patch.object(agent, "sequence", side_effect=game.sequence):
         return agent._tool_press(buttons)
+
+
+def _run_move(agent: GymAgent, game: GridGame, direction: str, steps: int = 1) -> dict[str, Any]:
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence):
+        return agent._tool_move(direction, steps)
 
 
 def _ledge_map(start: tuple[int, int]) -> GridGame:
@@ -308,3 +330,47 @@ def test_existing_goto_still_walks_an_open_path() -> None:
     assert result["position"]["y"] == 1
     assert game.failed_attempts == 0
     assert game.attempts <= 6
+
+
+def test_failed_step_during_dialogue_records_no_wall() -> None:
+    # Trainer text after the walk-up: pret clears wJoyIgnore, DisplayTextID is
+    # up, and wIsInBattle is still 0. A failed move must not become a wall.
+    agent = make_agent()
+    game = GridGame(5, 5, start=(1, 2))
+    game.font_loaded = 1
+    game.window_y = 0x70
+    game.status_flags7 = BIT_TRAINER_BATTLE
+    result = _run_move(agent, game, "RIGHT")
+    assert result["moved"] is False
+    assert (game.x, game.y) == (1, 2)
+    assert agent._walls == {}
+
+
+def test_failed_step_during_trainer_script_records_no_wall() -> None:
+    agent = make_agent()
+    game = GridGame(5, 5, start=(1, 2))
+    game.status_flags7 = BIT_TRAINER_BATTLE
+    result = _run_move(agent, game, "UP")
+    assert result["moved"] is False
+    assert (game.x, game.y) == (1, 2)
+    assert agent._walls == {}
+
+
+def test_successful_step_removes_matching_learned_wall() -> None:
+    agent = make_agent()
+    agent._walls[_MAP_ID] = {"1,2,RIGHT", "1,2,UP"}
+    game = GridGame(5, 5, start=(1, 2))
+    result = _run_move(agent, game, "RIGHT")
+    assert result["moved"] is True
+    assert (game.x, game.y) == (2, 2)
+    assert "1,2,RIGHT" not in agent._walls.get(_MAP_ID, set())
+    assert "1,2,UP" in agent._walls.get(_MAP_ID, set())
+
+
+def test_blocked_overworld_step_still_records_wall() -> None:
+    agent = make_agent()
+    game = GridGame(5, 5, start=(1, 2), blocked={(2, 2)})
+    result = _run_move(agent, game, "RIGHT")
+    assert result["moved"] is False
+    assert (game.x, game.y) == (1, 2)
+    assert "1,2,RIGHT" in agent._walls.get(_MAP_ID, set())
