@@ -94,6 +94,49 @@ def test_map_edge_exits_and_connections_stay_listed() -> None:
     assert "CONNECTIONS: north -> Route 4" in sealed
 
 
+def test_without_collision_bounds_matches_goto_target_box() -> None:
+    """A distant second exit must not widen the no-collision search past goto."""
+    agent = make_agent()
+    # Fire Red has exits but no live collision grid. Learned walls seal UP
+    # along y=4 for x=0..11, so (3,3) is only reachable by detouring to x=12.
+    walls = {f"{x},4,UP" for x in range(12)}
+    agent._walls[1] = set(walls)
+    exits = [
+        {"x": 3, "y": 3, "to": "Digletts Cave"},
+        {"x": 82, "y": 71, "to": "Digletts Cave"},
+    ]
+    state = {
+        "rom": {"filename": "pokefirered.gba"},
+        "pokemon": {"x": 3, "y": 4, "joy_ignore": 0, "status_flags5": 0},
+        "status": {
+            "game_started": True,
+            "battle": None,
+            "map_id": 1,
+            "map_name": "Digletts Cave",
+            "party": [],
+            "badges": [],
+            "money": 0,
+            "exits": exits,
+            "connections": {},
+        },
+    }
+    with patch.object(agent, "state", return_value=state):
+        text = agent._observation_text(state["status"])
+        goto_near = agent._tool_goto(3, 3)
+    exits_line = next(line for line in text.splitlines() if line.startswith("EXITS on this map:"))
+    assert "(3,3) -> Digletts Cave not reachable from here" in exits_line
+    assert goto_near.get("no_path") is True
+    # The far exit is outside this check; it must not change the near exit's box.
+    union = reachable_tiles(
+        (3, 4), walls, avoid=frozenset({(3, 3), (82, 71)}), extra_points=[(3, 3), (82, 71)]
+    )
+    goto_box = reachable_tiles(
+        (3, 4), walls, avoid=frozenset({(3, 3), (82, 71)}), extra_points=[(3, 3)]
+    )
+    assert (3, 3) in union
+    assert (3, 3) not in goto_box
+
+
 def test_reachable_tiles_agrees_with_astar_including_warps_and_ledges() -> None:
     walls = {"2,1,RIGHT", "2,2,RIGHT"}
     warps = frozenset({(1, 1), (3, 1)})

@@ -1373,23 +1373,44 @@ class GymAgent(PokemonAgent):
     ) -> list[str]:
         """Keep listed exit order; append whether goto can reach each tile from here."""
         reachable: set[tuple[int, int]] | None = None
+        unbounded_reach: dict[tuple[int, int], bool] | None = None
         if isinstance(x, int) and isinstance(y, int):
             walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
+            warps = self._warp_tiles(status)
             points = [
                 (e["x"], e["y"])
                 for e in exits
                 if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
             ]
-            reachable = reachable_tiles(
-                (x, y), walls, avoid=self._warp_tiles(status), hops=hops, bounds=bounds,
-                extra_points=points,
-            )
+            if bounds is not None:
+                # Shared map bounds: one flood fill covers every exit.
+                reachable = reachable_tiles(
+                    (x, y), walls, avoid=warps, hops=hops, bounds=bounds,
+                    extra_points=points,
+                )
+            else:
+                # Without collision, goto pads a box around start and that one
+                # target. A union box over every exit would admit detours goto
+                # still rejects, so each displayed exit uses goto's own box.
+                unbounded_reach = {}
+                for exit_tile in exits[:10]:
+                    ex, ey = exit_tile.get("x"), exit_tile.get("y")
+                    if isinstance(ex, int) and isinstance(ey, int):
+                        unbounded_reach[(ex, ey)] = (ex, ey) in reachable_tiles(
+                            (x, y), walls, avoid=warps, hops=hops, bounds=None,
+                            extra_points=((ex, ey),),
+                        )
         parts: list[str] = []
         for exit_tile in exits[:10]:
             item = f"({exit_tile['x']},{exit_tile['y']}) -> {exit_tile['to']}"
             ex, ey = exit_tile.get("x"), exit_tile.get("y")
-            if reachable is not None and isinstance(ex, int) and isinstance(ey, int):
-                item += " reachable" if (ex, ey) in reachable else " not reachable from here"
+            if isinstance(ex, int) and isinstance(ey, int):
+                if reachable is not None:
+                    item += " reachable" if (ex, ey) in reachable else " not reachable from here"
+                elif unbounded_reach is not None:
+                    item += (
+                        " reachable" if unbounded_reach.get((ex, ey)) else " not reachable from here"
+                    )
             parts.append(item)
         return parts
 
