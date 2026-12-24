@@ -94,19 +94,23 @@ BADGE_NAMES = (
 
 # pret pokered: PrepareTitleScreen zeros wStatusFlags6. SpecialEnterMap sets
 # BIT_GAME_TIMER_COUNTING (bit 0) after New Game (once Oak's speech finishes)
-# and after Continue. Boot/title leave wCurMap at 0, which MAP_NAMES reads as
-# Pallet Town, so map id alone cannot tell pre-game from the overworld.
+# and after Continue. SoftReset falls through Init, which clears WRAM, then
+# jumps to PrepareTitleScreen. Boot/title leave wCurMap at 0, which MAP_NAMES
+# reads as Pallet Town, so map id alone cannot tell pre-game from the overworld.
 # pokeblue.sym: 00:d732 wStatusFlags6.
 #
-# The timer bit is also saved in cartridge RAM. MainMenu loads that save before
-# Continue is chosen, which restores the bit while the player is still on the
-# menu. LoadMapData sets wUpdateSpritesEnabled to 1 only after EnterMap; title,
-# menus, and Oak's speech leave it disabled. Battles also disable sprites, so
-# wIsInBattle keeps a fight from looking pre-game.
-# pokeblue.sym: 00:cfcb wUpdateSpritesEnabled, 00:d057 wIsInBattle.
+# The timer bit is also saved in cartridge RAM. MainMenu's TryLoadSaveFile
+# restores it before Continue is chosen, and B from that menu jumps to
+# DisplayTitleScreen without clearing the flags. LoadMainData sets
+# BIT_NO_PREVIOUS_MAP (wCurMapTileset bit 7) until LoadMapHeader runs on
+# EnterMap, so that bit distinguishes a restored save on the menu/title from
+# an overworld session. wUpdateSpritesEnabled is a sprite-update gate, not a
+# session flag: BattleTransition and AnimateHealingMachine write $ff during
+# trainer wipes and Pokecenter heals while the timer bit stays set.
+# pokeblue.sym: 00:d367 wCurMapTileset.
 BIT_GAME_TIMER_COUNTING = 0
+BIT_NO_PREVIOUS_MAP = 7  # pret constants/ram_constants.asm wCurMapTileset
 BIT_BEAT_ELITE_4 = 0  # pret wElite4Flags, set when the Hall of Fame saves
-SPRITES_ENABLED = 1
 PREGAME_LOCATION = "title screen"
 HALL_OF_FAME_MAP = 118
 
@@ -360,13 +364,11 @@ def _game_session_started(symbols: SymbolMap, read_byte: ReadByte) -> bool | Non
         return None
     if not (read_byte(flags_addr) & (1 << BIT_GAME_TIMER_COUNTING)):
         return False
-    sprites_addr = symbols.address("wUpdateSpritesEnabled")
-    battle_addr = symbols.address("wIsInBattle")
-    if sprites_addr is None and battle_addr is None:
-        return True
-    sprites_on = sprites_addr is not None and read_byte(sprites_addr) == SPRITES_ENABLED
-    in_battle = battle_addr is not None and read_byte(battle_addr) != 0
-    return sprites_on or in_battle
+    # SRAM restore sets this until EnterMap; in-game wipes/heals leave it clear.
+    tileset_addr = symbols.address("wCurMapTileset")
+    if tileset_addr is not None and (read_byte(tileset_addr) & (1 << BIT_NO_PREVIOUS_MAP)):
+        return False
+    return True
 
 
 def _read_party(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, Any]]:
