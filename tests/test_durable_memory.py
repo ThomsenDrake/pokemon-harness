@@ -334,6 +334,64 @@ def test_durable_restore_creates_run_local_rollback_checkpoint(
     assert restarted._notes == "Viridian Center is the rollback point"
 
 
+def test_play_rejoin_keeps_live_notes_ahead_of_cartridge_save(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    agent = make_agent()
+    agent._notes = "notes from the 2:10 cartridge save"
+    agent._durable_memory_applied = True
+    saved_state = _ingame_state(play_time="2:10")
+    with patch.object(agent, "state", return_value=saved_state):
+        agent._commit_durable_memory(saved_state["status"])
+
+    agent._notes = "route note recorded after the save"
+    live_state = _ingame_state(play_time="2:11")
+    with patch.object(agent, "state", return_value=live_state):
+        agent._persist_durable_memory(force=True)
+        agent._prepare_durable_memory()
+
+    assert agent._durable_memory_applied is True
+    assert agent._durable_memory_pending is None
+    assert agent._notes == "route note recorded after the save"
+    committed = load_memory_file(path)
+    assert committed is not None
+    assert committed["notes"] == "notes from the 2:10 cartridge save"
+
+
+def test_rom_switch_clears_previous_game_notes_when_new_file_is_missing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    sav = tmp_path / "pokeblue.sav"
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    monkeypatch.delenv("POKEMON_AGENT_MEMORY_PATH", raising=False)
+    monkeypatch.setattr("harness.durable_memory.STATES_DIR", tmp_path / "states")
+    agent = make_agent()
+    agent._notes = "Blue Viridian notes"
+    agent._walls = {1: {"4,5,UP"}}
+    agent._world = {1: {"name": "Viridian City"}}
+    agent._meta.restore({"reached": ["viridian-city"]})
+    agent._durable_owner_rom = "pokeblue"
+    agent._durable_owner_name = "BLUE"
+    agent._durable_owner_id = 42
+    agent._durable_live_play_minutes = 190
+    agent._history = [{"role": "user", "content": "Blue turn"}]
+    red_title = {
+        "rom": {"filename": "pokered.gb"},
+        "status": {"game_started": False, "player_name": "NINTEN"},
+    }
+    with patch.object(agent, "state", return_value=red_title):
+        agent._prepare_durable_memory()
+
+    assert agent._notes == ""
+    assert agent._walls == {}
+    assert agent._world == {}
+    assert agent._meta.state.reached == []
+    assert agent._history == []
+    assert agent._durable_memory_pending is None
+
+
 def test_history_from_payload_does_not_restore_conversation() -> None:
     restored = history_from_payload(
         {"notes": "n", "walls": {}, "world": {}, "meta": {}, "history": [{"role": "user"}]}

@@ -44,6 +44,7 @@ from harness.durable_memory import (
     memory_mismatch_reason,
     memory_path_from_env,
     play_time_minutes,
+    rom_stem,
 )
 from harness.llm import (
     LLMCallError,
@@ -536,6 +537,12 @@ class GymAgent(PokemonAgent):
         self._durable_anchor_play_time: str | None = None
         self._durable_anchor_play_minutes: int | None = None
         self._durable_boot_committed = False
+        # In-process owner of notes/walls/world. Used to keep live memory when
+        # Play rejoins the same emulator session, and to drop it on a ROM switch.
+        self._durable_owner_rom: str | None = None
+        self._durable_owner_name: str | None = None
+        self._durable_owner_id: int | None = None
+        self._durable_live_play_minutes: int | None = None
         # Resume/load_state sidecars already restored checkpoint memory.
         self._checkpoint_sidecar_applied = False
 
@@ -625,6 +632,61 @@ class GymAgent(PokemonAgent):
             self._durable_anchor_play_time = play_time
             self._durable_anchor_play_minutes = play_time_minutes(play_time)
 
+    def _remember_durable_owner(
+        self,
+        status: dict[str, Any],
+        rom_filename: str | None,
+    ) -> None:
+        stem = rom_stem(rom_filename)
+        if stem:
+            self._durable_owner_rom = stem
+        name = status.get("player_name")
+        if isinstance(name, str) and name:
+            self._durable_owner_name = name
+        player_id = status.get("player_id")
+        if isinstance(player_id, int):
+            self._durable_owner_id = player_id
+        minutes = play_time_minutes(status.get("play_time"))
+        if isinstance(minutes, int):
+            self._durable_live_play_minutes = minutes
+
+    def _can_keep_live_memory(self, state: dict[str, Any]) -> bool:
+        """True when Play is rejoining the same still-running overworld session."""
+        if not self._durable_owner_rom:
+            return False
+        status = state.get("status") or {}
+        if status.get("game_started") is not True:
+            return False
+        rom = str((state.get("rom") or {}).get("filename") or "") or None
+        if rom_stem(rom) != self._durable_owner_rom:
+            return False
+        identity = identity_from_status(status, rom)
+        if not identity_ready(identity):
+            return False
+        name = identity.get("player_name")
+        if (
+            isinstance(self._durable_owner_name, str)
+            and isinstance(name, str)
+            and name
+            and name != self._durable_owner_name
+        ):
+            return False
+        player_id = identity.get("player_id")
+        if (
+            isinstance(self._durable_owner_id, int)
+            and isinstance(player_id, int)
+            and player_id != self._durable_owner_id
+        ):
+            return False
+        current_minutes = identity.get("play_minutes")
+        if (
+            isinstance(self._durable_live_play_minutes, int)
+            and isinstance(current_minutes, int)
+            and current_minutes < self._durable_live_play_minutes
+        ):
+            return False
+        return True
+
     def _ensure_resume_checkpoint(self) -> None:
         """Give blackout/stall rollback a run-local target after Continue."""
         if self._meta.state.last_checkpoint:
@@ -657,7 +719,24 @@ class GymAgent(PokemonAgent):
             # Resume/load_state already restored the checkpoint sidecar.
             self._durable_memory_applied = True
             return
-        rom = self._durable_rom_filename()
+        state: dict[str, Any] = {}
+        try:
+            state = self.state()
+        except Exception:
+            state = {}
+        if state and self._can_keep_live_memory(state):
+            # Same emulator session is still ahead of the cartridge save.
+            self._durable_memory_applied = True
+            return
+        previous_rom = self._durable_owner_rom
+        if previous_rom:
+            # Drop leftover notes from a previous game or a rewound cartridge
+            # before loading the save-keyed file. A fresh process has no owner.
+            self._clear_durable_fields()
+        rom = self._durable_rom_filename(state or None)
+        if previous_rom and rom_stem(rom) and rom_stem(rom) != previous_rom:
+            with self._lock:
+                self._history = []
         path = self._committed_memory_path(rom)
         loaded = load_memory_file(path)
         if loaded is None:
@@ -691,6 +770,7 @@ class GymAgent(PokemonAgent):
             self._durable_memory_pending = None
             self._durable_memory_applied = True
             self._set_durable_anchor(status)
+            self._remember_durable_owner(status, rom)
             self._emit_safe(
                 "warning",
                 {
@@ -706,6 +786,7 @@ class GymAgent(PokemonAgent):
         self._durable_memory_applied = True
         self._durable_memory_dirty = False
         self._set_durable_anchor(status)
+        self._remember_durable_owner(status, rom)
         if status.get("game_started") is True:
             self._ensure_resume_checkpoint()
         self._emit_safe(
@@ -755,6 +836,7 @@ class GymAgent(PokemonAgent):
         identity = identity_from_status(status, rom)
         if not identity_ready(identity):
             return
+        self._remember_durable_owner(status, rom)
         if self._durable_anchor_play_time is None:
             self._set_durable_anchor(status)
         # Live writes keep the current WRAM clock. Only a verified save/Continue
