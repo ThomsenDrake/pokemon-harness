@@ -9,12 +9,20 @@ from tests.test_goto_collision import GridGame, _MAP_ID, _ledge_map, _run_goto
 from tests.test_gym_agent import make_agent
 
 
-def _observe(agent, game: GridGame, exits: list[dict[str, Any]], connections: dict[str, str] | None = None) -> str:
+def _observe(
+    agent,
+    game: GridGame,
+    exits: list[dict[str, Any]],
+    connections: dict[str, str] | None = None,
+    crossings: dict[str, list[list[int]]] | None = None,
+) -> str:
     def state() -> dict[str, Any]:
         payload = game.state()
         payload["status"]["exits"] = exits
         if connections is not None:
             payload["status"]["connections"] = connections
+        if crossings is not None:
+            payload["status"]["collision"]["crossings"] = crossings
         return payload
 
     with patch.object(agent, "state", side_effect=state):
@@ -198,6 +206,37 @@ def test_open_map_marks_both_connections_reachable() -> None:
     assert north["arrived"] is True
     east = _run_goto(make_agent(), GridGame(6, 6, start=(3, 3)), 5, 3)
     assert east["arrived"] is True
+
+
+def test_reachable_edge_with_blocked_crossing_is_not_reachable() -> None:
+    game = GridGame(6, 6, start=(3, 3))
+    text = _observe(
+        make_agent(),
+        game,
+        exits=[],
+        connections={"south": "Route 21", "north": "Route 1"},
+        crossings={
+            "south": [],
+            "north": [[x, 0] for x in range(6)],
+        },
+    )
+    assert (
+        "CONNECTIONS: south -> Route 21 (not reachable from here), north -> Route 1 (reachable)"
+        in text
+    )
+    south_edge = _run_goto(make_agent(), GridGame(6, 6, start=(3, 3)), 3, 5)
+    assert south_edge["arrived"] is True
+
+
+def test_learned_outward_walls_make_a_connection_unreachable() -> None:
+    agent = make_agent()
+    game = GridGame(6, 6, start=(3, 3))
+    open_text = _observe(agent, game, exits=[], connections={"south": "Route 21"})
+    assert "CONNECTIONS: south -> Route 21 (reachable)" in open_text
+
+    agent._walls[_MAP_ID] = {f"{x},5,DOWN" for x in range(6)}
+    sealed = _observe(agent, game, exits=[], connections={"south": "Route 21"})
+    assert "CONNECTIONS: south -> Route 21 (not reachable from here)" in sealed
 
 
 def test_connection_with_no_walkable_edge_tiles_is_not_reachable() -> None:

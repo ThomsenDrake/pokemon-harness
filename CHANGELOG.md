@@ -3,6 +3,8 @@
 ## 2026-12-24
 
 ### Fixed
+- `env/collision_gen1.py`, `harness/examples/gym_agent.py` — a CONNECTIONS edge counts as reachable only when the player can walk to a source-edge tile and the outward step is legal. The neighbor map's aligned landing tile is read from ROM map headers, connection alignments, tileset collision, and land tile-pair rules. Learned walls in the outward direction on those edge tiles also block the tag. Pallet Town south to Route 21 no longer reads reachable on foot.
+- `tests/test_collision_gen1.py`, `tests/test_exit_reachability.py` — water landings, land-pair seams, a reachable edge whose crossing is blocked, learned outward walls, plus the Route 4 split and open-map cases.
 - `harness/examples/gym_agent.py` — CONNECTIONS now tags each outdoor edge `reachable` or `not reachable from here`. A connection is reachable when any walkable tile on that map edge is in the same flood fill EXITS uses (collision, learned walls, ledge hops, tile-pair edges, warp avoidance). Split maps such as Route 4's west pocket no longer list an unreachable far edge as if it could be walked. Goal and milestone text are unchanged.
 - `tests/test_exit_reachability.py` — split-map connections, an open map with both edges reachable, a fully blocked edge, and the existing map-edge listing checks.
 - `harness/examples/gym_agent.py` — EXITS now labels a warp the agent has used as `used, leads to <map> (x,y)` instead of `leads to <map> (x,y), been there`. The old wording treated a recorded landing as proof the destination was covered. Unused warps still say `not taken yet`; reachable / not-reachable-from-here tags are unchanged.

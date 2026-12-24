@@ -374,6 +374,7 @@ def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | No
 
 
 _DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
+_CONNECTION_OUT = {"north": "UP", "south": "DOWN", "west": "LEFT", "east": "RIGHT"}
 
 
 def _search_box(
@@ -1648,18 +1649,26 @@ class GymAgent(PokemonAgent):
         return parts
 
     def _connection_edge_tiles(
-        self, status: dict[str, Any], direction: str, bounds: tuple[int, int]
+        self,
+        status: dict[str, Any],
+        direction: str,
+        bounds: tuple[int, int],
+        learned: set[str] | None = None,
     ) -> list[tuple[int, int]]:
-        """Walkable tiles on the map edge for one outdoor connection."""
+        """Walkable edge tiles whose outward step can enter the neighboring map."""
         width, height = bounds
         collision = status.get("collision")
         impassable: set[tuple[int, int]] = set()
+        crossings: dict[str, Any] | None = None
         if isinstance(collision, dict):
             impassable = {
                 (int(tile[0]), int(tile[1]))
                 for tile in (collision.get("impassable") or [])
                 if isinstance(tile, (list, tuple)) and len(tile) >= 2
             }
+            raw_crossings = collision.get("crossings")
+            if isinstance(raw_crossings, dict):
+                crossings = raw_crossings
         if direction == "north":
             coords = [(x, 0) for x in range(width)]
         elif direction == "south":
@@ -1670,7 +1679,20 @@ class GymAgent(PokemonAgent):
             coords = [(width - 1, y) for y in range(height)]
         else:
             return []
-        return [tile for tile in coords if tile not in impassable]
+        tiles = [tile for tile in coords if tile not in impassable]
+        if crossings is not None and direction in crossings:
+            allowed = {
+                (int(tile[0]), int(tile[1]))
+                for tile in (crossings.get(direction) or [])
+                if isinstance(tile, (list, tuple)) and len(tile) >= 2
+            }
+            tiles = [tile for tile in tiles if tile in allowed]
+        outward = _CONNECTION_OUT.get(direction)
+        if learned and outward:
+            tiles = [
+                tile for tile in tiles if f"{tile[0]},{tile[1]},{outward}" not in learned
+            ]
+        return tiles
 
     def _format_connections(
         self, status: dict[str, Any], x: Any, y: Any, conns: dict[str, str]
@@ -1682,9 +1704,11 @@ class GymAgent(PokemonAgent):
             walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
             if bounds is not None:
                 warps = self._warp_tiles(status)
+                map_id = status.get("map_id")
+                learned = self._walls.get(map_id, set()) if isinstance(map_id, int) else set()
                 for direction in conns:
                     edge_tiles[direction] = self._connection_edge_tiles(
-                        status, direction, bounds
+                        status, direction, bounds, learned
                     )
                 points = [tile for tiles in edge_tiles.values() for tile in tiles]
                 reachable = reachable_tiles(
