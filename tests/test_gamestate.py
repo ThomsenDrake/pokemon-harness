@@ -164,6 +164,9 @@ def test_read_game_status_pregame_hides_pallet_town_and_garbage() -> None:
     assert status["battle"] is None
     assert status["exits"] == []
     assert status["connections"] == {}
+    assert status["story"] is None
+    assert status["key_items"] == []
+    assert status["bag"] == []
 
 
 def test_read_game_status_in_game_keeps_real_location() -> None:
@@ -203,6 +206,81 @@ def test_read_game_status_champion_from_elite4_flag_or_hall_of_fame() -> None:
     memory[0xD35E] = 118  # Hall Of Fame
     status = read_game_status(symbols, lambda address: memory.get(address, 0))
     assert status["champion"] is True
+
+
+# pokeblue.sym addresses used by the recorded-RAM fixtures below.
+_STORY_LABELS = {
+    **_LABELS,
+    "wPlayerID": 0xD359,
+    "wEventFlags": 0xD747,
+    "wNumBagItems": 0xD31D,
+    "wBagItems": 0xD31E,
+    "wStatusFlags4": 0xD72E,
+}
+
+
+def _set_event(memory: dict[int, int], event_id: int) -> None:
+    address = 0xD747 + (event_id >> 3)
+    memory[address] = memory.get(address, 0) | (1 << (event_id & 7))
+
+
+def test_event_flags_and_bag_decode_from_recorded_ram() -> None:
+    """pret event bits and bag pairs from a Viridian-mart-era WRAM snapshot."""
+    memory = _build_memory()
+    memory[0xD359], memory[0xD35A] = 0x12, 0x34  # wPlayerID
+    _set_event(memory, 0x22)  # EVENT_GOT_STARTER
+    _set_event(memory, 0x39)  # EVENT_GOT_OAKS_PARCEL
+    memory[0xD31D] = 2
+    memory[0xD31E] = 0x14  # POTION
+    memory[0xD31F] = 3
+    memory[0xD320] = 0x46  # OAKS_PARCEL
+    memory[0xD321] = 1
+    memory[0xD322] = 0xFF
+
+    symbols = SymbolMap(labels=dict(_STORY_LABELS))
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+
+    assert status["player_id"] == 0x1234
+    assert status["story"] == {
+        "got_starter": True,
+        "oaks_parcel": "received",
+        "got_pokedex": False,
+        "gyms_beaten": [],
+    }
+    assert status["key_items"] == ["Oak's Parcel"]
+    assert status["bag"] == [
+        {"id": 0x14, "quantity": 3, "name": "#14", "key_item": False},
+        {"id": 0x46, "quantity": 1, "name": "Oak's Parcel", "key_item": True},
+    ]
+
+
+def test_delivered_parcel_and_pokedex_and_brock_from_event_flags() -> None:
+    memory = _build_memory()
+    _set_event(memory, 0x22)  # EVENT_GOT_STARTER
+    _set_event(memory, 0x38)  # EVENT_OAK_GOT_PARCEL
+    _set_event(memory, 0x25)  # EVENT_GOT_POKEDEX
+    _set_event(memory, 0x77)  # EVENT_BEAT_BROCK
+    memory[0xD31D] = 1
+    memory[0xD31E] = 0x09  # POKEDEX
+    memory[0xD31F] = 1
+    memory[0xD320] = 0xFF
+
+    symbols = SymbolMap(labels=dict(_STORY_LABELS))
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+
+    assert status["story"]["oaks_parcel"] == "delivered"
+    assert status["story"]["got_pokedex"] is True
+    assert status["story"]["gyms_beaten"] == ["Brock"]
+    assert status["key_items"] == ["Pokedex"]
+
+
+def test_got_starter_bit_on_status_flags4() -> None:
+    memory = _build_memory()
+    memory[0xD72E] = 1 << 3  # BIT_GOT_STARTER
+    symbols = SymbolMap(labels=dict(_STORY_LABELS))
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["story"]["got_starter"] is True
+    assert status["story"]["oaks_parcel"] == "none"
 
 
 def test_read_game_status_battle_keeps_location_with_sprites_disabled() -> None:

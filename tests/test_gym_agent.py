@@ -462,6 +462,28 @@ def test_parse_text_tool_call_takes_last_call_and_ignores_prose() -> None:
     assert parse_text_tool_call(text) == ("move", {"direction": "UP", "steps": 3})
 
 
+def test_observation_includes_story_progress_and_key_items() -> None:
+    agent = make_agent()
+    status = {
+        "map_id": 1,
+        "map_name": "Viridian City",
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "story": {
+            "got_starter": True,
+            "oaks_parcel": "received",
+            "got_pokedex": False,
+            "gyms_beaten": [],
+        },
+        "key_items": ["Oak's Parcel"],
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 29, "y": 19}}):
+        text = agent._observation_text(status)
+    assert "STORY: starter yes; parcel received; pokedex no; gyms none" in text
+    assert "KEY ITEMS: Oak's Parcel" in text
+
+
 def test_observation_includes_steer_and_visited_maps() -> None:
     agent = make_agent()
     agent._world = {0: {"name": "Pallet Town", "first_turn": 1, "visits": 1, "connections": {}}}

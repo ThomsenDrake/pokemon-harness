@@ -2,6 +2,12 @@
 
 ## 2026-12-24
 
+### Added
+- `harness/durable_memory.py`, `harness/examples/gym_agent.py` — Gym Agent notes, known walls, visited maps, milestones, and the current goal persist to a save-keyed JSON file across harness restarts. Default path is `<POKEMON_SAV_PATH>.memory.json`, or `states/shared/agent-memory.json` when no battery save is set; `POKEMON_AGENT_MEMORY_PATH` overrides it. Writes are atomic and happen on change (and at least every 30s while dirty). Load waits until WRAM identity is readable, then ignores the file when player name, trainer ID, ROM stem, or play time show it belongs to a different or later save. The file stores game memory only — no conversation history and no environment secrets.
+- `env/gamestate.py` — Gen 1 `wEventFlags` story bits (starter, Oak's Parcel received/delivered, Pokédex, gym leaders) and `wNumBagItems`/`wBagItems` key items, using pret labels. pokeblue.sym: `wEventFlags` `d747`, `wNumBagItems` `d31d`, `wBagItems` `d31e`, `wPlayerID` `d359`. Observations add compact `STORY:` and `KEY ITEMS:` lines.
+- `tests/test_durable_memory.py`, `tests/test_gamestate.py`, `tests/test_gym_agent.py` — memory round-trip across a simulated restart, mismatch guard, payload whitelist, and flag/bag decoding from recorded RAM bytes.
+- `deploy/chonk.env.example` — commented `POKEMON_AGENT_MEMORY_PATH`.
+
 ### Fixed
 - `harness/examples/gym_agent.py` — Gen 1 `battle_move(slot)` now treats the FIGHT list cursor as 1-based (`wCurrentMenuItem` = `wPlayerMoveListIndex+1`; pokeblue.sym `cc26`/`cc2e`). The old 0-based target made slot 1 press UP and wrap onto Tail Whip. The tool waits until the move list is actually open, steps UP/DOWN to the requested slot, verifies the cursor, then reports the move read back from `wPlayerSelectedMove` (`ccdc`).
 - `harness/examples/gym_agent.py` — `battle_move` waits for the live FIGHT list before checking the requested slot, so a Gen 1 battle intro (`wIsInBattle` set, `wBattleMon` still empty) still advances. A 0 PP move is rejected instead of reported as used. Automatic Struggle (`wPlayerSelectedMove` 165) is treated as a committed turn and FIGHT is not confirmed again.
