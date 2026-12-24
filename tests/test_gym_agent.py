@@ -3,10 +3,21 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from env.symbols import parse_sym_file, read_pokemon_labels
 from harness.examples.gym_agent import (
     AUTO_SAVE_HINT,
+    BIT_STANDING_ON_DOOR,
     DEFAULT_INGAME_SAVE_INTERVAL_SEC,
     SAVE_MENU_HINT,
+    START_MENU_MAX_DEX,
+    START_MENU_MAX_NO_DEX,
+    START_MENU_SAVE_DEX,
+    START_MENU_SAVE_NO_DEX,
+    START_MENU_TOP_X,
+    START_MENU_TOP_Y,
+    YES_NO_MAX_MENU_ITEM,
+    YES_NO_TOP_X,
+    YES_NO_TOP_Y,
     GymAgent,
     _cached,
     astar,
@@ -770,6 +781,7 @@ def _safe_overworld_pokemon(**overrides):
         "in_battle": 0,
         "font_loaded": 0,
         "walk_counter": 0,
+        "ignore_input_counter": 0,
         "sprites_enabled": 1,
         "status_flags3": 0,
         "status_flags4": 0,
@@ -818,6 +830,10 @@ class FakeIngameSaveGame:
         broken_start_menu: bool = False,
         sram_changes: bool = True,
         second_yes_prompt: bool = False,
+        door_lock_frames: int = 0,
+        ignored_starts: int = 0,
+        map_id: int = 12,
+        map_name: str = "Route 1",
     ) -> None:
         self.has_dex = has_dex
         self.phase = "overworld"
@@ -827,6 +843,10 @@ class FakeIngameSaveGame:
         self.broken_start_menu = broken_start_menu
         self.sram_changes = sram_changes
         self.second_yes_prompt = second_yes_prompt
+        self.door_lock_frames = door_lock_frames
+        self.ignored_starts = ignored_starts
+        self.map_id = map_id
+        self.map_name = map_name
         self.yes_prompts_seen = 0
         self.fingerprint = "before-save"
         self.presses: list[str] = []
@@ -844,6 +864,8 @@ class FakeIngameSaveGame:
         if self.phase == "overworld":
             payload = _safe_overworld_state()
             payload["status"]["badges"] = list(self.badges)
+            payload["status"]["map_id"] = self.map_id
+            payload["status"]["map_name"] = self.map_name
             payload["sram"] = {
                 "valid": self.sram_valid,
                 "checksum": 17,
@@ -853,6 +875,11 @@ class FakeIngameSaveGame:
                 payload["pokemon"]["joy_ignore"] = 0xFF
                 payload["pokemon"]["font_loaded"] = 1
                 payload["pokemon"]["window_y"] = 0x70
+            elif self.door_lock_frames > 0:
+                # WarpFound2 has already written the new map id. joy_ignore is
+                # clear in the gap before PlayerStepOutFromDoor, but START is
+                # still ignored while BIT_STANDING_ON_DOOR is set.
+                payload["pokemon"]["movement_flags"] = BIT_STANDING_ON_DOOR
             return payload
         pokemon = _safe_overworld_pokemon(
             font_loaded=1,
@@ -872,8 +899,8 @@ class FakeIngameSaveGame:
             "status": {
                 "game_started": True,
                 "battle": None,
-                "map_id": 12,
-                "map_name": "Route 1",
+                "map_id": self.map_id,
+                "map_name": self.map_name,
                 "badges": list(self.badges),
                 "party": [{"nickname": "SQUIRTLE", "level": 8, "hp": 20, "max_hp": 24}],
             },
@@ -890,9 +917,15 @@ class FakeIngameSaveGame:
             if self.dialogue and button in {"A", "B"}:
                 self.dialogue = False
                 return
-            if button == "START" and self.start_menu_opens:
-                self.phase = "start"
-            return
+            if button == "START":
+                if self.door_lock_frames > 0:
+                    return
+                if self.ignored_starts > 0:
+                    self.ignored_starts -= 1
+                    return
+                if self.start_menu_opens:
+                    self.phase = "start"
+                return
         if self.phase == "start":
             if button == "DOWN":
                 self.cursor = min(self.cursor + 1, self._max_item() - 1)
@@ -923,8 +956,13 @@ class FakeIngameSaveGame:
         if self.phase == "saved_text" and button in {"A", "B"}:
             self.phase = "overworld"
 
-    def sequence(self, _steps: list) -> None:
-        return None
+    def sequence(self, steps: list) -> None:
+        frames = 0
+        for step in steps:
+            if isinstance(step, dict) and step.get("type") == "wait":
+                frames += int(step.get("frames") or 0)
+        if frames and self.door_lock_frames > 0:
+            self.door_lock_frames = max(0, self.door_lock_frames - frames)
 
 
 def _run_save(agent: GymAgent, game: FakeIngameSaveGame) -> bool:
@@ -970,6 +1008,12 @@ def test_safe_gating_blocks_battle_text_warp_and_missing_labels() -> None:
     missing["pokemon"]["window_y"] = None
     assert agent._safe_to_ingame_save(missing) == (False, "missing_ram_labels")
 
+    door = _safe_overworld_state(movement_flags=BIT_STANDING_ON_DOOR)
+    assert agent._safe_to_ingame_save(door) == (False, "mid_warp")
+
+    ignored = _safe_overworld_state(ignore_input_counter=30)
+    assert agent._safe_to_ingame_save(ignored) == (False, "input_ignored")
+
 
 def test_start_menu_save_index_both_layouts() -> None:
     agent = make_agent()
@@ -978,6 +1022,53 @@ def test_start_menu_save_index_both_layouts() -> None:
     assert agent._start_menu_save_index(no_dex) == 3
     assert agent._start_menu_save_index(with_dex) == 4
     assert agent._start_menu_save_index(_safe_overworld_pokemon(max_menu_item=6)) is None
+
+
+def test_pret_start_menu_and_yes_no_ram_from_pokeblue_labels(tmp_path) -> None:
+    """Drive the real detector from pret DrawStartMenu / SaveTheGame_YesOrNo RAM.
+
+    pokeblue.sym addresses (bank 00):
+      wTopMenuItemY $CC24, wTopMenuItemX $CC25, wCurrentMenuItem $CC26, wMaxMenuItem $CC28
+    DrawStartMenu stores X=$0B, Y=$02, and wMaxMenuItem as the item count:
+    6 without EVENT_GOT_POKEDEX (SAVE cursor 3) and 7 with it (SAVE cursor 4).
+    SaveTheGame_YesOrNo uses hlcoord 0,7 / lb bc, 8, 1, so the YES/NO box is
+    X=$01, Y=$08, wMaxMenuItem=1, YES cursor 0.
+    """
+    assert (START_MENU_TOP_X, START_MENU_TOP_Y) == (0x0B, 0x02)
+    assert (START_MENU_MAX_NO_DEX, START_MENU_SAVE_NO_DEX) == (6, 3)
+    assert (START_MENU_MAX_DEX, START_MENU_SAVE_DEX) == (7, 4)
+    assert (YES_NO_TOP_X, YES_NO_TOP_Y, YES_NO_MAX_MENU_ITEM) == (0x01, 0x08, 1)
+
+    sym = tmp_path / "pokeblue.sym"
+    sym.write_text(
+        "\n".join(
+            [
+                "00:cc24 wTopMenuItemY",
+                "00:cc25 wTopMenuItemX",
+                "00:cc26 wCurrentMenuItem",
+                "00:cc28 wMaxMenuItem",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    symbols = parse_sym_file(sym)
+    agent = make_agent()
+
+    def labels_for(top_y: int, top_x: int, cursor: int, max_item: int) -> dict:
+        memory = {0xCC24: top_y, 0xCC25: top_x, 0xCC26: cursor, 0xCC28: max_item}
+        return read_pokemon_labels(symbols, lambda address: memory[address])
+
+    no_dex = labels_for(0x02, 0x0B, 0, 6)
+    with_dex = labels_for(0x02, 0x0B, 0, 7)
+    yes_no = labels_for(0x08, 0x01, 0, 1)
+    assert agent._start_menu_save_index(no_dex) == 3
+    assert agent._start_menu_save_index(with_dex) == 4
+    assert agent._yes_no_menu_open(yes_no) is True
+    assert agent._yes_no_menu_open(with_dex) is False
+    # Last-index values (5 / 6) are what DisplayStartMenu uses for wrap, not wMaxMenuItem.
+    assert agent._start_menu_save_index(labels_for(0x02, 0x0B, 0, 5)) is None
+    assert agent._start_menu_save_index(labels_for(0x02, 0x0B, 0, 8)) is None
 
 
 def test_ingame_save_navigates_menu_without_pokedex(monkeypatch) -> None:
@@ -1277,4 +1368,122 @@ def test_boulder_badge_continues_and_advances_objective(monkeypatch) -> None:
     assert "Cerulean" in goal
     assert "START" in game.presses
     assert game.fingerprint == "after-save"
+
+
+def test_pokecenter_entry_waits_out_door_then_saves_with_pokedex(monkeypatch) -> None:
+    """Event save on Viridian Pokecenter entry must wait out the door walk.
+
+    pret WarpFound2 writes wCurMap as soon as the warp is taken, which is when
+    goto returns. START pressed then is ignored while BIT_STANDING_ON_DOOR is
+    set. The player already has the Pokédex, so the START menu has 7 items.
+    """
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    game = FakeIngameSaveGame(
+        has_dex=True,
+        start_cursor=0,
+        door_lock_frames=60,
+        map_id=41,
+        map_name="Viridian Pokecenter",
+    )
+    agent._last_save_map_id = 12
+    agent._last_save_badges = ()
+    agent._ingame_save_clock = 100.0
+    emitted: list[dict] = []
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit", side_effect=lambda _t, payload: emitted.append(payload)), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0):
+        assert agent._autoplay_ingame_save() is True
+    assert game.door_lock_frames == 0
+    assert game.phase == "overworld"
+    assert game.fingerprint == "after-save"
+    assert game.presses[0] == "START"
+    assert game.presses.count("DOWN") >= 4
+    assert any(item.get("result") == "saved" and item.get("trigger") == "event" for item in emitted)
+
+
+def test_ingame_save_retries_when_first_start_is_ignored(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=True, start_cursor=1, ignored_starts=1)
+    assert _run_save(agent, game) is True
+    assert game.presses.count("START") >= 2
+    assert game.fingerprint == "after-save"
+    assert game.phase == "overworld"
+
+
+def test_failed_save_reports_menu_ram_and_backs_out(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=True, broken_start_menu=True)
+    emitted: list[dict] = []
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit", side_effect=lambda _t, payload: emitted.append(payload)), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        assert agent._autoplay_ingame_save() is False
+    failed = [item for item in emitted if item.get("result") == "failed"]
+    assert failed
+    assert failed[-1]["reason"] == "start_menu_not_found"
+    assert failed[-1]["top_menu_x"] == 0x0B
+    assert failed[-1]["top_menu_y"] == 0x02
+    assert failed[-1]["max_menu_item"] == 2
+    assert failed[-1]["control_restored"] is True
+    assert "B" in game.presses
+    assert game.phase == "overworld"
+
+
+def test_failed_save_retries_later_instead_of_dropping_the_event(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    game = FakeIngameSaveGame(
+        has_dex=True,
+        start_menu_opens=False,
+        map_id=41,
+        map_name="Viridian Pokecenter",
+    )
+    agent._last_save_map_id = 12
+    agent._last_save_badges = ()
+    agent._ingame_save_clock = 100.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0):
+        assert agent._autoplay_ingame_save() is False
+        assert agent._pending_event_save is True
+        game.start_menu_opens = True
+        game.presses.clear()
+        assert agent._autoplay_ingame_save() is True
+    assert game.fingerprint == "after-save"
+    assert game.phase == "overworld"
+    assert agent._pending_event_save is False
+
+
+def test_move_tool_does_not_run_ingame_save(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "30")
+    agent = make_agent()
+    game = FakeIngameSaveGame(has_dex=True, start_cursor=0)
+    agent._ingame_save_clock = 0.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "_status", side_effect=lambda: game.state()["status"]), \
+         patch.object(agent, "_run_ingame_save") as save, \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0):
+        agent._tool_move("UP", 1)
+    save.assert_not_called()
+    assert "START" not in game.presses
 

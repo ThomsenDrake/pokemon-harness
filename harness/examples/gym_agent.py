@@ -96,14 +96,21 @@ MAX_INGAME_SAVE_MENU_STEPS = 10
 MAX_INGAME_SAVE_BACKOUT_PRESSES = 12
 MAX_INGAME_SAVE_POLLS = 8
 MAX_INGAME_SAVE_FLUSH_ROUNDS = 8
-# pret DrawStartMenu: first item at (11,2). wMaxMenuItem is 6 without the
-# Pokédex and 7 with it; SAVE sits at cursor 3 or 4 respectively.
+MAX_INGAME_SAVE_READY_POLLS = 10
+MAX_INGAME_SAVE_START_PRESSES = 3
+MAX_INGAME_SAVE_FAILURES = 3
+INGAME_SAVE_READY_WAIT_FRAMES = 30
+# pret DrawStartMenu: first item at (11,2). wMaxMenuItem is the item COUNT
+# (6 without the Pokédex, 7 with it), not the last index. SAVE is cursor 3 or 4.
 START_MENU_TOP_X = 0x0B
 START_MENU_TOP_Y = 0x02
 START_MENU_MAX_NO_DEX = 6
 START_MENU_MAX_DEX = 7
 START_MENU_SAVE_NO_DEX = 3
 START_MENU_SAVE_DEX = 4
+# pret SaveTheGame_YesOrNo: hlcoord 0,7 / lb bc, 8, 1 → first item at (1,8).
+YES_NO_TOP_X = 0x01
+YES_NO_TOP_Y = 0x08
 YES_NO_MAX_MENU_ITEM = 1
 YES_MENU_ITEM = 0
 WINDOW_HIDDEN_Y = 0x90
@@ -119,6 +126,7 @@ BIT_FLY_WARP = 1 << 3
 BIT_DUNGEON_WARP = 1 << 4
 BIT_ESCAPE_WARP = 1 << 6
 BIT_FORCED_WARP = 1 << 2
+BIT_STANDING_ON_DOOR = 1 << 0
 BIT_EXITING_DOOR = 1 << 1
 BIT_FONT_LOADED = 1 << 0
 WARP_STATUS_FLAGS6 = (
@@ -141,6 +149,7 @@ INGAME_SAVE_REQUIRED_LABELS = (
     "max_menu_item",
     "top_menu_x",
     "top_menu_y",
+    "ignore_input_counter",
 )
 
 SYSTEM_PROMPT = """\
@@ -455,6 +464,7 @@ class GymAgent(PokemonAgent):
         self._last_save_map_id: int | None = None
         self._pending_event_save = False
         self._unsafe_save_logged = False
+        self._ingame_save_failures = 0
         # Softlock recovery: track how long the player has been frozen on one tile, to
         # escape the known-hard Oak's-lab rival cutscene via the post-starter checkpoint.
         self._frozen_xy: tuple[Any, Any, Any] | None = None
@@ -1307,11 +1317,14 @@ class GymAgent(PokemonAgent):
         - game_started / wUpdateSpritesEnabled: a map is entered, not the title
         - wIsInBattle: never save mid-battle
         - wJoyIgnore, wStatusFlags5 BIT_DISABLE_JOYPAD / scripted-movement bits
-        - wWalkCounter, wMovementFlags BIT_EXITING_DOOR, warp bits on
-          wStatusFlags3/6/7: not mid-step or mid-warp
+        - wWalkCounter, wIgnoreInputCounter, wMovementFlags BIT_STANDING_ON_DOOR
+          / BIT_EXITING_DOOR, warp bits on wStatusFlags3/6/7: not mid-step,
+          mid-warp, or still walking out of a door
         - wFontLoaded and hWY: no text box or menu on screen
         - wStatusFlags4 BIT_LINK_CONNECTED: SAVE is RESET in link rooms
         Missing labels fail closed so an incomplete .sym cannot open the menu.
+        WarpFound2 writes wCurMap before EnterMap and the door walk-out, so a
+        Pokecenter map-id change is not by itself a safe moment to press START.
         """
         status = state.get("status") or {}
         pokemon = state.get("pokemon") or {}
@@ -1331,6 +1344,8 @@ class GymAgent(PokemonAgent):
             return False, "scripted_movement"
         if self._label_int(pokemon, "walk_counter"):
             return False, "mid_step"
+        if self._label_int(pokemon, "ignore_input_counter"):
+            return False, "input_ignored"
         if self._label_int(pokemon, "sprites_enabled") != 1:
             return False, "sprites_disabled"
         if (self._label_int(pokemon, "font_loaded") or 0) & BIT_FONT_LOADED:
@@ -1350,7 +1365,7 @@ class GymAgent(PokemonAgent):
         if flags7 & BIT_FORCED_WARP:
             return False, "mid_warp"
         movement = self._label_int(pokemon, "movement_flags") or 0
-        if movement & BIT_EXITING_DOOR:
+        if movement & (BIT_STANDING_ON_DOOR | BIT_EXITING_DOOR):
             return False, "mid_warp"
         return True, "ok"
 
@@ -1367,11 +1382,33 @@ class GymAgent(PokemonAgent):
         return None
 
     def _yes_no_menu_open(self, pokemon: dict[str, Any]) -> bool:
-        return self._label_int(pokemon, "max_menu_item") == YES_NO_MAX_MENU_ITEM
+        return (
+            self._label_int(pokemon, "max_menu_item") == YES_NO_MAX_MENU_ITEM
+            and self._label_int(pokemon, "top_menu_x") == YES_NO_TOP_X
+            and self._label_int(pokemon, "top_menu_y") == YES_NO_TOP_Y
+        )
 
     def _overworld_has_control(self, state: dict[str, Any]) -> bool:
         safe, _ = self._safe_to_ingame_save(state)
         return safe
+
+    def _menu_ram_snapshot(self, state: dict[str, Any] | None = None) -> dict[str, int | None]:
+        pokemon = (state or self.state()).get("pokemon") or {}
+        return {
+            "top_menu_x": self._label_int(pokemon, "top_menu_x"),
+            "top_menu_y": self._label_int(pokemon, "top_menu_y"),
+            "max_menu_item": self._label_int(pokemon, "max_menu_item"),
+        }
+
+    def _wait_for_overworld_control(self) -> bool:
+        """Tick until the player is idle in the overworld, or the wait budget ends."""
+        for _ in range(MAX_INGAME_SAVE_READY_POLLS):
+            if self.should_stop():
+                return False
+            if self._overworld_has_control(self.state()):
+                return True
+            self.sequence([{"type": "wait", "frames": INGAME_SAVE_READY_WAIT_FRAMES}])
+        return self._overworld_has_control(self.state())
 
     def _press_and_wait(self, button: str, frames: int = INGAME_SAVE_MENU_SETTLE_FRAMES) -> None:
         self.press(button)
@@ -1452,9 +1489,28 @@ class GymAgent(PokemonAgent):
         self.emit("lifecycle", {"status": "ingame_save", "result": "attempt", "trigger": trigger})
         before_state = self.state()
         before_fp = self._sram_fingerprint(before_state)
+        observed = self._menu_ram_snapshot(before_state)
         try:
-            self._press_and_wait("START")
-            save_index = self._wait_for_start_menu()
+            if not self._wait_for_overworld_control():
+                observed = self._menu_ram_snapshot()
+                raise RuntimeError("overworld_not_ready")
+            save_index = None
+            for _ in range(MAX_INGAME_SAVE_START_PRESSES):
+                if self.should_stop():
+                    raise RuntimeError("stopped")
+                if not self._wait_for_overworld_control():
+                    observed = self._menu_ram_snapshot()
+                    raise RuntimeError("overworld_not_ready")
+                self._press_and_wait("START")
+                save_index = self._wait_for_start_menu()
+                # Capture menu RAM before any back-out so a miss still reports
+                # the values the detector actually saw.
+                observed = self._menu_ram_snapshot()
+                if save_index is not None:
+                    break
+                # START can land during a door walk or ignore-input window and
+                # never open the menu. Close anything that did open, then retry.
+                self._back_out_to_overworld()
             if save_index is None:
                 raise RuntimeError("start_menu_not_found")
             if not self._move_start_menu_cursor(save_index):
@@ -1480,6 +1536,8 @@ class GymAgent(PokemonAgent):
             if after_fp == before_fp or not self._sram_valid(after):
                 raise RuntimeError("sram_unchanged")
         except Exception as exc:
+            if str(exc) != "start_menu_not_found":
+                observed = self._menu_ram_snapshot()
             restored = self._back_out_to_overworld()
             result = "failed"
             self.emit(
@@ -1490,6 +1548,9 @@ class GymAgent(PokemonAgent):
                     "trigger": trigger,
                     "reason": str(exc),
                     "control_restored": restored,
+                    "top_menu_x": observed["top_menu_x"],
+                    "top_menu_y": observed["top_menu_y"],
+                    "max_menu_item": observed["max_menu_item"],
                 },
             )
             return result
@@ -1535,19 +1596,34 @@ class GymAgent(PokemonAgent):
             return False
         safe, reason = self._safe_to_ingame_save(state)
         if not safe:
-            if not self._unsafe_save_logged:
-                self.emit(
-                    "lifecycle",
-                    {"status": "ingame_save", "result": "skipped", "reason": reason},
-                )
-                self._unsafe_save_logged = True
-            return False
+            # Door warps and step tails clear within a few dozen frames. Wait
+            # here so a Pokecenter entry is not saved on the map-change frame.
+            if self._wait_for_overworld_control():
+                safe, reason = True, "ok"
+            else:
+                if not self._unsafe_save_logged:
+                    self.emit(
+                        "lifecycle",
+                        {"status": "ingame_save", "result": "skipped", "reason": reason},
+                    )
+                    self._unsafe_save_logged = True
+                return False
         self._unsafe_save_logged = False
         trigger = "event" if self._pending_event_save else "interval"
         result = self._run_ingame_save(trigger)
-        self._ingame_save_clock = time.monotonic()
-        self._pending_event_save = False
-        return result == "saved"
+        if result == "saved":
+            self._ingame_save_clock = time.monotonic()
+            self._pending_event_save = False
+            self._ingame_save_failures = 0
+            return True
+        # Keep the event/interval due so a mistimed START is retried later,
+        # but bound the retries so a stuck menu cannot START every turn.
+        self._ingame_save_failures += 1
+        if self._ingame_save_failures >= MAX_INGAME_SAVE_FAILURES:
+            self._ingame_save_clock = time.monotonic()
+            self._pending_event_save = False
+            self._ingame_save_failures = 0
+        return False
 
     def _flush_ingame_save_before_exit(self) -> None:
         """Finish a pending badge/center save after the last model turn.
