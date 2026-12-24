@@ -73,7 +73,7 @@ Real-ROM overlay proof: `uv run python scripts/stream_compose_rom_proof.py` (nee
 
 ## Overlay status JSON
 
-When `POKEMON_STREAM_STATUS_PATH` is set, the gym agent writes a small JSON file each turn (location, badges, party HP with optional level, last action, reasoning snippet). Writes use a temp file, `fsync`, and `rename` so readers never see a partial document. The writer allowlists those fields and redacts path-like, URL-like, host, and key-like text. LLM failures write `chonk is thinking...` instead of the error body.
+When `POKEMON_STREAM_STATUS_PATH` is set, the gym agent writes a small JSON file each turn (location, current goal label, badges, party HP with optional level, last action, reasoning snippet). Writes use a temp file, `fsync`, and `rename` so readers never see a partial document. The writer allowlists those fields and redacts path-like, URL-like, host, and key-like text. LLM failures write `chonk is thinking...` instead of the error body.
 
 Schema:
 
@@ -81,6 +81,7 @@ Schema:
 {
   "location": "Pallet Town",
   "map_id": 0,
+  "goal": "Reach Viridian City",
   "badges": ["Boulder"],
   "party_hp": [{"name": "Sparky", "hp": 18, "max_hp": 20, "level": 5}],
   "action": "walk north",

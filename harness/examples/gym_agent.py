@@ -2015,9 +2015,16 @@ class GymAgent(PokemonAgent):
                 "reasoning": reasoning
                 if reasoning is not None
                 else (getattr(response, "reasoning", None) if response else None),
+                "goal": self._overlay_goal(status),
                 "model": getattr(response, "model", None) if response else self._meta.model(),
             },
         )
+
+    def _overlay_goal(self, status: dict[str, Any]) -> str:
+        milestone = self._meta.current_milestone(status)
+        if milestone is None:
+            return "Champion"
+        return milestone.label
 
     def _observation_brief(self, status: dict[str, Any]) -> str:
         state = self.state()

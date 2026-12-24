@@ -10,8 +10,9 @@ Wraps an agent's run with game-aware supervision derived from RAM (via the env
 - **Curriculum**: the current milestone carries a concrete goal prompt the
   agent injects into its observation, so the LLM always has a near-term
   objective instead of a vague "play the game". After the first badge, the
-  current milestone is chosen from badge flags (and Champion state), not from
-  a turn counter, so a Continue from a save resumes on the right goal.
+  current milestone is chosen from game state (party, map, badge flags, and
+  Champion state), not from a turn counter, so a Continue from a save resumes
+  on the right goal.
 - **Recovery**: detects party wipes (blackout) and prolonged lack of progress,
   and rolls the emulator + agent memory back to the last milestone checkpoint
   (bounded per milestone so it cannot loop forever).
@@ -236,6 +237,43 @@ POST_BOULDER_MILESTONES: list[Milestone] = [
 POST_BOULDER_KEYS = frozenset(m.key for m in POST_BOULDER_MILESTONES)
 MILESTONES.extend(POST_BOULDER_MILESTONES)
 
+# Map ids that prove how far a pre-badge save has already gone. Gen 1 and Fire Red
+# ids do not overlap, so one table covers both journeys. Route 22 stays with
+# Viridian: it is reachable before Oak's parcel.
+_HOUSE_1F_MAPS = frozenset({37, 1024})
+_LEFT_HOUSE_MAPS = frozenset({0, 39, 40, 768, 1026, 1027})
+_ROUTE1_MAPS = frozenset({12, 787})
+_VIRIDIAN_MAPS = frozenset({1, 33, 41, 42, 43, 44, 45, 769, 809, 1280, 1281, 1282, 1283, 1284, 1285, 7168})
+_ROUTE2_MAPS = frozenset({13, 46, 48, 49, 50, 788, 3840, 3841, 3842})
+_FOREST_MAPS = frozenset({47, 51, 256, 3843})
+_PEWTER_MAPS = frozenset({2, 52, 53, 55, 56, 57, 58, 770, 1536, 1537, 1539, 1540, 1541, 1542, 1543})
+_PEWTER_GYM_MAPS = frozenset({54, 1538})
+_EARLY_MAPS = (
+    frozenset({38, 1025})
+    | _HOUSE_1F_MAPS
+    | _LEFT_HOUSE_MAPS
+    | _ROUTE1_MAPS
+    | _VIRIDIAN_MAPS
+    | _ROUTE2_MAPS
+    | _FOREST_MAPS
+    | _PEWTER_MAPS
+    | _PEWTER_GYM_MAPS
+)
+_PRE_BADGE_ORDER = (
+    "leave-bedroom",
+    "exit-house",
+    "get-starter",
+    "route-1",
+    "viridian-city",
+    "deliver-parcel",
+    "route-2",
+    "viridian-forest",
+    "pewter-city",
+    "ready-for-gym",
+    "pewter-gym",
+    "boulder-badge",
+)
+
 
 def _champion_beaten(status: Status) -> bool:
     if status.get("champion") is True:
@@ -251,6 +289,75 @@ def _elite_four_beaten(status: Status) -> bool:
 
 def _owned_badges(status: Status) -> set[str]:
     return {str(name) for name in (status.get("badges") or [])}
+
+
+def _keys_through(order: tuple[str, ...], last_key: str) -> set[str]:
+    proven: set[str] = set()
+    for key in order:
+        proven.add(key)
+        if key == last_key:
+            break
+    return proven
+
+
+def _past_pewter(map_id: int | None) -> bool:
+    """True for maps that a no-badge save can only occupy after Pewter."""
+    if map_id is None or map_id in _EARLY_MAPS:
+        return False
+    # Gen 1 ids stay below 256. Fire Red ids for the early route are listed above;
+    # later Kanto maps are 256+ and are not in _EARLY_MAPS. Link rooms are 0-4 and
+    # are not past Pewter.
+    if map_id < 256:
+        return map_id >= 3
+    return map_id >= 256
+
+
+def ram_proven_milestones(status: Status) -> set[str]:
+    """Milestone keys the current RAM already proves, even if the reached list is empty."""
+    if not status or status.get("game_started") is False:
+        return set()
+    badges = _owned_badges(status)
+    if badges or _champion_beaten(status):
+        proven = set(_PRE_BADGE_ORDER)
+        for name in BADGE_ORDER[1:]:
+            if name not in badges and not _champion_beaten(status):
+                break
+            proven.add(f"{name.lower()}-badge")
+        if _elite_four_beaten(status):
+            proven.add("elite-four")
+        if _champion_beaten(status):
+            proven.add("champion")
+        return proven
+
+    proven: set[str] = set()
+    map_id = _map_id(status)
+    starter = _has_real_pokemon(status)
+    if starter:
+        proven |= _keys_through(_PRE_BADGE_ORDER, "get-starter")
+    elif map_id in _HOUSE_1F_MAPS:
+        proven.add("leave-bedroom")
+    elif map_id in _LEFT_HOUSE_MAPS:
+        proven |= _keys_through(_PRE_BADGE_ORDER, "exit-house")
+
+    if not starter:
+        return proven
+    if map_id in _ROUTE1_MAPS:
+        proven |= _keys_through(_PRE_BADGE_ORDER, "route-1")
+    elif map_id in _VIRIDIAN_MAPS:
+        proven |= _keys_through(_PRE_BADGE_ORDER, "viridian-city")
+    elif map_id in _ROUTE2_MAPS:
+        proven |= _keys_through(_PRE_BADGE_ORDER, "route-2")
+    elif map_id in _FOREST_MAPS:
+        proven |= _keys_through(_PRE_BADGE_ORDER, "viridian-forest")
+    elif map_id in _PEWTER_MAPS or map_id in _PEWTER_GYM_MAPS or _past_pewter(map_id):
+        proven |= _keys_through(_PRE_BADGE_ORDER, "pewter-city")
+        if map_id in _PEWTER_GYM_MAPS or _past_pewter(map_id) or _max_level(status) >= 10:
+            proven.add("ready-for-gym")
+        if map_id in _PEWTER_GYM_MAPS or _past_pewter(map_id):
+            proven.add("pewter-gym")
+    elif _max_level(status) >= 10 and "pewter-city" in proven:
+        proven.add("ready-for-gym")
+    return proven
 
 
 # Pokemon Fire Red (Gen 3) journey. Same keys/labels as MILESTONES (so the UI journey
@@ -475,6 +582,14 @@ class MetaHarness:
                 "over_budget": run_cost_usd >= self.config.budget_usd,
             }
 
+        # A fainted party is about to black out. Do not treat the wipe map as
+        # journey progress or replace the last real checkpoint.
+        if s.wipe_pending:
+            return {
+                "rolled_back": False,
+                "over_budget": run_cost_usd >= self.config.budget_usd,
+            }
+
         progressed = self._catch_up_from_game_state(status, run_cost_usd)
         done = set(s.reached)
         for index, milestone in enumerate(self.milestones):
@@ -535,28 +650,29 @@ class MetaHarness:
             },
         )
 
-    def _state_completes(self, milestone: Milestone, status: Status) -> bool:
-        """True when RAM already proves this milestone, even after a save resume."""
-        badges = _owned_badges(status)
-        if milestone.key in POST_BOULDER_KEYS or milestone.key == "boulder-badge":
-            try:
-                return bool(milestone.check(status, set(self.state.reached)))
-            except Exception:
-                return False
-        # Any gym badge means the pre-Boulder curriculum is already behind us.
-        return bool(badges) or _champion_beaten(status)
-
     def _catch_up_from_game_state(self, status: Status, run_cost_usd: float) -> bool:
         """Mark milestones the save already finished so Continue is not stuck in the bedroom."""
-        if not _owned_badges(status) and not _champion_beaten(status):
+        proven = ram_proven_milestones(status)
+        if not proven:
+            return False
+        done = set(self.state.reached)
+        first = next((milestone for milestone in self.milestones if milestone.key not in done), None)
+        if first is None or first.key not in proven:
+            return False
+        try:
+            arriving = bool(first.check(status, done))
+        except Exception:
+            arriving = False
+        # A normal arrival makes the next check true on this same observation.
+        # Leave that case to the ordered scan so it still writes ms-XX checkpoints.
+        if arriving:
             return False
         progressed = False
-        done = set(self.state.reached)
         inferred: list[tuple[int, Milestone]] = []
         for index, milestone in enumerate(self.milestones):
             if milestone.key in done:
                 continue
-            if not self._state_completes(milestone, status):
+            if milestone.key not in proven:
                 break
             inferred.append((index, milestone))
             done.add(milestone.key)
@@ -641,7 +757,8 @@ class MetaHarness:
                 elite_four = by_key.get("elite-four")
                 if elite_four is not None:
                     return elite_four
-        done = set(self.state.reached)
+        proven = ram_proven_milestones(status) if status else set()
+        done = set(self.state.reached) | proven
         for milestone in self.milestones:
             if milestone.key not in done:
                 return milestone

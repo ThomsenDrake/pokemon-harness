@@ -194,6 +194,65 @@ def test_resume_with_boulder_catches_up_reached_from_badge_flags() -> None:
     assert all(not name.startswith("ms-00-") for name in saved)
 
 
+def test_route1_starter_without_badges_selects_viridian_not_bedroom() -> None:
+    meta, _, saved, _ = make_meta()
+    # Continue on Route 1 after the starter: reached is empty, badges are empty.
+    status = {"map_id": 12, "badges": [], "party": healthy(level=6), "game_started": True}
+    current = meta.current_milestone(status)
+    assert current is not None and current.key == "viridian-city"
+    goal = meta.goal(status)
+    assert "Viridian" in goal
+    assert "bedroom" not in goal.lower()
+    assert "Leave the bedroom" not in goal
+    meta.observe(status, 0.1)
+    assert "route-1" in meta.state.reached
+    assert "leave-bedroom" in meta.state.reached
+    after = meta.current_milestone()
+    assert after is not None and after.key == "viridian-city"
+    assert saved == ["resume-03-route-1"]
+    assert all(not name.startswith("ms-00-") for name in saved)
+
+
+def test_pewter_starter_without_badges_heads_toward_brock() -> None:
+    meta, _, _, _ = make_meta()
+    underleveled = meta.current_milestone(
+        {"map_id": 2, "badges": [], "party": healthy(level=8), "game_started": True}
+    )
+    trained = meta.current_milestone(
+        {"map_id": 2, "badges": [], "party": healthy(level=10), "game_started": True}
+    )
+    gym = meta.current_milestone(
+        {"map_id": 54, "badges": [], "party": healthy(level=12), "game_started": True}
+    )
+    assert underleveled is not None and underleveled.key == "ready-for-gym"
+    assert trained is not None and trained.key == "pewter-gym"
+    assert gym is not None and gym.key == "boulder-badge"
+
+
+def test_frlg_route1_starter_selects_viridian() -> None:
+    meta, _, _, _ = make_meta()
+    meta.milestones = FRLG_MILESTONES
+    current = meta.current_milestone(
+        {"map_id": 787, "badges": [], "party": healthy(level=6), "game_started": True}
+    )
+    assert current is not None and current.key == "viridian-city"
+
+
+def test_title_screen_map_does_not_skip_the_bedroom() -> None:
+    meta, _, _, _ = make_meta()
+    current = meta.current_milestone(
+        {"map_id": 0, "badges": [], "party": [], "game_started": False}
+    )
+    assert current is not None and current.key == "leave-bedroom"
+
+
+def test_normal_house_arrival_still_writes_milestone_checkpoint() -> None:
+    meta, _, saved, _ = make_meta()
+    meta.observe(overworld(37), 0.0)
+    assert meta.state.reached == ["leave-bedroom"]
+    assert saved == ["ms-00-leave-bedroom"]
+
+
 def test_badge_goals_do_not_stuck_rollback() -> None:
     meta, _, _, loaded = make_meta(rollback_after_turns=2, max_rollbacks_per_milestone=1)
     meta.observe({"map_id": 3, "badges": ["Boulder"], "party": healthy()}, 0.0)

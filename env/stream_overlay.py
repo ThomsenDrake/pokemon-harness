@@ -89,6 +89,7 @@ class StreamStatus:
     party: tuple[PartyHud, ...]
     action: str
     reasoning: str
+    goal: str = ""
     model: str | None = None
     placeholder: bool = False
 
@@ -129,6 +130,7 @@ class StatusReader:
                 party=status.party,
                 action=status.action,
                 reasoning=REBOOT_REASONING,
+                goal=status.goal,
                 model=status.model,
                 placeholder=status.placeholder,
             )
@@ -195,6 +197,7 @@ def status_from_mapping(payload: dict[str, Any]) -> StreamStatus:
     party = _parse_party(payload.get("party_hp"))
     action = _as_text(payload.get("action")) or PLACEHOLDER_ACTION
     reasoning = _as_text(payload.get("reasoning")) or PLACEHOLDER_REASONING
+    goal = _as_text(payload.get("goal"))
     model = _as_text(payload.get("model"))
     return StreamStatus(
         location=location,
@@ -202,6 +205,7 @@ def status_from_mapping(payload: dict[str, Any]) -> StreamStatus:
         party=party,
         action=action,
         reasoning=reasoning,
+        goal=goal,
         model=model or None,
         placeholder=False,
     )
@@ -609,6 +613,15 @@ def _draw_side_panel(draw: ImageDraw.ImageDraw, layout: OverlayLayout, status: S
     for line in loc_lines:
         draw.text((x + pad, cursor), line, font=body_font, fill=CREAM)
         cursor += 24 if layout.width == 1280 else 32
+
+    if status.goal:
+        cursor += 4
+        draw.text((x + pad, cursor), "GOAL", font=label_font, fill=ORANGE)
+        cursor += 20 if layout.width == 1280 else 28
+        goal_lines = wrap_text(status.goal, small_font, w - pad * 2, 2)
+        for line in goal_lines:
+            draw.text((x + pad, cursor), line, font=small_font, fill=CREAM)
+            cursor += 18 if layout.width == 1280 else 24
 
     cursor += 8
     draw.text((x + pad, cursor), "BADGES", font=label_font, fill=ORANGE)

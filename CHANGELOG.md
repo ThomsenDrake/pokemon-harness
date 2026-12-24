@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-24
+
+### Fixed
+- `harness/meta.py` — pre-badge milestone selection uses the party and current map, so a Continue on Route 1 with a starter and no badges sets the goal to Viridian City instead of leaving the bedroom. Catch-up still writes one resume checkpoint rather than early milestone saves.
+
+### Added
+- `harness/examples/gym_agent.py`, `env/stream_privacy.py`, `env/stream_overlay.py` — overlay status includes the current goal label. The field is allowlisted and sanitized before it can reach the HUD.
+
 ## 2026-12-23
 
 ### Added

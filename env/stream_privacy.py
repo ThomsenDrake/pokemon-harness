@@ -21,6 +21,7 @@ STATUS_FIELDS = (
     "party_hp",
     "action",
     "reasoning",
+    "goal",
     "model",
 )
 PARTY_FIELDS = ("name", "hp", "max_hp", "level")
@@ -133,6 +134,7 @@ def sanitize_status_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
             if text:
                 badges.append(text)
     location = sanitize_overlay_text(_as_text(source.get("location")))
+    goal = sanitize_overlay_text(_as_text(source.get("goal")))
     action = sanitize_overlay_text(_as_text(source.get("action")), error_fallback=THINKING_TEXT)
     reasoning = sanitize_overlay_text(
         _as_text(source.get("reasoning")),
@@ -146,6 +148,8 @@ def sanitize_status_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
         "action": action,
         "reasoning": reasoning,
     }
+    if goal:
+        out["goal"] = goal
     if "map_id" in source:
         out["map_id"] = source.get("map_id")
     if model:
