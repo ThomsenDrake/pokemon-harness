@@ -38,8 +38,8 @@ def test_disconnected_region_marks_only_the_local_warp_reachable() -> None:
     exits_line = next(line for line in text.splitlines() if line.startswith("EXITS on this map:"))
     # Listed order is unchanged; the far warp stays visible and is marked unreachable.
     assert exits_line == (
-        "EXITS on this map: (5,1) -> Mt Moon B1F not reachable from here; "
-        "(1,1) -> Mt Moon 1F reachable"
+        "EXITS on this map: (5,1) -> Mt Moon B1F not reachable from here not taken yet; "
+        "(1,1) -> Mt Moon 1F reachable not taken yet"
     )
     far = _run_goto(agent, game, 5, 1)
     assert far.get("no_path") is True
@@ -75,9 +75,9 @@ def test_map_edge_exits_and_connections_stay_listed() -> None:
     text = _observe(agent, game, exits, connections={"north": "Route 4", "east": "Route 3"})
     exits_line = next(line for line in text.splitlines() if line.startswith("EXITS on this map:"))
     assert exits_line == (
-        "EXITS on this map: (0,2) -> outside reachable; "
-        "(5,0) -> Route 4 reachable; "
-        "(3,5) -> outside reachable"
+        "EXITS on this map: (0,2) -> outside reachable not taken yet; "
+        "(5,0) -> Route 4 reachable not taken yet; "
+        "(3,5) -> outside reachable not taken yet"
     )
     assert "CONNECTIONS: north -> Route 4, east -> Route 3" in text
     # An edge warp is a standable tile; goto must still be able to walk onto it.
@@ -89,8 +89,10 @@ def test_map_edge_exits_and_connections_stay_listed() -> None:
     sealed_game = GridGame(6, 6, start=(3, 3), blocked=blocked)
     sealed = _observe(make_agent(), sealed_game, exits, connections={"north": "Route 4"})
     sealed_line = next(line for line in sealed.splitlines() if line.startswith("EXITS on this map:"))
-    assert sealed_line.startswith("EXITS on this map: (0,2) -> outside not reachable from here;")
-    assert "(5,0) -> Route 4 reachable" in sealed_line
+    assert sealed_line.startswith(
+        "EXITS on this map: (0,2) -> outside not reachable from here not taken yet;"
+    )
+    assert "(5,0) -> Route 4 reachable not taken yet" in sealed_line
     assert "CONNECTIONS: north -> Route 4" in sealed
 
 

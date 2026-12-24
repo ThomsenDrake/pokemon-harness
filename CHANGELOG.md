@@ -2,6 +2,12 @@
 
 ## 2026-12-24
 
+### Added
+- `harness/examples/gym_agent.py`, `harness/durable_memory.py` — after the player walks through a warp, the Gym Agent records the settled source tile and landing tile. Those observed transitions persist in the save-keyed memory file with walls and notes, and EXITS annotates each listed warp as `not taken yet` or `leads to <map> (x,y), been there`. Reverse links are not inferred. Reachability tags are unchanged.
+- `tests/test_warp_memory.py` — recording a taken ladder, ignoring mid-fade coordinates, durable round-trip, loading an old memory file without `warps`, EXITS rendering, and no reverse-link inference.
+- `harness/examples/gym_agent.py` — warp recording prefers the tile stepped onto when two exits are adjacent, waits for a delayed Fire Red map change after a door step, and holds Fire Red landings until the post-door walk-out finishes.
+- `tests/test_warp_memory.py` — adjacent Celadon Mansion stairs, delayed Fire Red door entry, and Fire Red door-exit walk-out.
+
 ### Fixed
 - `harness/examples/gym_agent.py` — each EXITS entry now says `reachable` or `not reachable from here`, using one BFS over the same walls, learned edges, ledge hops, and warp-avoidance `goto` uses. Disconnected cave pockets no longer look like usable ladders. Exit order is unchanged.
 - `tests/test_exit_reachability.py` — split-map warps, learned-wall seals, map-edge exits/connections, BFS/A* agreement, and the no-collision search box matching `goto`.

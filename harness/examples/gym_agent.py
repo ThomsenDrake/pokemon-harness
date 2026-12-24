@@ -89,6 +89,13 @@ def _stop_after_badge_enabled() -> bool:
 MOVE_SETTLE_FRAMES = 24
 MAX_NOTES_CHARS = 1200
 MAX_WALLS_PER_MAP = 200
+# After a map-id change, fade/walk-out can still hold the pre-warp tile.
+WARP_SETTLE_POLL_FRAMES = 8
+MAX_WARP_SETTLE_POLLS = 24
+WARP_SETTLE_STABLE_READS = 2
+# Fire Red exposes no warp/door flags. Door exits hold the landing tile for
+# ~25 frames before the forced walk-out, so require a longer stable window.
+WARP_SETTLE_STABLE_READS_NO_FLAGS = 10
 # Title/copyright need ~1700 frames before START/A is accepted (scripts/setup.py).
 CONTINUE_TITLE_READY_FRAMES = 1700
 CONTINUE_TITLE_SETTLE_FRAMES = 240
@@ -566,6 +573,9 @@ class GymAgent(PokemonAgent):
         # the outdoor connections observed from it. Inspectable (emitted as
         # `world_update` on discovery) and rides along in checkpoints.
         self._world: dict[int, dict[str, Any]] = {}
+        # Warp tiles the player actually used: "src_map,src_x,src_y" -> dest.
+        # Reverse links are not inferred; only observed transitions are stored.
+        self._warps: dict[str, dict[str, Any]] = {}
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -632,6 +642,7 @@ class GymAgent(PokemonAgent):
                 "notes": self._notes,
                 "walls": {str(k): sorted(v) for k, v in self._walls.items()},
                 "world": {str(k): v for k, v in self._world.items()},
+                "warps": {k: dict(v) for k, v in sorted(self._warps.items())},
                 "meta": self._meta.serialize(),
             }
 
@@ -662,6 +673,7 @@ class GymAgent(PokemonAgent):
                 self._world = {
                     int(k): v for k, v in world.items() if isinstance(v, dict)
                 }
+            self._warps = self._parse_warps(data.get("warps"))
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
             if isinstance(data.get("history"), list):
@@ -784,6 +796,7 @@ class GymAgent(PokemonAgent):
             self._notes = ""
             self._walls = {}
             self._world = {}
+            self._warps = {}
         self._meta.restore({})
 
     def _prepare_durable_memory(self) -> None:
@@ -1126,6 +1139,208 @@ class GymAgent(PokemonAgent):
             entry["connections"].update(conns)
         self._durable_memory_dirty = True
 
+    @staticmethod
+    def _parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[str, dict[str, Any]] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            dst_map, dst_x, dst_y = value.get("map_id"), value.get("x"), value.get("y")
+            if not all(isinstance(v, int) for v in (dst_map, dst_x, dst_y)):
+                continue
+            name = value.get("name")
+            parsed[key] = {
+                "map_id": dst_map,
+                "x": dst_x,
+                "y": dst_y,
+                "name": name if isinstance(name, str) and name else f"map {dst_map}",
+            }
+        return parsed
+
+    def _listed_exit_tiles(self, status: dict[str, Any]) -> list[tuple[int, int]]:
+        tiles: list[tuple[int, int]] = []
+        for exit_tile in status.get("exits") or []:
+            x, y = exit_tile.get("x"), exit_tile.get("y")
+            if isinstance(x, int) and isinstance(y, int):
+                tiles.append((x, y))
+        return tiles
+
+    def _source_warp_tile(
+        self, status: dict[str, Any], x: Any, y: Any, direction: str | None
+    ) -> tuple[int, int] | None:
+        """Exit tile the player used, or None when this map change was not a listed warp."""
+        if not isinstance(x, int) or not isinstance(y, int):
+            return None
+        exits = self._listed_exit_tiles(status)
+        if not exits:
+            return None
+        # Prefer the tile stepped onto. After a warp the player often lands on a
+        # different exit; checking the start tile first would credit that landing
+        # to the stairs they just left.
+        stepped: tuple[int, int] | None = None
+        if direction in _DELTA:
+            dx, dy = _DELTA[direction]
+            stepped = (x + dx, y + dy)
+            if stepped in exits:
+                return stepped
+        if (x, y) in exits:
+            return (x, y)
+        # Fire Red mined warp coords can sit one tile off the tile the player used.
+        near: list[tuple[int, int]] = []
+        for cx, cy in ([stepped] if stepped is not None else []) + [(x, y)]:
+            for exit_tile in exits:
+                if abs(exit_tile[0] - cx) + abs(exit_tile[1] - cy) <= 1 and exit_tile not in near:
+                    near.append(exit_tile)
+        if len(near) == 1:
+            return near[0]
+        return None
+
+    def _has_warp_control_labels(self) -> bool:
+        pokemon = self.state().get("pokemon") or {}
+        return isinstance(pokemon.get("status_flags3"), int) or isinstance(
+            pokemon.get("movement_flags"), int
+        )
+
+    def _warp_in_progress(self) -> bool:
+        """True while fade, door walk-out, or warp flags still own the player."""
+        pokemon = self.state().get("pokemon") or {}
+        walk_counter = pokemon.get("walk_counter")
+        if isinstance(walk_counter, int) and walk_counter:
+            return True
+        if pokemon.get("joy_ignore"):
+            return True
+        flags3 = pokemon.get("status_flags3")
+        if isinstance(flags3, int) and flags3 & (BIT_WARP_FROM_CUR_SCRIPT | BIT_ON_DUNGEON_WARP):
+            return True
+        flags6 = pokemon.get("status_flags6")
+        if isinstance(flags6, int) and flags6 & WARP_STATUS_FLAGS6:
+            return True
+        flags7 = pokemon.get("status_flags7")
+        if isinstance(flags7, int) and flags7 & BIT_FORCED_WARP:
+            return True
+        movement = pokemon.get("movement_flags")
+        return bool(
+            isinstance(movement, int) and movement & (BIT_STANDING_ON_DOOR | BIT_EXITING_DOOR)
+        )
+
+    def _wait_warp_settle(self, src_map: int) -> tuple[int, int, int, str] | None:
+        """Wait until the destination map and landing tile stop changing."""
+        last: tuple[Any, Any, Any] | None = None
+        stable = 0
+        needed = (
+            WARP_SETTLE_STABLE_READS
+            if self._has_warp_control_labels()
+            else WARP_SETTLE_STABLE_READS_NO_FLAGS
+        )
+        for _ in range(MAX_WARP_SETTLE_POLLS):
+            if self.should_stop():
+                return None
+            self.sequence([{"type": "wait", "frames": WARP_SETTLE_POLL_FRAMES}])
+            state = self.state()
+            status = state.get("status") or {}
+            pokemon = state.get("pokemon") or {}
+            map_id, x, y = status.get("map_id"), pokemon.get("x"), pokemon.get("y")
+            snap = (map_id, x, y)
+            idle = (
+                isinstance(map_id, int)
+                and map_id != src_map
+                and isinstance(x, int)
+                and isinstance(y, int)
+                and not status.get("battle")
+                and not self._warp_in_progress()
+            )
+            if idle and snap == last:
+                stable += 1
+                if stable >= needed:
+                    name = status.get("map_name") or f"map {map_id}"
+                    return map_id, x, y, str(name)
+            elif idle:
+                last = snap
+                stable = 1
+            else:
+                last = None
+                stable = 0
+        return None
+
+    def _snapshot_status(self) -> dict[str, Any]:
+        """Copy the current status so a later in-place map mutation cannot rewrite it."""
+        status = dict(self._status())
+        exits = status.get("exits")
+        if isinstance(exits, list):
+            status["exits"] = [
+                dict(exit_tile) if isinstance(exit_tile, dict) else exit_tile
+                for exit_tile in exits
+            ]
+        return status
+
+    def _record_taken_warp(
+        self,
+        src_status: dict[str, Any],
+        src_xy: tuple[Any, Any],
+        direction: str | None,
+    ) -> None:
+        """Remember a warp the player just walked through, after the landing settles."""
+        src_map = src_status.get("map_id")
+        if not isinstance(src_map, int):
+            return
+        src_tile = self._source_warp_tile(src_status, src_xy[0], src_xy[1], direction)
+        if src_tile is None:
+            return
+        if self._status().get("map_id") == src_map:
+            if not self._should_wait_for_pending_warp(src_status, src_xy, direction):
+                return
+            if not self._wait_for_map_change(src_map):
+                return
+        settled = self._wait_warp_settle(src_map)
+        if settled is None:
+            return
+        dst_map, dst_x, dst_y, dst_name = settled
+        key = f"{src_map},{src_tile[0]},{src_tile[1]}"
+        self._warps[key] = {
+            "map_id": dst_map,
+            "x": dst_x,
+            "y": dst_y,
+            "name": dst_name,
+        }
+        self._durable_memory_dirty = True
+
+    def _should_wait_for_pending_warp(
+        self,
+        src_status: dict[str, Any],
+        src_xy: tuple[Any, Any],
+        direction: str | None,
+    ) -> bool:
+        """True when a warp animation may still be running on the source map."""
+        if self._warp_in_progress():
+            return True
+        if self._has_warp_control_labels():
+            return False
+        if self._source_warp_tile(src_status, src_xy[0], src_xy[1], direction) is not None:
+            return True
+        after = self._status()
+        ax, ay = self._position(after)
+        return self._source_warp_tile(after, ax, ay, None) is not None
+
+    def _wait_for_map_change(self, src_map: int) -> bool:
+        for _ in range(MAX_WARP_SETTLE_POLLS):
+            if self.should_stop():
+                return False
+            if self._status().get("map_id") != src_map:
+                return True
+            self.sequence([{"type": "wait", "frames": WARP_SETTLE_POLL_FRAMES}])
+        return self._status().get("map_id") != src_map
+
+    def _warp_memory_tag(self, map_id: Any, x: Any, y: Any) -> str:
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return ""
+        learned = self._warps.get(f"{map_id},{x},{y}")
+        if not learned:
+            return " not taken yet"
+        name = learned.get("name") or f"map {learned.get('map_id')}"
+        return f" leads to {name} ({learned['x']},{learned['y']}), been there"
+
     # ── tools ──────────────────────────────────────────────────────────
 
     def _wait_move_settle(self) -> None:
@@ -1139,7 +1354,8 @@ class GymAgent(PokemonAgent):
 
     def _single_step(self, direction: str, before_map: Any) -> bool:
         """One tile in `direction`. Returns True if position or map changed."""
-        px, py = self._position(self._status())
+        src_status = self._snapshot_status()
+        px, py = self._position(src_status)
         self.press(direction)
         self._wait_move_settle()
         status = self._status()
@@ -1147,6 +1363,8 @@ class GymAgent(PokemonAgent):
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
             # The first press may have only TURNED the player to face this
             # direction. Try once more before calling it a wall.
+            src_status = self._snapshot_status()
+            px, py = self._position(src_status)
             self.press(direction)
             self._wait_move_settle()
             status = self._status()
@@ -1155,6 +1373,7 @@ class GymAgent(PokemonAgent):
             self._record_wall(before_map, px, py, direction)
             return False
         self._forget_wall(before_map, px, py, direction)
+        self._record_taken_warp(src_status, (px, py), direction)
         return True
 
     def _is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:
@@ -1411,6 +1630,7 @@ class GymAgent(PokemonAgent):
                     item += (
                         " reachable" if unbounded_reach.get((ex, ey)) else " not reachable from here"
                     )
+                item += self._warp_memory_tag(status.get("map_id"), ex, ey)
             parts.append(item)
         return parts
 
@@ -1510,19 +1730,30 @@ class GymAgent(PokemonAgent):
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         start_map = self._status().get("map_id")
         for button in buttons[:6]:
-            status_before = self._status()
+            status_before = self._snapshot_status()
             before_map = status_before.get("map_id")
             before_xy = self._position(status_before)
             facing_before = self._facing_direction()
             learn_wall = button in _DELTA and self._overworld_movement_attempt()
             self.press(button)
             self.sequence([{"type": "wait", "frames": 30}])
+            after_status = self._status()
+            after_map = after_status.get("map_id")
+            direction = button if button in _DELTA else None
+            if after_map != before_map:
+                if learn_wall:
+                    self._forget_wall(before_map, before_xy[0], before_xy[1], button)
+                self._record_taken_warp(status_before, before_xy, direction)
+                continue
+            self._record_taken_warp(status_before, before_xy, direction)
+            if self._status().get("map_id") != before_map:
+                if learn_wall:
+                    self._forget_wall(before_map, before_xy[0], before_xy[1], button)
+                continue
             if not learn_wall:
                 continue
-            after_status = self._status()
             after_xy = self._position(after_status)
-            after_map = after_status.get("map_id")
-            if after_xy != before_xy or after_map != before_map:
+            if after_xy != before_xy:
                 self._forget_wall(before_map, before_xy[0], before_xy[1], button)
                 continue
             # A first press that only turns the player is not a wall. Record the

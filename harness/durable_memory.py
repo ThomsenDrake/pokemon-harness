@@ -1,9 +1,9 @@
 """Save-keyed Gym Agent memory that survives process restarts.
 
 The live game resumes from the battery save; this file keeps notes, walls,
-visited maps, and milestone progress beside that save instead of under a
-run_id. The payload is game memory only — conversation history and process
-environment never go on disk.
+visited maps, learned warp transitions, and milestone progress beside that
+save instead of under a run_id. The payload is game memory only —
+conversation history and process environment never go on disk.
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ DURABLE_KEYS = (
     "notes",
     "walls",
     "world",
+    "warps",
     "meta",
     "goal",
 )
@@ -174,6 +175,7 @@ def durable_payload(
         "notes": str(history.get("notes") or ""),
         "walls": history.get("walls") if isinstance(history.get("walls"), dict) else {},
         "world": history.get("world") if isinstance(history.get("world"), dict) else {},
+        "warps": history.get("warps") if isinstance(history.get("warps"), dict) else {},
         "meta": history.get("meta") if isinstance(history.get("meta"), dict) else {},
         "goal": goal or "",
     }
@@ -186,6 +188,7 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "notes": str(payload.get("notes") or ""),
         "walls": payload.get("walls") if isinstance(payload.get("walls"), dict) else {},
         "world": payload.get("world") if isinstance(payload.get("world"), dict) else {},
+        "warps": payload.get("warps") if isinstance(payload.get("warps"), dict) else {},
         "meta": payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
     }
 
