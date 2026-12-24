@@ -3,6 +3,10 @@
 ## 2026-12-24
 
 ### Fixed
+- `harness/examples/gym_agent.py` — `move`/`goto` no longer record learned walls when a text box, trainer-sight script, or joypad lock is ignoring movement. `press()` already skipped wall learning from `wFontLoaded`/`hWY`; `_record_wall` now uses that same check, plus pret `wJoyIgnore`, `wStatusFlags5` script bits, and `wStatusFlags7` `BIT_TRAINER_BATTLE` (set when a trainer spots the player, before `wIsInBattle`). A later successful step from tile T in direction D drops any learned wall `(T, D)`, so a stale false edge cannot seal a route forever.
+- `tests/test_goto_collision.py` — failed `move` during dialogue or trainer engage records no wall; a successful step clears the matching learned wall; a normal blocked overworld step still records.
+- `harness/examples/gym_agent.py` — `press` snapshots the current map before each button, so a warp followed by another step forgets or records walls on the map where that step happened.
+- `tests/test_gym_agent.py` — Pokécenter exit then LEFT clears the Viridian City wall and leaves a same-coordinate wall on the Pokécenter map.
 - `env/collision_gen1.py`, `env/runtime.py`, `harness/examples/gym_agent.py` — Gen 1 `goto` now plans over live tileset collision and directional ledge hops instead of treating unknown tiles as walkable. A blocked `move`/`press`/`goto` step records that edge, and an unreachable target returns `no_path` immediately instead of repathing until the step budget expires.
 - `env/frame_sink_emulator.py`, `env/collision_gen1.py` — streamed sessions forward banked ROM reads, and collision decoding refuses switchable-bank tileset data when no banked read is available.
 - `harness/examples/gym_agent.py`, `env/symbols.py` — blocked `press` learning uses sprite facing, and START-menu cursor moves no longer record overworld walls. A* uses a hop-aware heuristic so ledge routes stay shortest.
