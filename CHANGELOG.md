@@ -3,6 +3,10 @@
 ## 2026-12-24
 
 ### Fixed
+- `env/collision_gen1.py`, `env/runtime.py`, `harness/examples/gym_agent.py` — Gen 1 `goto` now plans over live tileset collision and directional ledge hops instead of treating unknown tiles as walkable. A blocked `move`/`press`/`goto` step records that edge, and an unreachable target returns `no_path` immediately instead of repathing until the step budget expires.
+- `env/frame_sink_emulator.py`, `env/collision_gen1.py` — streamed sessions forward banked ROM reads, and collision decoding refuses switchable-bank tileset data when no banked read is available.
+- `harness/examples/gym_agent.py`, `env/symbols.py` — blocked `press` learning uses sprite facing, and START-menu cursor moves no longer record overworld walls. A* uses a hop-aware heuristic so ledge routes stay shortest.
+- `tests/test_goto_collision.py`, `tests/test_collision_gen1.py`, `tests/test_frame_sink.py` — synthetic maps cover a south ledge hop, a blocked climb, a sealed unreachable tile, learned NPC edges, menu presses, idle sprite facing, hop path cost, and banked reads through the frame sink.
 - `harness/examples/gym_agent.py` — cross-turn history now records one live snapshot after the action. The brief previously paired the pre-warp map name with post-warp coordinates (`Viridian Pokecenter (23,26)`), and the action line dropped the tool result, so the next turn could not see that the map had changed. `press` now reports `entered_new_map` like `move`/`goto`.
 - `tests/test_gym_agent.py` — recorded Pokécenter exit-mat warp: brief stays on Viridian City, `press(DOWN)` reports the map change, and history keeps the live map plus `map changed`.
 

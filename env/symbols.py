@@ -44,6 +44,9 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     "x": ("wXCoord",),
     "y": ("wYCoord",),
     "direction": ("wPlayerMovingDirection", "wPlayerDirection", "wSpritePlayerStateData1FacingDirection"),
+    # Sprite facing stays valid while idle. wPlayerMovingDirection is 0 at rest
+    # and uses a different encoding ($01/$02/$04/$08) from sprite facing ($0/$4/$8/$C).
+    "facing": ("wSpritePlayerStateData1FacingDirection",),
     "menu_state": ("wCurrentMenuItem", "wMenuSelection", "wMenuWatchedKeys"),
     "text_state": ("wTextBoxID", "wTextDest", "wTextDelayFrames"),
     "party_count": ("wPartyCount",),

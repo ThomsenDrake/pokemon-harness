@@ -59,3 +59,23 @@ def test_symbol_parser_reads_gen1_battle_move_labels(tmp_path: Path) -> None:
     assert labels["num_moves_minus_one"] == 1
     assert labels["move_menu_type"] == 0
 
+
+def test_symbol_parser_reads_idle_sprite_facing(tmp_path: Path) -> None:
+    # Idle wPlayerMovingDirection is 0 even when the sprite faces right.
+    sym = tmp_path / "pokeblue.sym"
+    sym.write_text(
+        "\n".join(
+            [
+                "00:D528 wPlayerMovingDirection",
+                "00:C109 wSpritePlayerStateData1FacingDirection",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    symbols = parse_sym_file(sym)
+    memory = {0xD528: 0, 0xC109: 0x0C}
+    labels = read_pokemon_labels(symbols, lambda address: memory.get(address, 0))
+    assert labels["direction"] == 0
+    assert labels["facing"] == 0x0C
+

@@ -107,3 +107,27 @@ def test_create_emulator_wraps_when_env_set(tmp_path: Path, monkeypatch: pytest.
     assert type(emu).__name__ == "FrameSinkEmulator"
     emu.tick(3)
     emu.stop()
+
+
+def test_frame_sink_forwards_banked_rom_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POKEMON_FRAME_SINK", str(tmp_path / "out.rgb"))
+    rom = tmp_path / "fake.gb"
+    rom.write_bytes(b"\0" * 0x200)
+
+    class BankedFake(FakeEmulator):
+        def read_memory_byte(self, address: int) -> int:
+            if 0x4000 <= address < 0x8000:
+                return 0xAA  # mapped bank differs from the tileset bank
+            return super().read_memory_byte(address)
+
+        def read_rom_byte(self, bank: int, address: int) -> int:
+            return (bank << 8) | (address & 0xFF)
+
+    monkeypatch.setattr("env.emulator.PyBoyEmulator", BankedFake)
+    monkeypatch.setattr("env.emulator.MGBAEmulator", BankedFake)
+    emu = create_emulator(rom)
+    assert type(emu).__name__ == "FrameSinkEmulator"
+    assert emu.read_memory_byte(0x4012) == 0xAA
+    reader = getattr(emu, "read_rom_byte")
+    assert reader(3, 0x4012) == ((3 << 8) | 0x12)
+    emu.stop()
