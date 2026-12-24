@@ -104,13 +104,21 @@ BADGE_NAMES = (
 # DisplayTitleScreen without clearing the flags. LoadMainData sets
 # BIT_NO_PREVIOUS_MAP (wCurMapTileset bit 7) until LoadMapHeader runs on
 # EnterMap, so that bit distinguishes a restored save on the menu/title from
-# an overworld session. wUpdateSpritesEnabled is a sprite-update gate, not a
-# session flag: BattleTransition and AnimateHealingMachine write $ff during
-# trainer wipes and Pokecenter heals while the timer bit stays set.
-# pokeblue.sym: 00:d367 wCurMapTileset.
+# an overworld session. Choosing New Game with that save loaded keeps the
+# timer bit: PrepareOakSpeech restores wStatusFlags6 after clearing WRAM, and
+# PrepareForSpecialWarp writes the bedroom map and tileset before Oak speaks.
+# LoadMapHeader has not run yet, so wCurMapHeight stays 0 until EnterMap.
+# wUpdateSpritesEnabled is a sprite-update gate, not a session flag:
+# BattleTransition and AnimateHealingMachine write $ff during trainer wipes
+# and Pokecenter heals while the timer bit stays set. Incomplete .sym files
+# that omit wCurMapTileset still use the sprite/battle labels to keep a
+# save-loaded menu from looking in-game.
+# pokeblue.sym: 00:d367 wCurMapTileset, 00:d368 wCurMapHeight,
+# 00:cfcb wUpdateSpritesEnabled, 00:d057 wIsInBattle.
 BIT_GAME_TIMER_COUNTING = 0
 BIT_NO_PREVIOUS_MAP = 7  # pret constants/ram_constants.asm wCurMapTileset
 BIT_BEAT_ELITE_4 = 0  # pret wElite4Flags, set when the Hall of Fame saves
+SPRITES_ENABLED = 1
 PREGAME_LOCATION = "title screen"
 HALL_OF_FAME_MAP = 118
 
@@ -366,7 +374,22 @@ def _game_session_started(symbols: SymbolMap, read_byte: ReadByte) -> bool | Non
         return False
     # SRAM restore sets this until EnterMap; in-game wipes/heals leave it clear.
     tileset_addr = symbols.address("wCurMapTileset")
-    if tileset_addr is not None and (read_byte(tileset_addr) & (1 << BIT_NO_PREVIOUS_MAP)):
+    if tileset_addr is not None:
+        if read_byte(tileset_addr) & (1 << BIT_NO_PREVIOUS_MAP):
+            return False
+    else:
+        # Without the tileset label, a restored save still has the timer bit
+        # on the main menu. Sprite/battle labels keep that menu pre-game.
+        sprites_addr = symbols.address("wUpdateSpritesEnabled")
+        battle_addr = symbols.address("wIsInBattle")
+        if sprites_addr is not None or battle_addr is not None:
+            sprites_on = sprites_addr is not None and read_byte(sprites_addr) == SPRITES_ENABLED
+            in_battle = battle_addr is not None and read_byte(battle_addr) != 0
+            if not (sprites_on or in_battle):
+                return False
+    # OakSpeech writes the bedroom warp before EnterMap; the header is still 0.
+    height_addr = symbols.address("wCurMapHeight")
+    if height_addr is not None and read_byte(height_addr) == 0:
         return False
     return True
 

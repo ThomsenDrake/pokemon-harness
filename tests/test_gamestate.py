@@ -27,6 +27,7 @@ def _build_memory() -> dict[int, int]:
     write(0xD158, _encode_text("RED"))            # wPlayerName
     write(0xD347, [0x01, 0x23, 0x45])             # wPlayerMoney BCD -> 12345
     memory[0xD35E] = 38                            # wCurMap -> Reds House 2F
+    memory[0xD368] = 4                             # wCurMapHeight; LoadMapHeader fills this
     memory[0xD732] = 0b0000_0001                   # wStatusFlags6 BIT_GAME_TIMER_COUNTING
     memory[0xCFCB] = 1                             # wUpdateSpritesEnabled -> map entered
     memory[0xD356] = 0b0000_0011                   # wObtainedBadges -> Boulder, Cascade
@@ -69,6 +70,7 @@ _LABELS = {
     "wPlayerMoney": 0xD347,
     "wCurMap": 0xD35E,
     "wCurMapTileset": 0xD367,
+    "wCurMapHeight": 0xD368,
     "wStatusFlags6": 0xD732,
     "wUpdateSpritesEnabled": 0xCFCB,
     "wObtainedBadges": 0xD356,
@@ -137,7 +139,7 @@ def test_read_game_status_full_snapshot() -> None:
 
 def test_read_game_status_no_party_no_battle() -> None:
     symbols = SymbolMap(labels=dict(_LABELS))
-    memory = {0xD732: 0b0000_0001, 0xCFCB: 1}  # in-game, empty party
+    memory = {0xD732: 0b0000_0001, 0xCFCB: 1, 0xD368: 4}  # in-game, empty party
     status = read_game_status(symbols, lambda address: memory.get(address, 0))
     assert status["game_started"] is True
     assert status["party"] == []
@@ -376,6 +378,7 @@ def test_read_game_status_oak_speech_stays_pregame() -> None:
     """Oak's speech runs before SpecialEnterMap sets the timer bit."""
     memory = _build_memory()
     memory[0xD35E] = 0
+    memory[0xD368] = 0  # LoadMapHeader has not run
     memory[0xD732] = 0
     memory[0xCFCB] = 1  # OakSpeech enables sprites before EnterMap
     memory[0xD057] = 0
@@ -384,3 +387,43 @@ def test_read_game_status_oak_speech_stays_pregame() -> None:
     assert status["game_started"] is False
     assert status["map_name"] == "title screen"
     assert status["party"] == []
+
+
+def test_read_game_status_oak_speech_with_loaded_save_stays_pregame() -> None:
+    """New Game keeps a restored save's timer bit through Oak's speech.
+
+    pret PrepareOakSpeech restores wStatusFlags6 after clearing WRAM, then
+    PrepareForSpecialWarp writes REDS_HOUSE_2F and a tileset without
+    BIT_NO_PREVIOUS_MAP. LoadMapHeader has not filled wCurMapHeight yet.
+    """
+    memory = _build_memory()
+    memory[0xD35E] = 38  # bedroom warp written before the speech
+    memory[0xD367] = 4  # REDS_HOUSE_2 tileset, previous-map bit clear
+    memory[0xD368] = 0
+    memory[0xD732] = 0b0000_0001  # timer restored from the loaded save
+    memory[0xCFCB] = 1
+    memory[0xD057] = 0
+    memory[0xD163] = 0
+    status = _in_game_status(memory)
+    assert status["game_started"] is False
+    assert status["map_name"] == "title screen"
+    assert status["exits"] == []
+    assert status["party"] == []
+    assert status["badges"] == []
+
+
+def test_read_game_status_save_menu_without_tileset_label_stays_pregame() -> None:
+    """Incomplete .sym: timer restored, tileset unlabeled, sprites disabled."""
+    labels = dict(_LABELS)
+    del labels["wCurMapTileset"]
+    symbols = SymbolMap(labels=labels)
+    memory = _build_memory()
+    memory[0xD732] = 0b0000_0001
+    memory[0xD367] = 1 << 7
+    memory[0xCFCB] = 0xFF
+    memory[0xD057] = 0
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["game_started"] is False
+    assert status["map_name"] == "title screen"
+    assert status["party"] == []
+    assert status["badges"] == []
