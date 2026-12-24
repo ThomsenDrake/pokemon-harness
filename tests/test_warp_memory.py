@@ -191,10 +191,10 @@ def test_exits_annotate_taken_and_untaken_warps() -> None:
     exits_line = next(line for line in text.splitlines() if line.startswith("EXITS on this map:"))
     assert exits_line == (
         "EXITS on this map: (5,1) -> Mt Moon B1F not reachable from here not taken yet; "
-        "(1,1) -> Mt Moon 1F reachable leads to Mt Moon B1F (25,9), been there"
+        "(1,1) -> Mt Moon 1F reachable used, leads to Mt Moon B1F (25,9)"
     )
     assert "not reachable from here" in exits_line
-    assert "reachable leads to" in exits_line
+    assert "reachable used, leads to" in exits_line
 
 
 def test_warp_memory_round_trips_through_checkpoint_and_disk(

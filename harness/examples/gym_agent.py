@@ -1055,7 +1055,7 @@ class GymAgent(PokemonAgent):
             )
         if self._world:
             visited = ", ".join(sorted({e.get("name", "?") for e in self._world.values()}))
-            lines.append(f"VISITED MAPS (already explored — don't backtrack needlessly): {visited}")
+            lines.append(f"VISITED MAPS: {visited}")
         walls = self._nearby_walls(map_id, x, y)
         if walls:
             lines.append(f"KNOWN WALLS (from failed moves): {'; '.join(walls)}")
@@ -1339,7 +1339,7 @@ class GymAgent(PokemonAgent):
         if not learned:
             return " not taken yet"
         name = learned.get("name") or f"map {learned.get('map_id')}"
-        return f" leads to {name} ({learned['x']},{learned['y']}), been there"
+        return f" used, leads to {name} ({learned['x']},{learned['y']})"
 
     # ── tools ──────────────────────────────────────────────────────────
 

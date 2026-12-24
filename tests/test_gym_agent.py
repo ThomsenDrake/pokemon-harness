@@ -509,7 +509,7 @@ def test_observation_includes_steer_and_visited_maps() -> None:
 
     assert "HUMAN STEER" in text
     assert "go back south" in text
-    assert "VISITED MAPS" in text and "Pallet Town" in text
+    assert "VISITED MAPS: Pallet Town" in text
 
 
 def _pregame_state(

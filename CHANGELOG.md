@@ -2,6 +2,11 @@
 
 ## 2026-12-24
 
+### Fixed
+- `harness/examples/gym_agent.py` — EXITS now labels a warp the agent has used as `used, leads to <map> (x,y)` instead of `leads to <map> (x,y), been there`. The old wording treated a recorded landing as proof the destination was covered. Unused warps still say `not taken yet`; reachable / not-reachable-from-here tags are unchanged.
+- `harness/examples/gym_agent.py` — VISITED MAPS lists maps the agent has entered, without claiming they are already explored or telling the agent not to backtrack. `_world` records map visits, not seen tiles.
+- `tests/test_warp_memory.py`, `tests/test_gym_agent.py` — assert the new EXITS and VISITED MAPS strings.
+
 ### Added
 - `harness/examples/gym_agent.py`, `harness/durable_memory.py` — after the player walks through a warp, the Gym Agent records the settled source tile and landing tile. Those observed transitions persist in the save-keyed memory file with walls and notes, and EXITS annotates each listed warp as `not taken yet` or `leads to <map> (x,y), been there`. Reverse links are not inferred. Reachability tags are unchanged.
 - `tests/test_warp_memory.py` — recording a taken ladder, ignoring mid-fade coordinates, durable round-trip, loading an old memory file without `warps`, EXITS rendering, and no reverse-link inference.
