@@ -10,6 +10,7 @@ from harness.durable_memory import (
     durable_payload,
     history_from_payload,
     identity_from_status,
+    live_memory_path,
     load_memory_file,
     memory_mismatch_reason,
     memory_path_from_env,
@@ -100,7 +101,7 @@ def test_memory_round_trips_across_simulated_restart(monkeypatch, tmp_path: Path
     state = _ingame_state()
     first._durable_memory_applied = True
     with patch.object(first, "state", return_value=state):
-        first._persist_durable_memory(force=True)
+        first._commit_durable_memory(state["status"])
 
     saved = load_memory_file(path)
     assert saved is not None
@@ -112,7 +113,9 @@ def test_memory_round_trips_across_simulated_restart(monkeypatch, tmp_path: Path
     restarted = make_agent()
     assert restarted._notes == ""
     restarted._prepare_durable_memory()
-    with patch.object(restarted, "state", return_value=state), patch.object(restarted, "emit"):
+    with patch.object(restarted, "state", return_value=state), patch.object(
+        restarted, "emit"
+    ), patch.object(restarted, "save_state", return_value={}):
         restarted._maybe_restore_durable_memory(state)
 
     assert restarted._notes == first._notes
@@ -185,6 +188,208 @@ def test_mismatch_reason_detects_name_id_and_play_time() -> None:
     assert "player_id" in (memory_mismatch_reason(stored, {**stored, "player_id": 7}) or "")
     assert "player_name" in (memory_mismatch_reason(stored, {**stored, "player_name": "RED"}) or "")
     assert "rom" in (memory_mismatch_reason(stored, {**stored, "rom": "pokered"}) or "")
+
+
+def test_unsaved_play_time_does_not_erase_save_aligned_memory(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    first = make_agent()
+    first._notes = "notes from the 2:10 cartridge save"
+    first._durable_memory_applied = True
+    saved_state = _ingame_state(play_time="2:10")
+    with patch.object(first, "state", return_value=saved_state):
+        first._commit_durable_memory(saved_state["status"])
+
+    first._notes = "walked Route 1 after the save"
+    live_state = _ingame_state(play_time="2:11")
+    with patch.object(first, "state", return_value=live_state):
+        first._persist_durable_memory(force=True)
+
+    committed = load_memory_file(path)
+    assert committed is not None
+    assert committed["play_time"] == "2:10"
+    assert committed["notes"] == "notes from the 2:10 cartridge save"
+    live = load_memory_file(live_memory_path(path))
+    assert live is not None
+    assert live["play_time"] == "2:11"
+    assert live["notes"] == "walked Route 1 after the save"
+
+    restarted = make_agent()
+    restarted._prepare_durable_memory()
+    with patch.object(restarted, "state", return_value=saved_state), patch.object(
+        restarted, "emit"
+    ), patch.object(restarted, "save_state", return_value={}):
+        restarted._maybe_restore_durable_memory(saved_state)
+    assert restarted._notes == "notes from the 2:10 cartridge save"
+
+
+def test_checkpoint_sidecar_is_not_overwritten_by_disk_memory(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "agent-memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    later = durable_payload(
+        {
+            "notes": "disk snapshot from 2:20",
+            "walls": {},
+            "world": {},
+            "meta": {"reached": ["pewter-city"]},
+        },
+        identity={
+            "player_name": "BLUE",
+            "player_id": 42,
+            "play_time": "2:20",
+            "play_minutes": 140,
+            "rom": "pokeblue",
+        },
+        goal="Reach Pewter City",
+    )
+    atomic_write_json(path, later)
+
+    resumed = make_agent()
+    resumed.restore_history(
+        {
+            "history": [{"role": "user", "content": "checkpoint turn"}],
+            "notes": "checkpoint note about the next route",
+            "walls": {"1": ["4,5,UP"]},
+            "world": {"1": {"name": "Viridian City"}},
+            "meta": {"reached": ["viridian-city"]},
+        }
+    )
+    resumed._prepare_durable_memory()
+    older = _ingame_state(play_time="2:10")
+    with patch.object(resumed, "state", return_value=older), patch.object(resumed, "emit"):
+        resumed._maybe_restore_durable_memory(older)
+
+    assert resumed._checkpoint_sidecar_applied is True
+    assert resumed._notes == "checkpoint note about the next route"
+    assert resumed._walls == {1: {"4,5,UP"}}
+    assert resumed._meta.state.reached == ["viridian-city"]
+
+
+def test_mismatched_rom_does_not_overwrite_battery_save_memory(
+    monkeypatch, tmp_path: Path
+) -> None:
+    sav = tmp_path / "pokeblue.sav"
+    blue_path = Path(str(sav) + ".memory.json")
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    monkeypatch.delenv("POKEMON_AGENT_MEMORY_PATH", raising=False)
+    monkeypatch.setattr("harness.durable_memory.STATES_DIR", tmp_path / "states")
+    atomic_write_json(
+        blue_path,
+        durable_payload(
+            {"notes": "Blue Viridian notes", "walls": {}, "world": {}, "meta": {}},
+            identity={
+                "player_name": "BLUE",
+                "player_id": 42,
+                "play_time": "3:10",
+                "play_minutes": 190,
+                "rom": "pokeblue",
+            },
+            goal="Deliver Oak's Parcel",
+        ),
+    )
+
+    fire = make_agent()
+    fire._notes = "Fire Red bedroom notes"
+    fire._durable_memory_applied = True
+    fire_state = _ingame_state(name="RED", player_id=7, rom="pokefirered.gba")
+    with patch.object(fire, "state", return_value=fire_state):
+        fire._commit_durable_memory(fire_state["status"])
+
+    blue = load_memory_file(blue_path)
+    assert blue is not None
+    assert blue["notes"] == "Blue Viridian notes"
+    fire_path = memory_path_from_env("pokefirered.gba")
+    assert fire_path != blue_path
+    written = load_memory_file(fire_path)
+    assert written is not None
+    assert written["notes"] == "Fire Red bedroom notes"
+
+
+def test_durable_restore_creates_run_local_rollback_checkpoint(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    first = make_agent()
+    first._notes = "Viridian Center is the rollback point"
+    first._meta.restore({"reached": ["get-starter", "viridian-city"], "turns": 12})
+    state = _ingame_state()
+    first._durable_memory_applied = True
+    with patch.object(first, "state", return_value=state):
+        first._commit_durable_memory(state["status"])
+
+    restarted = make_agent()
+    restarted._prepare_durable_memory()
+    with patch.object(restarted, "state", return_value=state), patch.object(
+        restarted, "emit"
+    ), patch.object(restarted, "save_state", return_value={}) as save_state:
+        restarted._maybe_restore_durable_memory(state)
+
+    save_state.assert_called_once_with("resume-durable-memory")
+    assert restarted._meta.state.last_checkpoint == "resume-durable-memory"
+    assert restarted._notes == "Viridian Center is the rollback point"
+
+
+def test_play_rejoin_keeps_live_notes_ahead_of_cartridge_save(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    agent = make_agent()
+    agent._notes = "notes from the 2:10 cartridge save"
+    agent._durable_memory_applied = True
+    saved_state = _ingame_state(play_time="2:10")
+    with patch.object(agent, "state", return_value=saved_state):
+        agent._commit_durable_memory(saved_state["status"])
+
+    agent._notes = "route note recorded after the save"
+    live_state = _ingame_state(play_time="2:11")
+    with patch.object(agent, "state", return_value=live_state):
+        agent._persist_durable_memory(force=True)
+        agent._prepare_durable_memory()
+
+    assert agent._durable_memory_applied is True
+    assert agent._durable_memory_pending is None
+    assert agent._notes == "route note recorded after the save"
+    committed = load_memory_file(path)
+    assert committed is not None
+    assert committed["notes"] == "notes from the 2:10 cartridge save"
+
+
+def test_rom_switch_clears_previous_game_notes_when_new_file_is_missing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    sav = tmp_path / "pokeblue.sav"
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    monkeypatch.delenv("POKEMON_AGENT_MEMORY_PATH", raising=False)
+    monkeypatch.setattr("harness.durable_memory.STATES_DIR", tmp_path / "states")
+    agent = make_agent()
+    agent._notes = "Blue Viridian notes"
+    agent._walls = {1: {"4,5,UP"}}
+    agent._world = {1: {"name": "Viridian City"}}
+    agent._meta.restore({"reached": ["viridian-city"]})
+    agent._durable_owner_rom = "pokeblue"
+    agent._durable_owner_name = "BLUE"
+    agent._durable_owner_id = 42
+    agent._durable_live_play_minutes = 190
+    agent._history = [{"role": "user", "content": "Blue turn"}]
+    red_title = {
+        "rom": {"filename": "pokered.gb"},
+        "status": {"game_started": False, "player_name": "NINTEN"},
+    }
+    with patch.object(agent, "state", return_value=red_title):
+        agent._prepare_durable_memory()
+
+    assert agent._notes == ""
+    assert agent._walls == {}
+    assert agent._world == {}
+    assert agent._meta.state.reached == []
+    assert agent._history == []
+    assert agent._durable_memory_pending is None
 
 
 def test_history_from_payload_does_not_restore_conversation() -> None:
