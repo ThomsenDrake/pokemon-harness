@@ -163,10 +163,13 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   `serialize_history()`; anything you add there must be added to `restore_history()` too or
   it silently won't rewind with checkpoints.
 - Across harness process restarts the same durable fields also persist to a save-keyed
-  file (`POKEMON_AGENT_MEMORY_PATH`, default `<POKEMON_SAV_PATH>.memory.json`). Load is
-  deferred until WRAM identity is readable and is ignored when name/ID/play-time show a
-  different or later save. The file must stay game memory only — never conversation
-  history or env secrets.
+  file (`POKEMON_AGENT_MEMORY_PATH`, default `<POKEMON_SAV_PATH>.memory.json`). The
+  committed file is stamped with the last Continue/in-game save play time; live notes
+  go to `<memory>.live` so unsaved turns cannot make Continue reject the snapshot.
+  Load is deferred until WRAM identity is readable and is ignored when name/ID/play-time
+  show a different or later save. Resume/load_state sidecars skip that disk restore.
+  A ROM stem that does not match the battery save uses `states/shared/agent-memory-<rom>.json`.
+  The file must stay game memory only — never conversation history or env secrets.
 
 ## Human-in-the-loop steering
 

@@ -39,9 +39,11 @@ from harness.durable_memory import (
     history_from_payload,
     identity_from_status,
     identity_ready,
+    live_memory_path,
     load_memory_file,
     memory_mismatch_reason,
     memory_path_from_env,
+    play_time_minutes,
 )
 from harness.llm import (
     LLMCallError,
@@ -528,6 +530,14 @@ class GymAgent(PokemonAgent):
         self._durable_memory_dirty = False
         self._durable_memory_last_write = 0.0
         self._durable_memory_fingerprint: str | None = None
+        self._durable_memory_rom: str | None = None
+        # Play time of the cartridge save / Continue point this committed
+        # snapshot belongs to. Live WRAM time may run ahead until the next save.
+        self._durable_anchor_play_time: str | None = None
+        self._durable_anchor_play_minutes: int | None = None
+        self._durable_boot_committed = False
+        # Resume/load_state sidecars already restored checkpoint memory.
+        self._checkpoint_sidecar_applied = False
 
     # ── checkpoint round-trip (includes meta progress + notes + walls) ──
 
@@ -570,14 +580,23 @@ class GymAgent(PokemonAgent):
                 }
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
+            if isinstance(data.get("history"), list):
+                # Checkpoint sidecars carry conversation history; durable disk
+                # payloads deliberately omit it.
+                self._checkpoint_sidecar_applied = True
 
     def serialize_durable_memory(
         self,
         status: dict[str, Any] | None = None,
         rom_filename: str | None = None,
+        *,
+        anchored: bool = False,
     ) -> dict[str, Any]:
         status = status if status is not None else {}
         identity = identity_from_status(status, rom_filename)
+        if anchored and self._durable_anchor_play_time:
+            identity["play_time"] = self._durable_anchor_play_time
+            identity["play_minutes"] = self._durable_anchor_play_minutes
         history = self.serialize_history()
         goal = None
         try:
@@ -585,6 +604,41 @@ class GymAgent(PokemonAgent):
         except Exception:
             goal = None
         return durable_payload(history, identity=identity, goal=goal)
+
+    def _durable_rom_filename(self, state: dict[str, Any] | None = None) -> str | None:
+        if state is None:
+            try:
+                state = self.state()
+            except Exception:
+                state = {}
+        rom = str((state.get("rom") or {}).get("filename") or "") or None
+        if rom:
+            self._durable_memory_rom = rom
+        return rom or self._durable_memory_rom
+
+    def _committed_memory_path(self, rom_filename: str | None = None):
+        return memory_path_from_env(rom_filename or self._durable_memory_rom)
+
+    def _set_durable_anchor(self, status: dict[str, Any]) -> None:
+        play_time = status.get("play_time")
+        if isinstance(play_time, str) and play_time:
+            self._durable_anchor_play_time = play_time
+            self._durable_anchor_play_minutes = play_time_minutes(play_time)
+
+    def _ensure_resume_checkpoint(self) -> None:
+        """Give blackout/stall rollback a run-local target after Continue."""
+        if self._meta.state.last_checkpoint:
+            return
+        name = "resume-durable-memory"
+        try:
+            self.save_state(name)
+        except Exception as exc:
+            self._emit_safe(
+                "warning",
+                {"message": f"resume memory checkpoint failed: {exc}"},
+            )
+            return
+        self._meta.state.last_checkpoint = name
 
     def _clear_durable_fields(self) -> None:
         with self._lock:
@@ -598,7 +652,13 @@ class GymAgent(PokemonAgent):
         self._durable_memory_pending = None
         self._durable_memory_applied = False
         self._durable_memory_dirty = False
-        path = memory_path_from_env()
+        self._durable_boot_committed = False
+        if self._checkpoint_sidecar_applied:
+            # Resume/load_state already restored the checkpoint sidecar.
+            self._durable_memory_applied = True
+            return
+        rom = self._durable_rom_filename()
+        path = self._committed_memory_path(rom)
         loaded = load_memory_file(path)
         if loaded is None:
             self._durable_memory_applied = True
@@ -625,11 +685,12 @@ class GymAgent(PokemonAgent):
         if not identity_ready(identity):
             return
         reason = memory_mismatch_reason(pending, identity)
-        path = memory_path_from_env()
+        path = self._committed_memory_path(rom)
         if reason:
             self._clear_durable_fields()
             self._durable_memory_pending = None
             self._durable_memory_applied = True
+            self._set_durable_anchor(status)
             self._emit_safe(
                 "warning",
                 {
@@ -644,12 +705,43 @@ class GymAgent(PokemonAgent):
         self._durable_memory_pending = None
         self._durable_memory_applied = True
         self._durable_memory_dirty = False
+        self._set_durable_anchor(status)
+        if status.get("game_started") is True:
+            self._ensure_resume_checkpoint()
         self._emit_safe(
             "lifecycle",
             {"status": "durable_memory_restored", "path": str(path)},
         )
 
-    def _persist_durable_memory(self, *, force: bool = False) -> None:
+    def _maybe_commit_boot_snapshot(self, state: dict[str, Any] | None = None) -> None:
+        """Anchor the restart file to Continue play time without rewriting a later snapshot."""
+        if (
+            not self._durable_memory_applied
+            or self._durable_boot_committed
+            or self._checkpoint_sidecar_applied
+        ):
+            return
+        if state is None:
+            try:
+                state = self.state()
+            except Exception:
+                return
+        status = state.get("status") or {}
+        if status.get("game_started") is not True:
+            return
+        rom = self._durable_rom_filename(state)
+        identity = identity_from_status(status, rom)
+        if not identity_ready(identity):
+            return
+        path = self._committed_memory_path(rom)
+        if path.is_file():
+            self._set_durable_anchor(status)
+            self._durable_boot_committed = True
+            return
+        self._commit_durable_memory(status)
+        self._durable_boot_committed = True
+
+    def _persist_durable_memory(self, *, force: bool = False, commit: bool = False) -> None:
         if not self._durable_memory_applied:
             return
         try:
@@ -659,26 +751,44 @@ class GymAgent(PokemonAgent):
         status = state.get("status") or {}
         if status.get("game_started") is False:
             return
-        rom = str((state.get("rom") or {}).get("filename") or "") or None
+        rom = self._durable_rom_filename(state)
         identity = identity_from_status(status, rom)
         if not identity_ready(identity):
             return
-        payload = self.serialize_durable_memory(status, rom)
+        if self._durable_anchor_play_time is None:
+            self._set_durable_anchor(status)
+        # Live writes keep the current WRAM clock. Only a verified save/Continue
+        # commit stamps the snapshot with the cartridge play time.
+        payload = self.serialize_durable_memory(status, rom, anchored=commit)
         fingerprint = json.dumps(payload, sort_keys=True)
         now = time.monotonic()
         due = (now - self._durable_memory_last_write) >= DEFAULT_MEMORY_INTERVAL_SEC
         changed = fingerprint != self._durable_memory_fingerprint
-        if not force and not changed and not (self._durable_memory_dirty and due):
+        if not force and not commit and not changed and not (self._durable_memory_dirty and due):
             return
-        path = memory_path_from_env()
+        committed = self._committed_memory_path(rom)
+        path = committed if commit else live_memory_path(committed)
         try:
             atomic_write_json(path, payload)
+            if commit:
+                atomic_write_json(live_memory_path(committed), payload)
         except OSError as exc:
             self._emit_safe("warning", {"message": f"durable memory write failed: {exc}"})
             return
         self._durable_memory_fingerprint = fingerprint
         self._durable_memory_last_write = now
         self._durable_memory_dirty = False
+
+    def _commit_durable_memory(self, status: dict[str, Any] | None = None) -> None:
+        """Write the restart snapshot against the cartridge save just verified."""
+        if status is not None:
+            self._set_durable_anchor(status)
+        else:
+            try:
+                self._set_durable_anchor(self._status())
+            except Exception:
+                pass
+        self._persist_durable_memory(force=True, commit=True)
 
     # ── observation ────────────────────────────────────────────────────
 
@@ -1503,7 +1613,10 @@ class GymAgent(PokemonAgent):
         try:
             self._run_loop()
         finally:
+            # Live notes may be ahead of the cartridge save; keep the committed
+            # snapshot keyed to the last Continue/save play time.
             self._persist_durable_memory(force=True)
+            self._checkpoint_sidecar_applied = False
 
     def _run_loop(self) -> None:
         while not self.should_stop():
@@ -1517,6 +1630,7 @@ class GymAgent(PokemonAgent):
                 self.emit("lifecycle", {"status": "max_turns_reached", "turns": self._turn_counter})
                 return
             self._maybe_restore_durable_memory()
+            self._maybe_commit_boot_snapshot()
             status_now = self._status()
             self._meta.note_status(status_now)
             # Default is keep playing after a badge (and even after Champion).
@@ -2080,6 +2194,7 @@ class GymAgent(PokemonAgent):
         if result == "saved":
             self._ingame_save_clock = time.monotonic()
             self._pending_event_save = False
+            self._commit_durable_memory()
             self._ingame_save_failures = 0
             return True
         # Keep the event/interval due so a mistimed START is retried later,
@@ -2361,6 +2476,7 @@ class GymAgent(PokemonAgent):
             return True
         self._autoplay_continue_save()
         self._maybe_restore_durable_memory()
+        self._maybe_commit_boot_snapshot()
         # Keep the model off the title/main menu while a battery save is waiting
         # to Continue. A DOWN here would highlight NEW GAME.
         if (

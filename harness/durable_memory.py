@@ -54,15 +54,29 @@ def rom_stem(filename: str | None) -> str | None:
     return Path(str(filename)).stem or None
 
 
-def memory_path_from_env() -> Path:
-    """Configurable path; default next to the battery save, else states/shared/."""
+def memory_path_from_env(rom_filename: str | None = None) -> Path:
+    """Configurable path; default next to the battery save, else states/shared/.
+
+    When a battery save is configured but the loaded ROM stem does not match,
+    keep that save's memory untouched and use a ROM-scoped shared file instead.
+    """
     override = os.environ.get("POKEMON_AGENT_MEMORY_PATH", "").strip()
+    sav = os.environ.get("POKEMON_SAV_PATH", "").strip()
+    loaded_stem = rom_stem(rom_filename)
+    if sav and loaded_stem and Path(sav).stem != loaded_stem:
+        return STATES_DIR / "shared" / f"agent-memory-{loaded_stem}.json"
     if override:
         return Path(override)
-    sav = os.environ.get("POKEMON_SAV_PATH", "").strip()
     if sav:
         return Path(sav + ".memory.json")
+    if loaded_stem:
+        return STATES_DIR / "shared" / f"agent-memory-{loaded_stem}.json"
     return STATES_DIR / "shared" / "agent-memory.json"
+
+
+def live_memory_path(committed: Path) -> Path:
+    """Sidecar for in-session notes that may be ahead of the cartridge save."""
+    return Path(str(committed) + ".live")
 
 
 def identity_from_status(status: dict[str, Any], rom_filename: str | None = None) -> dict[str, Any]:
