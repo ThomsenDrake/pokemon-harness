@@ -11,7 +11,7 @@ CHONK_HOME="${CHONK_HOME:-/home/dt-admin/chonk}" # pragma: allowlist secret
 APP_DIR="${CHONK_APP_DIR:-$CHONK_HOME/app}"
 VENV_DIR="${CHONK_VENV_DIR:-$CHONK_HOME/venv}"
 PYTHON="${VENV_DIR}/bin/python"
-RUNTIME_DIR="${RUNTIME_DIRECTORY:-/run/chonk}"
+RUNTIME_DIR="${RUNTIME_DIRECTORY:-${CHONK_RUNTIME_DIR:-/run/chonk}}"
 BACKEND_URL="http://127.0.0.1:8000"
 
 if [[ ! -x "$PYTHON" ]]; then

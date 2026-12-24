@@ -625,6 +625,9 @@ def write_stream_status(path: Path | None, payload: dict) -> None:
     import json
     import tempfile
 
+    from env.stream_privacy import sanitize_status_payload
+
+    payload = sanitize_status_payload(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:

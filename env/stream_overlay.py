@@ -23,6 +23,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from env.frame_sink import GB_CGB_FPS
 from env.gamestate import BADGE_NAMES
+from env.stream_feeder import source_is_alive
+from env.stream_privacy import REBOOT_TEXT, THINKING_TEXT, sanitize_status_payload
 
 OUT_WIDTH = 1280
 OUT_HEIGHT = 720
@@ -48,6 +50,8 @@ TRANSPARENT = (0, 0, 0, 0)
 PLACEHOLDER_REASONING = "Waiting for agent status…"
 PLACEHOLDER_ACTION = "—"
 PLACEHOLDER_LOCATION = "Unknown"
+THINKING_REASONING = THINKING_TEXT
+REBOOT_REASONING = REBOOT_TEXT
 
 _BADGE_MARK = {
     "Boulder": "Bo",
@@ -111,11 +115,26 @@ class StatusReader:
     """Last-good status cache. Missing or malformed files never raise."""
 
     path: Path | None
+    alive_path: Path | None = None
     last_good: StreamStatus = field(default_factory=lambda: placeholder_status())
     last_mtime_ns: int | None = None
     last_raw: str | None = None
 
     def poll(self) -> StreamStatus:
+        status = self._poll_status()
+        if self.alive_path is not None and not source_is_alive(self.alive_path):
+            return StreamStatus(
+                location=status.location,
+                badges=status.badges,
+                party=status.party,
+                action=status.action,
+                reasoning=REBOOT_REASONING,
+                model=status.model,
+                placeholder=status.placeholder,
+            )
+        return status
+
+    def _poll_status(self) -> StreamStatus:
         if self.path is None:
             return self.last_good
         try:
@@ -167,7 +186,7 @@ def parse_stream_status(raw: str | bytes | None) -> StreamStatus | None:
         return None
     if not isinstance(payload, dict):
         return None
-    return status_from_mapping(payload)
+    return status_from_mapping(sanitize_status_payload(payload))
 
 
 def status_from_mapping(payload: dict[str, Any]) -> StreamStatus:
@@ -315,7 +334,11 @@ def run_overlay_writer(
     fps: float,
     poll_s: float = 0.1,
 ) -> None:
-    reader = StatusReader(path=status_path)
+    alive_raw = os.environ.get("POKEMON_STREAM_SOURCE_ALIVE_PATH", "").strip()
+    reader = StatusReader(
+        path=status_path,
+        alive_path=Path(alive_raw) if alive_raw else None,
+    )
     layout = layout_for(width, height)
     frame_size = layout.width * layout.height * 4
     current = overlay_rgba_bytes(reader.poll(), width, height)
@@ -420,7 +443,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     status_path = Path(args.status) if str(args.status).strip() else None
-    reader = StatusReader(path=status_path)
+    alive_raw = os.environ.get("POKEMON_STREAM_SOURCE_ALIVE_PATH", "").strip()
+    reader = StatusReader(
+        path=status_path,
+        alive_path=Path(alive_raw) if alive_raw else None,
+    )
     status = reader.poll()
 
     if args.png:
