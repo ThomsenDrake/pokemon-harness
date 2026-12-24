@@ -64,6 +64,12 @@ class FrameSinkEmulator:
     def read_memory_byte(self, address: int) -> int:
         return self._inner.read_memory_byte(address)
 
+    def read_rom_byte(self, bank: int, address: int) -> int:
+        reader = getattr(self._inner, "read_rom_byte", None)
+        if reader is None:
+            raise AttributeError("inner emulator has no banked ROM read")
+        return int(reader(bank, address))
+
     @property
     def sram_writeback_interval(self) -> float:
         return float(getattr(self._inner, "sram_writeback_interval", 0.0) or 0.0)

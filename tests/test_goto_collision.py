@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import patch
 
-from harness.examples.gym_agent import GymAgent
+from harness.examples.gym_agent import GymAgent, astar
 from tests.test_gym_agent import make_agent
 
 
@@ -28,7 +28,9 @@ class GridGame:
         self.width = width
         self.height = height
         self.x, self.y = start
-        self.facing = 0x0C  # RIGHT; blocked-press recording uses facing
+        self.facing = 0x0C  # SPRITE_FACING_RIGHT
+        self.font_loaded = 0
+        self.window_y = 0x90
         self.blocked = set(blocked or ())
         self.ledges = dict(ledges or {})
         self.npcs = set(npcs or ())
@@ -78,7 +80,10 @@ class GridGame:
                 "joy_ignore": 0,
                 "status_flags5": 0,
                 "walk_counter": 0,
-                "direction": self.facing,
+                "direction": 0,
+                "facing": self.facing,
+                "font_loaded": self.font_loaded,
+                "window_y": self.window_y,
             },
             "status": {
                 "game_started": True,
@@ -208,6 +213,90 @@ def test_blocked_step_is_learned_and_avoided_on_replan() -> None:
     _run_press(press_agent, press_game, ["RIGHT"])
     assert (press_game.x, press_game.y) == (1, 2)
     assert "1,2,RIGHT" in press_agent._walls.get(_MAP_ID, set())
+
+    # START-menu cursor movement must not become a learned overworld wall.
+    menu_game = GridGame(5, 5, start=(1, 2), blocked={(1, 3)})
+    menu_game.facing = 0x00
+    menu_game.font_loaded = 1
+    menu_game.window_y = 0
+    menu_agent = make_agent()
+    _run_press(menu_agent, menu_game, ["DOWN"])
+    assert menu_agent._walls == {}
+
+    # Idle wPlayerMovingDirection is 0; facing still has to come from the sprite.
+    idle = GridGame(5, 5, start=(1, 2), blocked={(2, 2)})
+    idle.facing = 0x0C
+    idle_agent = make_agent()
+    _run_press(idle_agent, idle, ["RIGHT"])
+    assert "1,2,RIGHT" in idle_agent._walls.get(_MAP_ID, set())
+
+
+def _walls_from_blocked(
+    width: int,
+    height: int,
+    blocked: set[tuple[int, int]],
+    hops: dict[tuple[int, int, str], tuple[int, int]],
+) -> set[str]:
+    walls: set[str] = set()
+    for y in range(height):
+        for x in range(width):
+            if (x, y) in blocked:
+                continue
+            for direction, (dx, dy) in _DELTA.items():
+                if (x, y, direction) in hops:
+                    continue
+                nx, ny = x + dx, y + dy
+                if not (0 <= nx < width and 0 <= ny < height) or (nx, ny) in blocked:
+                    walls.add(f"{x},{y},{direction}")
+    return walls
+
+
+def _bfs_presses(
+    start: tuple[int, int],
+    target: tuple[int, int],
+    walls: set[str],
+    hops: dict[tuple[int, int, str], tuple[int, int]],
+    bounds: tuple[int, int],
+) -> int | None:
+    from collections import deque
+
+    width, height = bounds
+    queue = deque([(start, 0)])
+    seen = {start}
+    while queue:
+        (x, y), cost = queue.popleft()
+        if (x, y) == target:
+            return cost
+        for direction, (dx, dy) in _DELTA.items():
+            if f"{x},{y},{direction}" in walls:
+                continue
+            land = hops.get((x, y, direction))
+            nx, ny = land if land is not None else (x + dx, y + dy)
+            if not (0 <= nx < width and 0 <= ny < height) or (nx, ny) in seen:
+                continue
+            seen.add((nx, ny))
+            queue.append(((nx, ny), cost + 1))
+    return None
+
+
+def test_astar_with_ledge_hops_matches_shortest_press_count() -> None:
+    # Manhattan overestimates remaining presses once a hop covers two tiles, so
+    # A* can return five presses for a route that takes four.
+    width, height = 4, 6
+    blocked = {(0, 2), (0, 4), (2, 1), (2, 3), (3, 2)}
+    hops = {
+        (2, 0, "DOWN"): (2, 2),
+        (0, 1, "DOWN"): (0, 3),
+        (3, 1, "DOWN"): (3, 3),
+        (2, 2, "DOWN"): (2, 4),
+        (0, 3, "DOWN"): (0, 5),
+    }
+    walls = _walls_from_blocked(width, height, blocked, hops)
+    path = astar((0, 0), (2, 4), walls, hops=hops, bounds=(width, height))
+    shortest = _bfs_presses((0, 0), (2, 4), walls, hops, (width, height))
+    assert path is not None
+    assert shortest == 4
+    assert len(path) == shortest
 
 
 def test_existing_goto_still_walks_an_open_path() -> None:

@@ -85,7 +85,13 @@ def read_collision_gen1(
         bank = 0 if address < 0x4000 else tileset_bank
         if read_rom_byte is not None:
             return int(read_rom_byte(bank, address))
+        # Switchable-bank tileset data is wrong if we read the currently mapped bank.
+        if address >= 0x4000:
+            raise RuntimeError("banked ROM read required for tileset data")
         return int(read_byte(address))
+
+    if read_rom_byte is None and (blocks_ptr >= 0x4000 or coll_ptr >= 0x4000):
+        return None
 
     passable_tiles = _read_collision_list(rom_byte, coll_ptr)
     if not passable_tiles:

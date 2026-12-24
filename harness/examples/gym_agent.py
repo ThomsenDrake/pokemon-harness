@@ -399,7 +399,12 @@ def astar(
         lo_y, hi_y = min(sy, ty) - pad, max(sy, ty) + pad
 
     def h(x: int, y: int) -> int:
-        return abs(x - tx) + abs(y - ty)
+        dist = abs(x - tx) + abs(y - ty)
+        # A ledge hop costs one press but covers two tiles, so Manhattan
+        # overestimates remaining presses and can make A* return a longer route.
+        if hop_map:
+            return (dist + 1) // 2
+        return dist
 
     open_heap: list[tuple[int, int, tuple[int, int]]] = [(h(sx, sy), 0, (sx, sy))]
     came: dict[tuple[int, int], tuple[tuple[int, int], str]] = {}
@@ -1326,17 +1331,32 @@ class GymAgent(PokemonAgent):
                 walls.discard(f"{x},{y},{d}")
 
     def _facing_direction(self) -> str | None:
-        facing = (self.state().get("pokemon") or {}).get("direction")
+        facing = (self.state().get("pokemon") or {}).get("facing")
         return {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}.get(facing) if isinstance(facing, int) else None
+
+    def _overworld_movement_attempt(self) -> bool:
+        """True only when a directional press is an overworld step, not a menu move."""
+        status = self._status()
+        if status.get("battle") or self._input_locked():
+            return False
+        pokemon = self.state().get("pokemon") or {}
+        font_loaded = pokemon.get("font_loaded")
+        window_y = pokemon.get("window_y")
+        if not isinstance(font_loaded, int) or not isinstance(window_y, int):
+            return False
+        if font_loaded & BIT_FONT_LOADED:
+            return False
+        return window_y == WINDOW_HIDDEN_Y
 
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         before_map = self._status().get("map_id")
         for button in buttons[:6]:
             before_xy = self._position(self._status())
             facing_before = self._facing_direction()
+            learn_wall = button in _DELTA and self._overworld_movement_attempt()
             self.press(button)
             self.sequence([{"type": "wait", "frames": 30}])
-            if button not in _DELTA:
+            if not learn_wall:
                 continue
             after_xy = self._position(self._status())
             after_map = self._status().get("map_id")
@@ -1344,7 +1364,7 @@ class GymAgent(PokemonAgent):
                 continue
             # A first press that only turns the player is not a wall. Record the
             # edge only when the player was already facing that direction.
-            if facing_before == button or facing_before is None:
+            if facing_before == button:
                 self._record_wall(before_map, before_xy[0], before_xy[1], button)
         after = self._status()
         x, y = self._position(after)

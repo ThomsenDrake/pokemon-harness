@@ -1,7 +1,12 @@
 """Gen 1 collision reader tests on synthetic WRAM/ROM bytes. No cartridge ROM."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from env.collision_gen1 import read_collision_gen1
+from env.emulator import FakeEmulator
+from env.frame_sink import FrameSinkConfig
+from env.frame_sink_emulator import FrameSinkEmulator
 from env.symbols import SymbolMap
 
 
@@ -20,7 +25,7 @@ def _symbols() -> SymbolMap:
     )
 
 
-def test_read_collision_gen1_marks_walls_and_down_ledge_hops() -> None:
+def test_read_collision_gen1_marks_walls_and_down_ledge_hops(tmp_path: Path) -> None:
     memory = {addr: 0 for addr in range(0xC000, 0xC200)}
     rom_bank1 = {addr: 0 for addr in range(0x4000, 0x4200)}
 
@@ -58,6 +63,9 @@ def test_read_collision_gen1_marks_walls_and_down_ledge_hops() -> None:
         memory[origin + 2 * stride + x] = 0
 
     def read_byte(address: int) -> int:
+        # The mapped switchable bank is a different bank from the tileset.
+        if 0x4000 <= address < 0x8000:
+            return 0xAA
         return int(memory.get(address, 0))
 
     def read_rom_byte(bank: int, address: int) -> int:
@@ -76,3 +84,26 @@ def test_read_collision_gen1_marks_walls_and_down_ledge_hops() -> None:
     hops = {(h["x"], h["y"], h["dir"], h["land_x"], h["land_y"]) for h in collision["hops"]}
     assert (0, 1, "DOWN", 0, 3) in hops
     assert not any(item[2] == "UP" for item in hops)
+
+    # Without a banked reader, switchable-bank tileset pointers must not be decoded
+    # from whichever ROM bank happens to be mapped.
+    assert read_collision_gen1(_symbols(), read_byte, None) is None
+
+    class BankedFake(FakeEmulator):
+        def read_memory_byte(self, address: int) -> int:
+            return read_byte(address)
+
+        def read_rom_byte(self, bank: int, address: int) -> int:
+            return read_rom_byte(bank, address)
+
+    wrapped = FrameSinkEmulator(
+        BankedFake(),
+        FrameSinkConfig(path=tmp_path / "collision.rgb", fps=30.0, enabled=True),
+    )
+    try:
+        wrapped_collision = read_collision_gen1(
+            _symbols(), wrapped.read_memory_byte, wrapped.read_rom_byte
+        )
+    finally:
+        wrapped.stop()
+    assert wrapped_collision == collision
