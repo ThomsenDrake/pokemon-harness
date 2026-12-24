@@ -13,6 +13,7 @@ This tree is installed by you on the host. Layout:
 | `/home/dt-admin/chonk/roms/pokeblue.gb` | ROM, mode 600 | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.sav` | Gen 1 battery save (`POKEMON_SAV_PATH`) | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.sav.live` | periodic/stop SRAM writeback; loaded on boot when newer and valid; original `.sav` stays unchanged | <!-- pragma: allowlist secret -->
+| `/home/dt-admin/chonk/roms/pokeblue.sav.memory.json` | Gym Agent notes/walls/maps/milestones keyed to the battery save (`POKEMON_AGENT_MEMORY_PATH` overrides) | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/roms/pokeblue.sym` | pret RAM labels (`POKEMON_SYM_PATH`) | <!-- pragma: allowlist secret -->
 | `/home/dt-admin/chonk/chonk.env` | non-secret settings, including `POKEMON_BUDGET_USD` | <!-- pragma: allowlist secret -->
 | `/run/chonk/` | runtime FIFOs and overlay status, mode 0700; owned by the stream unit |

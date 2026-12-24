@@ -1,0 +1,214 @@
+"""Save-keyed Gym Agent memory that survives process restarts.
+
+The live game resumes from the battery save; this file keeps notes, walls,
+visited maps, and milestone progress beside that save instead of under a
+run_id. The payload is game memory only — conversation history and process
+environment never go on disk.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from env.paths import STATES_DIR
+
+MEMORY_VERSION = 1
+MEMORY_WRITE_MODE = 0o600
+DURABLE_KEYS = (
+    "version",
+    "player_name",
+    "player_id",
+    "play_time",
+    "play_minutes",
+    "rom",
+    "notes",
+    "walls",
+    "world",
+    "meta",
+    "goal",
+)
+TITLE_DEBUG_PLAYER_NAME = "NINTEN"
+DEFAULT_MEMORY_INTERVAL_SEC = 30.0
+
+
+def play_time_minutes(value: Any) -> int | None:
+    if not isinstance(value, str) or ":" not in value:
+        return None
+    hours_text, minutes_text = value.split(":", 1)
+    try:
+        hours = int(hours_text)
+        minutes = int(minutes_text)
+    except ValueError:
+        return None
+    if hours < 0 or minutes < 0:
+        return None
+    return hours * 60 + minutes
+
+
+def rom_stem(filename: str | None) -> str | None:
+    if not filename:
+        return None
+    return Path(str(filename)).stem or None
+
+
+def memory_path_from_env() -> Path:
+    """Configurable path; default next to the battery save, else states/shared/."""
+    override = os.environ.get("POKEMON_AGENT_MEMORY_PATH", "").strip()
+    if override:
+        return Path(override)
+    sav = os.environ.get("POKEMON_SAV_PATH", "").strip()
+    if sav:
+        return Path(sav + ".memory.json")
+    return STATES_DIR / "shared" / "agent-memory.json"
+
+
+def identity_from_status(status: dict[str, Any], rom_filename: str | None = None) -> dict[str, Any]:
+    name = status.get("player_name")
+    player_id = status.get("player_id")
+    play_time = status.get("play_time")
+    return {
+        "player_name": name if isinstance(name, str) and name else None,
+        "player_id": player_id if isinstance(player_id, int) else None,
+        "play_time": play_time if isinstance(play_time, str) and play_time else None,
+        "play_minutes": play_time_minutes(play_time),
+        "rom": rom_stem(rom_filename),
+    }
+
+
+def identity_ready(identity: dict[str, Any]) -> bool:
+    """True once WRAM holds a real save identity, not the title debug name."""
+    name = identity.get("player_name")
+    if isinstance(name, str) and name and name != TITLE_DEBUG_PLAYER_NAME:
+        return True
+    play_minutes = identity.get("play_minutes")
+    if isinstance(play_minutes, int) and play_minutes > 0:
+        return True
+    player_id = identity.get("player_id")
+    return isinstance(player_id, int) and player_id > 0
+
+
+def memory_mismatch_reason(stored: dict[str, Any], current: dict[str, Any]) -> str | None:
+    """Why loaded memory must not be applied to the current save, or None."""
+    stored_rom = stored.get("rom")
+    current_rom = current.get("rom")
+    if (
+        isinstance(stored_rom, str)
+        and stored_rom
+        and isinstance(current_rom, str)
+        and current_rom
+        and stored_rom != current_rom
+    ):
+        return f"rom {stored_rom!r} != {current_rom!r}"
+
+    stored_id = stored.get("player_id")
+    current_id = current.get("player_id")
+    if (
+        isinstance(stored_id, int)
+        and isinstance(current_id, int)
+        and stored_id != current_id
+    ):
+        return f"player_id {stored_id} != {current_id}"
+
+    stored_name = stored.get("player_name")
+    current_name = current.get("player_name")
+    if (
+        isinstance(stored_name, str)
+        and stored_name
+        and stored_name != TITLE_DEBUG_PLAYER_NAME
+        and isinstance(current_name, str)
+        and current_name
+        and current_name != TITLE_DEBUG_PLAYER_NAME
+        and stored_name != current_name
+    ):
+        return f"player_name {stored_name!r} != {current_name!r}"
+
+    stored_minutes = stored.get("play_minutes")
+    if stored_minutes is None:
+        stored_minutes = play_time_minutes(stored.get("play_time"))
+    current_minutes = current.get("play_minutes")
+    if current_minutes is None:
+        current_minutes = play_time_minutes(current.get("play_time"))
+    if (
+        isinstance(stored_minutes, int)
+        and isinstance(current_minutes, int)
+        and stored_minutes > current_minutes
+    ):
+        return (
+            f"play_time {stored.get('play_time')!r} is ahead of save "
+            f"{current.get('play_time')!r}"
+        )
+    return None
+
+
+def durable_payload(
+    history: dict[str, Any],
+    *,
+    identity: dict[str, Any],
+    goal: str | None,
+) -> dict[str, Any]:
+    """Whitelist serialize_history fields that are safe to keep across restarts."""
+    payload = {
+        "version": MEMORY_VERSION,
+        "player_name": identity.get("player_name"),
+        "player_id": identity.get("player_id"),
+        "play_time": identity.get("play_time"),
+        "play_minutes": identity.get("play_minutes"),
+        "rom": identity.get("rom"),
+        "notes": str(history.get("notes") or ""),
+        "walls": history.get("walls") if isinstance(history.get("walls"), dict) else {},
+        "world": history.get("world") if isinstance(history.get("world"), dict) else {},
+        "meta": history.get("meta") if isinstance(history.get("meta"), dict) else {},
+        "goal": goal or "",
+    }
+    return {key: payload[key] for key in DURABLE_KEYS}
+
+
+def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Subset restore_history understands. Conversation history is omitted."""
+    return {
+        "notes": str(payload.get("notes") or ""),
+        "walls": payload.get("walls") if isinstance(payload.get("walls"), dict) else {},
+        "world": payload.get("world") if isinstance(payload.get("world"), dict) else {},
+        "meta": payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
+    }
+
+
+def load_memory_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return {key: raw[key] for key in DURABLE_KEYS if key in raw}
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Replace `path` with JSON using a same-dir temp file, fsync, and rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        os.fchmod(fd, MEMORY_WRITE_MODE)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, MEMORY_WRITE_MODE)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

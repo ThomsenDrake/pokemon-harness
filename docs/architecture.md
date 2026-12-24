@@ -18,6 +18,7 @@ Generated ROMs, save states, traces, and cloned upstream source are local-only a
 - `states/<run_id>/<name>.state` stores run-local checkpoints; matching `<name>.agent.json` sidecars store agent history when supplied.
 - `states/shared/bedroom.state` is the default shared starting point created by `scripts/setup.sh`.
 - `POKEMON_SAV_PATH` loads a 32 KiB Gen 1 battery save into cartridge RAM at emulator start when the save stem matches the ROM stem. A newer valid writeback at `POKEMON_SAV_WRITEBACK_PATH` or `<sav>.live` is preferred. Savestate loads replace that RAM; startup skips the checkpoint while the env var is set. SRAM is written back atomically on an interval (`POKEMON_SAV_WRITEBACK_INTERVAL_SEC`, default 60) and on stop.
+- Gym Agent durable memory (notes, walls, visited maps, milestones) is written atomically to `POKEMON_AGENT_MEMORY_PATH` or `<POKEMON_SAV_PATH>.memory.json` and reloaded on the next process start when the save identity still matches.
 
 ## API Shape
 

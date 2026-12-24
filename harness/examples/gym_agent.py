@@ -32,6 +32,17 @@ from dotenv import load_dotenv
 
 from env.pokered_names import MOVE_NAMES
 from harness import PokemonAgent
+from harness.durable_memory import (
+    DEFAULT_MEMORY_INTERVAL_SEC,
+    atomic_write_json,
+    durable_payload,
+    history_from_payload,
+    identity_from_status,
+    identity_ready,
+    load_memory_file,
+    memory_mismatch_reason,
+    memory_path_from_env,
+)
 from harness.llm import (
     LLMCallError,
     LLMCancelledError,
@@ -423,6 +434,22 @@ def _cached(text: str) -> dict[str, Any]:
     return gym_system_message(text)
 
 
+def _story_progress_line(status: dict[str, Any]) -> str | None:
+    """Compact Gen 1 story flags for the prompt. Empty when unlabeled/pregame."""
+    story = status.get("story")
+    if not isinstance(story, dict):
+        return None
+    starter = "yes" if story.get("got_starter") else "no"
+    parcel = story.get("oaks_parcel") or "none"
+    pokedex = "yes" if story.get("got_pokedex") else "no"
+    gyms = story.get("gyms_beaten") or status.get("badges") or []
+    gym_text = ", ".join(str(name) for name in gyms) if gyms else "none"
+    return (
+        f"STORY: starter {starter}; parcel {parcel}; pokedex {pokedex}; "
+        f"gyms {gym_text}"
+    )
+
+
 def _replay_assistant_content(content: Any) -> Any:
     """Keep Mistral thinking chunks replayable; coerce SDK objects to plain data."""
     if content is None or isinstance(content, str):
@@ -494,6 +521,13 @@ class GymAgent(PokemonAgent):
                 overworld_model=resolve_agent_model(),
             ),
         )
+        # Save-keyed durable memory (notes/walls/world/milestones). Loaded from
+        # disk at Play; applied only after WRAM identity matches the file.
+        self._durable_memory_pending: dict[str, Any] | None = None
+        self._durable_memory_applied = False
+        self._durable_memory_dirty = False
+        self._durable_memory_last_write = 0.0
+        self._durable_memory_fingerprint: str | None = None
 
     # ── checkpoint round-trip (includes meta progress + notes + walls) ──
 
@@ -535,6 +569,116 @@ class GymAgent(PokemonAgent):
                     int(k): v for k, v in world.items() if isinstance(v, dict)
                 }
             self._meta.restore(data.get("meta") or {})
+            self._durable_memory_dirty = True
+
+    def serialize_durable_memory(
+        self,
+        status: dict[str, Any] | None = None,
+        rom_filename: str | None = None,
+    ) -> dict[str, Any]:
+        status = status if status is not None else {}
+        identity = identity_from_status(status, rom_filename)
+        history = self.serialize_history()
+        goal = None
+        try:
+            goal = self._meta.goal(status) if status else None
+        except Exception:
+            goal = None
+        return durable_payload(history, identity=identity, goal=goal)
+
+    def _clear_durable_fields(self) -> None:
+        with self._lock:
+            self._notes = ""
+            self._walls = {}
+            self._world = {}
+        self._meta.restore({})
+
+    def _prepare_durable_memory(self) -> None:
+        """Read the save-keyed file at Play. Apply later, once identity is known."""
+        self._durable_memory_pending = None
+        self._durable_memory_applied = False
+        self._durable_memory_dirty = False
+        path = memory_path_from_env()
+        loaded = load_memory_file(path)
+        if loaded is None:
+            self._durable_memory_applied = True
+            return
+        self._durable_memory_pending = loaded
+        self._emit_safe(
+            "lifecycle",
+            {"status": "durable_memory_loaded", "path": str(path)},
+        )
+
+    def _maybe_restore_durable_memory(self, state: dict[str, Any] | None = None) -> None:
+        if self._durable_memory_applied:
+            return
+        pending = self._durable_memory_pending
+        if pending is None:
+            self._durable_memory_applied = True
+            return
+        state = state if state is not None else self.state()
+        status = state.get("status") or {}
+        rom = str((state.get("rom") or {}).get("filename") or "") or None
+        identity = identity_from_status(status, rom)
+        if not identity_ready(identity) and status.get("game_started") is not True:
+            return
+        if not identity_ready(identity):
+            return
+        reason = memory_mismatch_reason(pending, identity)
+        path = memory_path_from_env()
+        if reason:
+            self._clear_durable_fields()
+            self._durable_memory_pending = None
+            self._durable_memory_applied = True
+            self._emit_safe(
+                "warning",
+                {
+                    "message": (
+                        f"Ignoring durable memory at {path}: {reason}. "
+                        "Starting from empty notes/walls for this save."
+                    )
+                },
+            )
+            return
+        self.restore_history(history_from_payload(pending))
+        self._durable_memory_pending = None
+        self._durable_memory_applied = True
+        self._durable_memory_dirty = False
+        self._emit_safe(
+            "lifecycle",
+            {"status": "durable_memory_restored", "path": str(path)},
+        )
+
+    def _persist_durable_memory(self, *, force: bool = False) -> None:
+        if not self._durable_memory_applied:
+            return
+        try:
+            state = self.state()
+        except Exception:
+            return
+        status = state.get("status") or {}
+        if status.get("game_started") is False:
+            return
+        rom = str((state.get("rom") or {}).get("filename") or "") or None
+        identity = identity_from_status(status, rom)
+        if not identity_ready(identity):
+            return
+        payload = self.serialize_durable_memory(status, rom)
+        fingerprint = json.dumps(payload, sort_keys=True)
+        now = time.monotonic()
+        due = (now - self._durable_memory_last_write) >= DEFAULT_MEMORY_INTERVAL_SEC
+        changed = fingerprint != self._durable_memory_fingerprint
+        if not force and not changed and not (self._durable_memory_dirty and due):
+            return
+        path = memory_path_from_env()
+        try:
+            atomic_write_json(path, payload)
+        except OSError as exc:
+            self._emit_safe("warning", {"message": f"durable memory write failed: {exc}"})
+            return
+        self._durable_memory_fingerprint = fingerprint
+        self._durable_memory_last_write = now
+        self._durable_memory_dirty = False
 
     # ── observation ────────────────────────────────────────────────────
 
@@ -586,6 +730,12 @@ class GymAgent(PokemonAgent):
         lines.append(
             f"MONEY: ₽{status.get('money')} | BADGES: {', '.join(status.get('badges') or []) or 'none'}"
         )
+        story_line = _story_progress_line(status)
+        if story_line:
+            lines.append(story_line)
+        key_items = status.get("key_items") or []
+        if key_items:
+            lines.append("KEY ITEMS: " + ", ".join(str(name) for name in key_items))
         if self._battery_save_for_run(state):
             lines.append(SAVE_MENU_HINT)
             if (
@@ -705,6 +855,7 @@ class GymAgent(PokemonAgent):
         conns = status.get("connections") or {}
         if conns:
             entry["connections"].update(conns)
+        self._durable_memory_dirty = True
 
     # ── tools ──────────────────────────────────────────────────────────
 
@@ -868,6 +1019,7 @@ class GymAgent(PokemonAgent):
         if len(walls) < MAX_WALLS_PER_MAP:
             walls.add(f"{x},{y},{direction}")
         self._purge_boxed_tiles(walls, x, y)
+        self._durable_memory_dirty = True
 
     @staticmethod
     def _purge_boxed_tiles(walls: set[str], x: int, y: int) -> None:
@@ -1309,6 +1461,7 @@ class GymAgent(PokemonAgent):
             combined = (self._notes + "\n" + text).strip() if self._notes else text
             # Keep the newest content when over budget.
             self._notes = combined[-MAX_NOTES_CHARS:]
+            self._durable_memory_dirty = True
         return {"saved": True}
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1336,6 +1489,7 @@ class GymAgent(PokemonAgent):
                 self._history = [_cached(SYSTEM_PROMPT)]
         self._run_cost = 0.0
         self._continue_boot_done = False
+        self._prepare_durable_memory()
 
         # Pick the milestone journey for the loaded game: Fire Red (.gba) uses FRLG map ids.
         try:
@@ -1346,6 +1500,12 @@ class GymAgent(PokemonAgent):
         except Exception:
             pass
 
+        try:
+            self._run_loop()
+        finally:
+            self._persist_durable_memory(force=True)
+
+    def _run_loop(self) -> None:
         while not self.should_stop():
             # Headless benchmark stop conditions (scripts/bench.py): a turn cap and
             # "journey complete". The budget stop is handled inside the turn below.
@@ -1356,6 +1516,7 @@ class GymAgent(PokemonAgent):
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "max_turns_reached", "turns": self._turn_counter})
                 return
+            self._maybe_restore_durable_memory()
             status_now = self._status()
             self._meta.note_status(status_now)
             # Default is keep playing after a badge (and even after Champion).
@@ -1415,7 +1576,9 @@ class GymAgent(PokemonAgent):
                     })
                     return
                 if verdict["rolled_back"]:
+                    self._persist_durable_memory(force=True)
                     continue  # state (and our history/notes) were restored
+                self._persist_durable_memory()
 
     def _battery_save_configured(self) -> bool:
         return bool(os.environ.get("POKEMON_SAV_PATH", "").strip())
@@ -2197,6 +2360,7 @@ class GymAgent(PokemonAgent):
         if self._enter_frlg_route1_from_pallet():
             return True
         self._autoplay_continue_save()
+        self._maybe_restore_durable_memory()
         # Keep the model off the title/main menu while a battery save is waiting
         # to Continue. A DOWN here would highlight NEW GAME.
         if (
@@ -2224,6 +2388,7 @@ class GymAgent(PokemonAgent):
             with self._lock:
                 joined = " ".join(steer)
                 self._notes = ((self._notes + "\n[HUMAN] " + joined).strip())[-MAX_NOTES_CHARS:]
+                self._durable_memory_dirty = True
         status = self._status()
         self._update_world(status)
         observation = self._observation_text(status, steer=steer)
