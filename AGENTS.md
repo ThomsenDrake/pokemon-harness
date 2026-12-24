@@ -134,6 +134,13 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
 
 - `harness/meta.py` owns the milestone list; the UI's `JourneyPanel` mirrors it by key.
   **If you add/rename a milestone, update `ui/src/journey/JourneyPanel.tsx` too.**
+- The current milestone is chosen from game state, not from the reached-counter, so
+  Continue from a save resumes on the right goal. Before any badge, a real party
+  Pokemon plus the current map select the pre-Boulder step (Route 1 with a starter
+  means Reach Viridian City, not Leave the bedroom). After Boulder, badge flags
+  (then Elite Four / Champion state) select the next badge. Default is to keep
+  playing; `POKEMON_STOP_AFTER_BADGE=1` restores the old stop-after-badge benchmark
+  behavior.
 - Milestones are strictly ordered: the scan stops at the first unreached one, so a later
   map can't fire early (Pewter City won't count while you're still in the bedroom).
 - Blackout (party wipe) detection runs BEFORE milestone scanning — a respawn can land on

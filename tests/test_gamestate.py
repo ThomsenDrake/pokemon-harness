@@ -71,6 +71,7 @@ _LABELS = {
     "wStatusFlags6": 0xD732,
     "wUpdateSpritesEnabled": 0xCFCB,
     "wObtainedBadges": 0xD356,
+    "wElite4Flags": 0xD734,
     "wPokedexOwned": 0xD2F7,
     "wPokedexSeen": 0xD30A,
     "wPlayTimeHours": 0xDA41,
@@ -104,6 +105,7 @@ def test_read_game_status_full_snapshot() -> None:
     assert status["map_id"] == 38
     assert status["map_name"] == "Reds House 2F"
     assert status["badges"] == ["Boulder", "Cascade"]
+    assert status["champion"] is False
     assert status["pokedex_owned"] == 3
     assert status["pokedex_seen"] == 8
     assert status["play_time"] == "2:07"
@@ -158,6 +160,7 @@ def test_read_game_status_pregame_hides_pallet_town_and_garbage() -> None:
     assert status["map_name"] == "title screen"
     assert status["party"] == []
     assert status["badges"] == []
+    assert status["champion"] is False
     assert status["battle"] is None
     assert status["exits"] == []
     assert status["connections"] == {}
@@ -187,6 +190,19 @@ def test_read_game_status_save_loaded_menu_stays_pregame() -> None:
     assert status["map_name"] == "title screen"
     assert status["party"] == []
     assert status["badges"] == []
+
+
+def test_read_game_status_champion_from_elite4_flag_or_hall_of_fame() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+    memory = _build_memory()
+    memory[0xD734] = 0b0000_0001  # wElite4Flags BIT_UNUSED_BEAT_ELITE_4
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["champion"] is True
+
+    memory = _build_memory()
+    memory[0xD35E] = 118  # Hall Of Fame
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["champion"] is True
 
 
 def test_read_game_status_battle_keeps_location_with_sprites_disabled() -> None:

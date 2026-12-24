@@ -42,7 +42,13 @@ from harness.llm import (
     provider_from_env,
     resolve_agent_model,
 )
-from harness.meta import FRLG_MILESTONES, MetaConfig, MetaHarness, default_escalation_model
+from harness.meta import (
+    FRLG_MILESTONES,
+    POST_BOULDER_KEYS,
+    MetaConfig,
+    MetaHarness,
+    default_escalation_model,
+)
 
 load_dotenv()
 
@@ -56,6 +62,11 @@ def _gym_budget_usd() -> float:
 
 
 BUDGET_USD = _gym_budget_usd()
+
+
+def _stop_after_badge_enabled() -> bool:
+    raw = os.environ.get("POKEMON_STOP_AFTER_BADGE", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 # A Gen 1 step takes ~16 frames AFTER the input registers, and pressing a
 # direction you are not facing spends ~8 frames just turning. Read position
 # only after the step animation has fully committed.
@@ -135,8 +146,7 @@ INGAME_SAVE_REQUIRED_LABELS = (
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
 Red/Blue or Pokemon Fire Red; trust the LOCATION, EXITS, CONNECTIONS, battle state, \
-and GOAL lines in each observation. Your mission is to get the Boulder Badge from \
-Brock's gym in Pewter City.
+and GOAL lines in each observation. Follow the current GOAL. End goal: beat the Elite Four.
 
 How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
@@ -602,7 +612,7 @@ class GymAgent(PokemonAgent):
             self._loop_streak = 0
         if self._notes:
             lines.append(f"NOTES: {self._notes}")
-        lines.append(f"GOAL: {self._meta.goal()}")
+        lines.append(f"GOAL: {self._meta.goal(status)}")
         return "\n".join(lines)
 
     def _is_looping(self, map_id: Any, x: Any, y: Any) -> bool:
@@ -1033,14 +1043,19 @@ class GymAgent(PokemonAgent):
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "max_turns_reached", "turns": self._turn_counter})
                 return
-            milestone = self._meta.current_milestone()
-            if milestone is None:
-                # Boulder is the last milestone, so the awarding turn never
-                # reaches another start-of-turn save. Flush leftover dialogue
-                # and write the badge before the run exits.
+            status_now = self._status()
+            self._meta.note_status(status_now)
+            # Default is keep playing after a badge (and even after Champion).
+            # Benchmarks opt in with POKEMON_STOP_AFTER_BADGE=1.
+            if _stop_after_badge_enabled() and (
+                status_now.get("badges") or status_now.get("champion")
+            ):
+                # Flush leftover reward dialogue and write the badge before exit.
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "all_milestones_complete"})
                 return
+            milestone = self._meta.current_milestone(status_now)
+            goal_label = milestone.label if milestone is not None else "Champion"
             # Stall abort: reset the clock whenever a new milestone lands; bail if it's
             # been silent too long (stuck looping past the rollback budget).
             reached = len(self._meta.state.reached)
@@ -1054,7 +1069,6 @@ class GymAgent(PokemonAgent):
                     "turns_since_milestone": self._turn_counter - self._stall_base_turn,
                 })
                 return
-            goal_label = milestone.label
             with self.turn(goal=goal_label):
                 restore_speed: str | None = None
                 state = self.state()
@@ -1612,6 +1626,23 @@ class GymAgent(PokemonAgent):
         else:
             self._frozen_xy = xy
             self._frozen_turns = 0
+        # Only the first starter/rival sequence. A later Oak visit (parcel, National
+        # Dex, Champion) can sit still in the same lab; reloading the shared
+        # post-starter state would replace the live campaign.
+        if status.get("badges") or status.get("champion"):
+            return False
+        past_starter = {
+            "viridian-city",
+            "deliver-parcel",
+            "route-2",
+            "viridian-forest",
+            "pewter-city",
+            "ready-for-gym",
+            "pewter-gym",
+            "boulder-badge",
+        }
+        if any(key in past_starter or key in POST_BOULDER_KEYS for key in self._meta.state.reached):
+            return False
         map_id = status.get("map_id")
         state_name_by_lab = {
             40: "post-starter",  # Gen 1 Oak's Lab
@@ -1984,9 +2015,16 @@ class GymAgent(PokemonAgent):
                 "reasoning": reasoning
                 if reasoning is not None
                 else (getattr(response, "reasoning", None) if response else None),
+                "goal": self._overlay_goal(status),
                 "model": getattr(response, "model", None) if response else self._meta.model(),
             },
         )
+
+    def _overlay_goal(self, status: dict[str, Any]) -> str:
+        milestone = self._meta.current_milestone(status)
+        if milestone is None:
+            return "Champion"
+        return milestone.label
 
     def _observation_brief(self, status: dict[str, Any]) -> str:
         state = self.state()

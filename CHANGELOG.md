@@ -1,8 +1,23 @@
 # Changelog
 
+## 2026-12-24
+
+### Fixed
+- `harness/meta.py` — pre-badge milestone selection uses the party and current map, so a Continue on Route 1 with a starter and no badges sets the goal to Viridian City instead of leaving the bedroom. Catch-up still writes one resume checkpoint rather than early milestone saves.
+
+### Added
+- `harness/examples/gym_agent.py`, `env/stream_privacy.py`, `env/stream_overlay.py` — overlay status includes the current goal label. The field is allowlisted and sanitized before it can reach the HUD.
+
 ## 2026-12-23
 
 ### Added
+- `harness/meta.py` — after the Boulder Badge the journey continues through Cascade, Thunder, Rainbow, Soul, Marsh, Volcano, Earth, Elite Four, and Champion. Current post-Boulder milestone is selected from badge flags (and Champion/Hall of Fame state) so a Continue resume is correct. Goals stay one coarse hint plus `End goal: beat the Elite Four.`
+- `harness/examples/gym_agent.py` — the run no longer ends when a badge is earned. `POKEMON_STOP_AFTER_BADGE=1` restores the old stop (and still flushes the post-badge in-game save). Unset/`0` keeps playing, including after Champion.
+- `env/gamestate.py`, `env/gamestate_gen3.py` — expose `champion` from the Gen 1 Elite Four beat flag / Hall of Fame map and the Fire Red game-clear flag / Hall of Fame map.
+- `tests/test_meta.py`, `tests/test_gym_agent.py` — milestone selection from badge flags, resume catch-up as a single resume checkpoint, continue-after-Boulder with Cascade as the next goal, opt-in stop, and a later Oak's Lab visit that does not reload the post-starter save.
+- `deploy/chonk.env.example`, `docs/streaming.md`, `README.md` — document `POKEMON_STOP_AFTER_BADGE`.
+- `ui/src/journey/JourneyPanel.tsx` — journey dots continue through Champion. The tracker scrolls horizontally when the track is wider than the panel.
+- `agents.yaml` — gym agent description now says it plays toward the Elite Four.
 - `env/stream_feeder.py` — stream-side hold-last feeder. Opens harness RGB/PCM FIFOs `O_RDWR`, repeats the last frame at a constant rate with silent audio when the writer disappears, and resumes when the harness returns.
 - `env/stream_privacy.py` — allowlist and redact overlay/status text so paths, hosts, URLs, keys, and tracebacks cannot reach the HUD.
 - `tests/test_stream_feeder.py` — feeder keeps emitting after the writer exits and resumes; audio still flows when the video pipe is full; local compose file output stays continuous across a producer restart at 60 fps; FIFO file recordings still end on producer EOF.
@@ -38,6 +53,8 @@
 - `deploy/chonk.env.example`, `deploy/README.md`, `deploy/chonk-harness-start.sh` — set `POKEMON_SAV_PATH` to the host `pokeblue.sav`. If the env file omits it and `~/chonk/roms/pokeblue.sav` exists, the start script uses that file.
 
 ### Fixed
+- `harness/examples/gym_agent.py` — Oak's lab softlock skip ignores later lab visits once a badge, Champion, or a post-starter milestone is already reached, so a stationary conversation cannot reload the shared post-starter save.
+- `harness/meta.py` — badge catch-up records inferred milestones without saving the live campaign under early milestone names, then writes one `resume-<milestone>` checkpoint.
 - `harness/examples/gym_agent.py` — skip START→SAVE when cartridge SRAM is not a valid Gen 1 save, so a blank shared checkpoint cannot be written over a live battery file. Badge and Pokécenter saves also run after the turn and again before journey completion, so Boulder is written even when that fight ends the run.
 - Battery saves named `.sav` never reached cartridge RAM. `PyBoyEmulator` constructed PyBoy without `ram_file`, and PyBoy 2.7 only auto-loads `<rom>.ram` (`pokeblue.gb.ram`), not `pokeblue.sav`. A later `/api/load-state` also replaces cartridge RAM, so a startup savestate could hide CONTINUE even after SRAM was present.
 

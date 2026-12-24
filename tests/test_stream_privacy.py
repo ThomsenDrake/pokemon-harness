@@ -98,6 +98,28 @@ def test_sanitize_status_payload_allowlists_party_fields() -> None:
     assert "debug_path" not in cleaned["party_hp"][0]
 
 
+def test_goal_field_is_allowlisted_and_sanitized(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+    write_stream_status(
+        path,
+        {
+            "location": "Route 1",
+            "goal": "Reach Viridian City /home/drake/secret",
+            "action": "walk north",
+            "reasoning": "Heading to Viridian.",
+            "prompt": "Leave the bedroom",
+        },
+    )
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert "prompt" not in raw
+    assert raw["goal"].startswith("Reach Viridian City")
+    assert "/home/" not in raw["goal"]
+    parsed = parse_stream_status(path.read_text(encoding="utf-8"))
+    assert parsed is not None
+    assert parsed.goal.startswith("Reach Viridian City")
+    assert "/home/" not in parsed.goal
+
+
 def test_status_reader_shows_reboot_note_when_source_is_down(tmp_path: Path) -> None:
     status_path = tmp_path / "status.json"
     alive_path = tmp_path / "source_alive"

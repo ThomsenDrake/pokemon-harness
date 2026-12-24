@@ -40,8 +40,10 @@ BADGE_NAMES = (
 # wIsInBattle keeps a fight from looking pre-game.
 # pokeblue.sym: 00:cfcb wUpdateSpritesEnabled, 00:d057 wIsInBattle.
 BIT_GAME_TIMER_COUNTING = 0
+BIT_BEAT_ELITE_4 = 0  # pret wElite4Flags, set when the Hall of Fame saves
 SPRITES_ENABLED = 1
 PREGAME_LOCATION = "title screen"
+HALL_OF_FAME_MAP = 118
 
 # Gen 1 text encoding — the subset that appears in names.
 _CHARMAP: dict[int, str] = {0x50: "", 0x7F: " ", 0xBA: "é", 0xE3: "-", 0xE6: "?", 0xE7: "!", 0xE8: "."}
@@ -151,6 +153,12 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
     else:
         out["badges"] = []
 
+    elite_addr = addr("wElite4Flags")
+    champion = map_id == HALL_OF_FAME_MAP
+    if elite_addr is not None:
+        champion = champion or bool(read_byte(elite_addr) & (1 << BIT_BEAT_ELITE_4))
+    out["champion"] = champion
+
     owned_addr = addr("wPokedexOwned")
     seen_addr = addr("wPokedexSeen")
     out["pokedex_owned"] = _bit_count(read_byte, owned_addr, 19) if owned_addr is not None else None
@@ -177,6 +185,7 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
         out["badges"] = []
         out["party"] = []
         out["battle"] = None
+        out["champion"] = False
     return out
 
 

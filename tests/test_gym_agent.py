@@ -215,6 +215,26 @@ def test_lab_softlock_skip_uses_gen1_post_starter_state() -> None:
     load_state.assert_called_once_with("post-starter")
 
 
+def test_lab_softlock_skip_ignores_later_lab_visit() -> None:
+    agent = make_agent()
+    agent._frozen_xy = (40, 5, 3)
+    agent._frozen_turns = 6
+    state = {
+        "pokemon": {"x": 5, "y": 3},
+        "status": {
+            "map_id": 40,
+            "badges": ["Boulder", "Cascade"],
+            "champion": True,
+            "party": [{"nickname": "SQUIRTLE", "level": 55, "hp": 80, "max_hp": 80}],
+        },
+    }
+    with patch.object(agent, "state", return_value=state), \
+         patch.object(agent, "load_state") as load_state, \
+         patch.object(agent, "emit"):
+        assert agent._recover_lab_softlock() is False
+    load_state.assert_not_called()
+
+
 def test_lab_softlock_skip_uses_frlg_post_starter_state() -> None:
     agent = make_agent()
     agent._frozen_xy = (1027, 8, 5)
@@ -779,7 +799,7 @@ def _safe_overworld_state(**pokemon_overrides):
             "map_id": 12,
             "map_name": "Route 1",
             "badges": [],
-            "party": [{"nickname": "SQUIRTLE", "level": 8}],
+            "party": [{"nickname": "SQUIRTLE", "level": 8, "hp": 20, "max_hp": 24}],
         },
         "sram": {"valid": True, "checksum": 17, "fingerprint": "before-save"},
     }
@@ -855,7 +875,7 @@ class FakeIngameSaveGame:
                 "map_id": 12,
                 "map_name": "Route 1",
                 "badges": list(self.badges),
-                "party": [{"nickname": "SQUIRTLE", "level": 8}],
+                "party": [{"nickname": "SQUIRTLE", "level": 8, "hp": 20, "max_hp": 24}],
             },
             "sram": {
                 "valid": self.sram_valid,
@@ -1157,6 +1177,7 @@ def test_ingame_save_skipped_when_sram_invalid(monkeypatch) -> None:
 def test_boulder_badge_saves_before_journey_complete(monkeypatch) -> None:
     monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
     monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    monkeypatch.setenv("POKEMON_STOP_AFTER_BADGE", "1")
     monkeypatch.delenv("POKEMON_MAX_TURNS", raising=False)
     monkeypatch.delenv("POKEMON_STALL_TURNS", raising=False)
     agent = make_agent()
@@ -1169,7 +1190,10 @@ def test_boulder_badge_saves_before_journey_complete(monkeypatch) -> None:
             self.config = SimpleNamespace(budget_usd=999.0)
             self.milestones: list = []
 
-        def current_milestone(self):
+        def note_status(self, _status) -> None:
+            return None
+
+        def current_milestone(self, _status=None):
             if self.complete:
                 return None
             return type("M", (), {"label": "Beat Brock — Boulder Badge", "key": "boulder-badge"})()
@@ -1206,4 +1230,51 @@ def test_boulder_badge_saves_before_journey_complete(monkeypatch) -> None:
     assert "START" in game.presses
     assert game.fingerprint == "after-save"
     assert game.phase == "overworld"
+
+
+def test_boulder_badge_continues_and_advances_objective(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    monkeypatch.delenv("POKEMON_STOP_AFTER_BADGE", raising=False)
+    monkeypatch.delenv("POKEMON_MAX_TURNS", raising=False)
+    monkeypatch.delenv("POKEMON_STALL_TURNS", raising=False)
+    agent = make_agent()
+    agent._meta._save = lambda _name: None
+    game = FakeIngameSaveGame(start_cursor=3)
+    agent._last_save_badges = ()
+    agent._last_save_map_id = 12
+    agent._ingame_save_clock = 100.0
+    turns = {"n": 0}
+    lifecycle: list[str] = []
+
+    def award_boulder() -> bool:
+        turns["n"] += 1
+        if turns["n"] == 1:
+            game.badges = ["Boulder"]
+        return True
+
+    def emit(event_type: str, payload: dict, **_kwargs) -> None:
+        if event_type == "lifecycle":
+            lifecycle.append(str(payload.get("status")))
+
+    agent._meta._emit = emit
+
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit", side_effect=emit), \
+         patch.object(agent, "should_stop", side_effect=lambda: turns["n"] >= 2), \
+         patch.object(agent, "_play_one_turn", side_effect=award_boulder), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=100.0):
+        agent.run()
+
+    assert turns["n"] == 2
+    assert "all_milestones_complete" not in lifecycle
+    current = agent._meta.current_milestone(game.state()["status"])
+    assert current is not None and current.key == "cascade-badge"
+    goal = agent._meta.goal(game.state()["status"])
+    assert "Cascade Badge" in goal
+    assert "Cerulean" in goal
+    assert "START" in game.presses
+    assert game.fingerprint == "after-save"
 

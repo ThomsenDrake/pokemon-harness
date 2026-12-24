@@ -89,6 +89,7 @@ def test_read_game_status_gen3() -> None:
     assert status["map_name"] == "Pallet Town Players House 1F"
     assert status["position"] == {"x": 6, "y": 7}
     assert status["badges"] == ["Boulder"]
+    assert status["champion"] is False
 
     assert len(status["party"]) == 1
     mon = status["party"][0]
@@ -215,6 +216,14 @@ def test_read_game_status_gen3_ignores_resolved_battle_outcome() -> None:
     status = read_game_status_gen3(SymbolMap(labels=dict(_LABELS)), lambda address: memory.get(address, 0))
 
     assert status["battle"] is None
+
+
+def test_read_game_status_gen3_champion_from_game_clear_flag() -> None:
+    memory = _build_memory()
+    # FLAG_SYS_GAME_CLEAR 0x82C -> byte 0x105 bit 4
+    memory[SB1 + 0x0EE0 + 0x105] = 0b0001_0000
+    status = read_game_status_gen3(SymbolMap(labels=dict(_LABELS)), lambda address: memory.get(address, 0))
+    assert status["champion"] is True
 
 
 def test_read_game_status_gen3_unloaded_saveblocks() -> None:
