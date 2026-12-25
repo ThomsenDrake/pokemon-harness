@@ -5774,23 +5774,45 @@ class GymAgent(PokemonAgent):
             return True
         return False
 
-    def _tick_objective(self, status: dict[str, Any], pokemon: dict[str, Any]) -> None:
-        objective = self._meta.objective(status, set(self._world))
+    def _note_objective_error(self, objective: Any) -> None:
         guidance = self._meta.guidance
-        if guidance.error:
-            self.emit("objective_error", {
-                "error": guidance.error, "objective": objective.key if objective else None,
-                "tier": guidance.tier, "objective_turns": guidance.objective_turns,
-                "exploration_turns": guidance.exploration_turns,
-            })
+        error = guidance.error or "objective_error"
+        if guidance.logged_error == error:
             return
-        if objective is not None:
-            # Battle wipes and the healing animation can precede other input locks.
-            paused = (
-                self._loop_count_paused(status, pokemon) or self._warp_in_progress(pokemon)
-                or pokemon.get("sprites_enabled") == 0xFF
-            )
-            self.emit("objective", guidance.tick(objective, objective.bits, self._route_epoch, paused))
+        guidance.logged_error = error
+        self._emit_safe("objective_error", {
+            "error": error, "objective": objective.key if objective else None,
+            "tier": guidance.tier, "objective_turns": guidance.objective_turns,
+            "exploration_turns": guidance.exploration_turns,
+        })
+
+    def _tick_objective(self, status: dict[str, Any], pokemon: dict[str, Any]) -> None:
+        guidance = self._meta.guidance
+        hint = (
+            guidance.key, guidance.exploration_turns, guidance.objective_turns, guidance.tier,
+            guidance.last_objective, guidance._epoch, guidance._seen_bits, set(guidance._advances),
+        )
+        try:
+            objective = self._meta.objective(status, set(self._world))
+            if guidance.error:
+                self._note_objective_error(objective)
+                return
+            guidance.logged_error = None
+            if objective is not None:
+                # Battle wipes and the healing animation can precede other input locks.
+                paused = (
+                    self._loop_count_paused(status, pokemon) or self._warp_in_progress(pokemon)
+                    or pokemon.get("sprites_enabled") == 0xFF
+                )
+                self.emit("objective", guidance.tick(objective, objective.bits, self._route_epoch, paused))
+        except Exception as exc:
+            (
+                guidance.key, guidance.exploration_turns, guidance.objective_turns, guidance.tier,
+                guidance.last_objective, guidance._epoch, guidance._seen_bits, advances,
+            ) = hint
+            guidance._advances = advances
+            guidance.error = type(exc).__name__
+            self._note_objective_error(guidance.last_objective)
 
     def _play_one_turn(self) -> bool:
         """Run one agent turn. False when an LLM failure skipped the decision (not gameplay)."""

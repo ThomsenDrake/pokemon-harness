@@ -3,6 +3,7 @@
 ## 2026-12-25
 
 ### Fixed
+- `harness/objectives.py`, `harness/meta.py`, `harness/examples/gym_agent.py` — malformed or missing campaign snapshot fields (`event_bits`, party `moves`) and exceptions during objective selection no longer escape the Gym Agent turn. Evaluation keeps the previous objective and hint counters, logs one `objective_error` per occurrence, and the turn continues. `_tick_objective` also swallows later guidance failures so a bad tick cannot idle the live loop.
 - `env/gamestate.py` preserves the main game snapshot when an optional campaign read fails. `harness/meta.py` and the Gym Agent keep the last valid objective, pause hint counters and log `objective_error` until evaluation succeeds. Tests cover recovery during play, town visits and the Saffron gate.
 
 ### Added
