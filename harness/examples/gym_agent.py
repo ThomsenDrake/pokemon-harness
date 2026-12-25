@@ -2309,6 +2309,35 @@ class GymAgent(PokemonAgent):
             return False
         return (x, y) in self._reachable_from(status, seed_x, seed_y)
 
+    def _goto_planner_succeeds(
+        self,
+        status: dict[str, Any],
+        x: int,
+        y: int,
+        tx: int,
+        ty: int,
+    ) -> bool:
+        """True when goto can stand on the target or face it from a neighbour."""
+        warp_tiles = self._warp_tiles(status)
+        map_id = status.get("map_id")
+        path_tx, path_ty = tx, ty
+        if self._solid_goto_tile(status, tx, ty):
+            approach = self._goto_approach_tile(
+                status, map_id, x, y, tx, ty, warp_tiles
+            )
+            if approach is None:
+                return False
+            path_tx, path_ty = approach
+        walls, hops, bounds = self._pathing_walls(status, map_id)
+        return (path_tx, path_ty) in reachable_tiles(
+            (x, y),
+            walls,
+            avoid=warp_tiles,
+            hops=hops,
+            bounds=bounds,
+            extra_points=((path_tx, path_ty),),
+        )
+
     def _cap_failed_gotos(self) -> None:
         if len(self._failed_gotos) <= MAX_FAILED_GOTOS:
             return
@@ -2399,7 +2428,6 @@ class GymAgent(PokemonAgent):
             and isinstance(y, int)
         ):
             return []
-        reachable = self._reachable_from(status, x, y)
         kept: list[dict[str, int]] = []
         visible: list[dict[str, int]] = []
         changed = False
@@ -2407,7 +2435,9 @@ class GymAgent(PokemonAgent):
             same_area = entry["map_id"] == map_id and self._same_pocket(
                 status, x, y, entry["seed_x"], entry["seed_y"]
             )
-            if same_area and (entry["tx"], entry["ty"]) in reachable:
+            if same_area and self._goto_planner_succeeds(
+                status, x, y, entry["tx"], entry["ty"]
+            ):
                 changed = True
                 continue
             kept.append(entry)

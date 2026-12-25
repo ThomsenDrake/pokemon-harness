@@ -3,10 +3,12 @@
 ## 2026-12-25
 
 ### Fixed
+- `harness/examples/gym_agent.py` — FAILED GOTOS entries are re-checked against the current `goto` planner when the observation is built. A record whose target is now reachable, including a solid object/sprite/impassable tile with a reachable adjacent approach, is dropped from the observation and from persisted memory. Entries that still have no path stay. `arrived_adjacent` / `facing_target` still clear the matching record and do not record a failure. Old memory files with the same `failed_gotos` tuples still load.
 - `harness/examples/gym_agent.py` — `goto` to a non-walkable object, sprite, or impassable background tile now paths to the nearest reachable adjacent tile and faces the target instead of returning `no_path`. The result tells the model it arrived adjacent and should press A; A is not pressed automatically. If no adjacent tile is reachable, `goto` still returns `no_path`. Facing uses a turn-length press so a ledge takeoff does not hop, and approach tiles skip warps unless the player is already standing on one. The `goto` tool description notes this in one line.
 - `harness/objectives.py`, `harness/examples/gym_agent.py` — campaign objectives now carry the map ids where that objective is carried out. While the current objective is unfinished and those maps include the current map, EXITS still lists each warp factually but omits the `not taken yet` lure. Other maps keep the unused-exit label.
 
 ### Added
+- `tests/test_failed_goto_memory.py` — a stale failed-goto record for a solid tile with a reachable neighbour is dropped from the observation and memory, a genuinely unreachable tile stays, old-format memory json with those records still loads, and `arrived_adjacent` clears the matching record without recording a failure.
 - `tests/test_goto_interact.py` — `goto` to a solid tile ends adjacent and facing it without pressing A, an unreachable solid tile still returns `no_path`, and the EXITS line drops `not taken yet` only when the objective's maps include the current map. Also covers turning on a ledge takeoff without hopping, and refusing a solid-target approach that would step onto a warp.
 
 ### Fixed

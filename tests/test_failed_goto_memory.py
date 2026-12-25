@@ -134,10 +134,9 @@ def test_failed_gotos_line_is_capped_and_omits_listed_exits() -> None:
                 "last_turn": 10 + i,
             }
         )
-    # Those extra targets sit on the south edge of a 9x9 open grid? y=8 is in bounds.
-    # Mark them blocked so they stay unreachable and the entries are not cleared.
-    game.blocked |= {(i, 8) for i in range(MAX_FAILED_GOTO_LINES + 2)}
-    game.blocked.add((7, 7))
+    # Seal the south rows so those solid targets have no reachable neighbour
+    # and the entries are not cleared by the adjacent-approach planner.
+    game.blocked |= {(x, y) for x in range(9) for y in (6, 7, 8)}
 
     text = _observe(agent, game, exits)
     line = next(row for row in text.splitlines() if row.startswith("FAILED GOTOS:"))
@@ -307,6 +306,142 @@ def test_clear_durable_fields_drops_failed_gotos() -> None:
     ]
     agent._clear_durable_fields()
     assert agent._failed_gotos == []
+
+
+def _stale_failed_goto(
+    *,
+    tx: int,
+    ty: int,
+    seed: tuple[int, int],
+    count: int = 2,
+    last_turn: int = 398,
+    map_id: int = _MAP_ID,
+) -> dict[str, int]:
+    return {
+        "map_id": map_id,
+        "seed_x": seed[0],
+        "seed_y": seed[1],
+        "tx": tx,
+        "ty": ty,
+        "count": count,
+        "last_turn": last_turn,
+    }
+
+
+def _sealed_solid_map(start: tuple[int, int] = (1, 1)) -> GridGame:
+    blocked = {(x, y) for x in range(7) for y in range(7) if x in (0, 6) or y in (0, 6)}
+    blocked |= {(4, 4), (4, 5), (4, 6), (5, 4), (5, 5), (5, 6), (6, 4), (6, 5)}
+    return GridGame(7, 7, start=start, blocked=blocked)
+
+
+def test_stale_failed_goto_for_approachable_solid_tile_is_dropped() -> None:
+    agent = make_agent()
+    game = GridGame(6, 8, start=(3, 5), blocked={(2, 4)})
+    agent._failed_gotos = [_stale_failed_goto(tx=2, ty=4, seed=(3, 5))]
+
+    text = _observe(agent, game, [])
+    assert "FAILED GOTOS:" not in text
+    assert "(2,4)" not in text
+    assert agent._failed_gotos == []
+
+
+def test_failed_goto_for_unreachable_tile_stays() -> None:
+    agent = make_agent()
+    game = _sealed_solid_map()
+    agent._failed_gotos = [_stale_failed_goto(tx=5, ty=5, seed=(1, 1), count=1, last_turn=12)]
+
+    text = _observe(agent, game, [])
+    assert "FAILED GOTOS: (5,5) failed 1x (turn 12)" in text
+    assert len(agent._failed_gotos) == 1
+    assert agent._failed_gotos[0]["tx"] == 5 and agent._failed_gotos[0]["ty"] == 5
+
+
+def test_old_memory_json_with_failed_gotos_loads_and_revalidates(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    atomic_write_json(
+        path,
+        {
+            "version": 1,
+            "player_name": "BLUE",
+            "player_id": 42,
+            "play_time": "3:10",
+            "play_minutes": 190,
+            "rom": "pokeblue",
+            "notes": "",
+            "walls": {},
+            "world": {},
+            "warps": {},
+            "tiles": {},
+            "failed_gotos": [
+                [_MAP_ID, 3, 5, 2, 4, 2, 398],
+                [59, 1, 1, 5, 5, 1, 12],
+            ],
+            "meta": {},
+            "goal": "",
+        },
+    )
+    loaded = load_memory_file(path)
+    assert loaded is not None
+    assert loaded["failed_gotos"] == [
+        [_MAP_ID, 3, 5, 2, 4, 2, 398],
+        [59, 1, 1, 5, 5, 1, 12],
+    ]
+
+    state = {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {"x": 3, "y": 5},
+        "status": {
+            "game_started": True,
+            "player_name": "BLUE",
+            "player_id": 42,
+            "play_time": "3:10",
+            "map_id": _MAP_ID,
+            "map_name": "Route 3",
+            "party": [],
+            "badges": [],
+            "money": 0,
+        },
+    }
+    agent = make_agent()
+    agent._prepare_durable_memory()
+    with patch.object(agent, "state", return_value=state), patch.object(
+        agent, "emit"
+    ), patch.object(agent, "save_state", return_value={}):
+        agent._maybe_restore_durable_memory(state)
+    assert [
+        (entry["map_id"], entry["tx"], entry["ty"], entry["count"])
+        for entry in agent._failed_gotos
+    ] == [
+        (_MAP_ID, 2, 4, 2),
+        (59, 5, 5, 1),
+    ]
+
+    open_solid = GridGame(6, 8, start=(3, 5), blocked={(2, 4)})
+    open_text = _observe(agent, open_solid, [])
+    assert "FAILED GOTOS:" not in open_text
+    assert [
+        (entry["map_id"], entry["tx"], entry["ty"]) for entry in agent._failed_gotos
+    ] == [(59, 5, 5)]
+
+
+def test_arrived_adjacent_clears_failed_goto_and_does_not_record() -> None:
+    agent = make_agent()
+    game = GridGame(6, 8, start=(3, 5), blocked={(2, 4)})
+    agent._failed_gotos = [_stale_failed_goto(tx=2, ty=4, seed=(3, 5))]
+
+    result = _run_goto(agent, game, 2, 4)
+    assert result.get("arrived_adjacent") is True
+    assert result.get("facing_target") is True
+    assert result.get("no_path") is not True
+    assert agent._failed_gotos == []
+
+    fresh = make_agent()
+    arrived = _run_goto(fresh, GridGame(6, 8, start=(3, 5), blocked={(2, 4)}), 2, 4)
+    assert arrived.get("arrived_adjacent") is True
+    assert fresh._failed_gotos == []
 
 
 def test_battle_goto_does_not_record_no_path() -> None:
