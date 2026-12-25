@@ -1773,5 +1773,5 @@ def test_history_after_pokecenter_warp_keeps_live_map_and_tool_outcome() -> None
     assert "Pokecenter (23,26)" not in brief
     assert "goto" in summary
     assert "Viridian City" in summary
-    assert "map changed" in summary
+    assert "entered new map" in summary
 
