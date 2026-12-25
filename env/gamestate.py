@@ -48,6 +48,8 @@ EVENT_BEAT_KOGA = 0x259
 EVENT_BEAT_SABRINA = 0x361
 EVENT_BEAT_BLAINE = 0x299
 EVENT_BEAT_VIRIDIAN_GYM_GIOVANNI = 0x51
+EVENT_BEAT_CHAMPION_RIVAL = 2305
+TOGGLE_CERULEAN_GUARD_2 = 9
 
 GYM_BEAT_EVENTS: tuple[tuple[int, str], ...] = (
     (EVENT_BEAT_BROCK, "Brock"),
@@ -542,11 +544,11 @@ def read_game_status(
             bits = bytes(read_byte(events + i) for i in range(320))
             out["event_bits"] = bits.rstrip(b"\0").hex()
             # ChampionsRoom sets this before the Hall of Fame resets League events.
-            out["champion"] = champion or bool(bits[2305 >> 3] & (1 << (2305 & 7)))
+            out["champion"] = champion or event_flag_set(read_byte, events, EVENT_BEAT_CHAMPION_RIVAL)
         toggles = addr("wToggleableObjectFlags", "wMissableObjectFlags")
         if toggles is not None:
             # TOGGLE_CERULEAN_GUARD_2, set means hidden (toggle_constants.asm).
-            out["cerulean_guard_gone"] = event_flag_set(read_byte, toggles, 9)
+            out["cerulean_guard_gone"] = event_flag_set(read_byte, toggles, TOGGLE_CERULEAN_GUARD_2)
         flags1 = addr("wStatusFlags1")
         if flags1 is not None:
             out["saffron_open"] = bool(read_byte(flags1) & (1 << 6))

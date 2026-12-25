@@ -5,6 +5,43 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+# pret/pokered constants/event_constants.asm, bit offsets from wEventFlags.
+EVENT_VIRIDIAN_GYM_OPEN = 40
+EVENT_BEAT_CERULEAN_RIVAL = 152
+EVENT_BEAT_CERULEAN_ROCKET_THIEF = 167
+EVENT_BEAT_GHOST_MAROWAK = 271
+EVENT_RESCUED_MR_FUJI_2 = 279
+EVENT_GOT_POKE_FLUTE = 296
+EVENT_2ND_LOCK_OPENED = 352
+EVENT_1ST_LOCK_OPENED = 353
+EVENT_FOUND_ROCKET_HIDEOUT = 441
+EVENT_GOT_HM04 = 568
+EVENT_GAVE_GOLD_TEETH = 569
+EVENT_BEAT_ROUTE12_SNORLAX = 1167
+EVENT_BEAT_ROUTE16_SNORLAX = 1225
+EVENT_RESCUED_MR_FUJI = 1231
+EVENT_GOT_NUGGET = 1344
+EVENT_BEAT_ROUTE24_ROCKET = 1345
+EVENT_MET_BILL = 1360
+EVENT_USED_CELL_SEPARATOR_ON_BILL = 1371
+EVENT_GOT_SS_TICKET = 1372
+EVENT_BEAT_MT_MOON_EXIT_SUPER_NERD = 1401
+EVENT_GOT_DOME_FOSSIL = 1406
+EVENT_GOT_HELIX_FOSSIL = 1407
+EVENT_GOT_HM01 = 1504
+EVENT_RUBBED_CAPTAINS_BACK = 1505
+EVENT_SS_ANNE_LEFT = 1506
+EVENT_ENTERED_ROCKET_HIDEOUT = 1655
+EVENT_BEAT_ROCKET_HIDEOUT_GIOVANNI = 1703
+EVENT_BEAT_SILPH_CO_RIVAL = 1856
+EVENT_BEAT_SILPH_CO_GIOVANNI = 1935
+EVENT_GOT_HM03 = 2176
+EVENT_BEAT_LORELEIS_ROOM_TRAINER_0 = 2273
+EVENT_BEAT_BRUNOS_ROOM_TRAINER_0 = 2281
+EVENT_BEAT_AGATHAS_ROOM_TRAINER_0 = 2289
+EVENT_BEAT_LANCE = 2302
+
+
 @dataclass(frozen=True)
 class Step:
     title: str
@@ -209,45 +246,46 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
     def gym(key: str, room: int) -> Objective:
         return goal(milestone if room in maps else key)
 
-    if milestone == "complete" or status.get("champion") or flag(2305):  # BEAT_CHAMPION_RIVAL
+    if milestone == "complete" or status.get("champion"):
         return Objective("complete", "League complete", ("Champion",))
     if milestone == "cascade-badge":
-        if maps & {3, 62, 63, 64, 65, 66, 67, 35, 36, 88} or flag(152):
+        if maps & {3, 62, 63, 64, 65, 66, 67, 35, 36, 88} or flag(EVENT_BEAT_CERULEAN_RIVAL):
             done.append("Cerulean")
             return gym("cerulean-gym", 65)
-        if flag(1406) or flag(1407) or bag & {0x29, 0x2A}:  # GOT_DOME_FOSSIL / GOT_HELIX_FOSSIL
+        if flag(EVENT_GOT_DOME_FOSSIL) or flag(EVENT_GOT_HELIX_FOSSIL) or bag & {0x29, 0x2A}:
             done.append("Fossil")
             return goal("cerulean")
-        if maps & {59, 60, 61} or flag(1401):
-            return goal("fossil", basement=60 in maps, lower=61 in maps, nerd=flag(1401))
+        if maps & {59, 60, 61} or flag(EVENT_BEAT_MT_MOON_EXIT_SUPER_NERD):
+            return goal("fossil", basement=60 in maps, lower=61 in maps, nerd=flag(EVENT_BEAT_MT_MOON_EXIT_SUPER_NERD))
         return goal("moon" if maps & {14, 15, 68} else "route3")
 
     if milestone == "thunder-badge":
         if 92 in maps:
-            return goal(milestone, first_lock=flag(353), second_lock=flag(352))
-        if flag(1504) or flag(1506) or 0xC4 in bag or "Cut" in moves:  # GOT_HM01 / SS_ANNE_LEFT
+            return goal(milestone, first_lock=flag(EVENT_1ST_LOCK_OPENED), second_lock=flag(EVENT_2ND_LOCK_OPENED))
+        if flag(EVENT_GOT_HM01) or flag(EVENT_SS_ANNE_LEFT) or 0xC4 in bag or "Cut" in moves:
             done.append("Cut" if "Cut" in moves else "HM01")
             return goal("vermilion-gym" if "Cut" in moves else "cut")
-        if not (flag(1372) or 0x3F in bag):  # GOT_SS_TICKET
-            if maps & {36, 88} or flag(1360) or flag(1371):
-                return goal("bill", cottage=88 in maps, met=flag(1360), separator=flag(1371))
-            if 35 in maps or flag(1345):
-                return goal("route25", nugget=flag(1344), rocket=flag(1345))
-            return goal("bridge", rival=flag(152))
+        if not (flag(EVENT_GOT_SS_TICKET) or 0x3F in bag):
+            if maps & {36, 88} or flag(EVENT_MET_BILL) or flag(EVENT_USED_CELL_SEPARATOR_ON_BILL):
+                return goal("bill", cottage=88 in maps, met=flag(EVENT_MET_BILL),
+                            separator=flag(EVENT_USED_CELL_SEPARATOR_ON_BILL))
+            if 35 in maps or flag(EVENT_BEAT_ROUTE24_ROCKET):
+                return goal("route25", nugget=flag(EVENT_GOT_NUGGET), rocket=flag(EVENT_BEAT_ROUTE24_ROCKET))
+            return goal("bridge", rival=flag(EVENT_BEAT_CERULEAN_RIVAL))
         done.append("S.S. Ticket")
         if maps.intersection(range(89, 105)) or 5 in maps:
             return goal("captain", ship=bool(maps.intersection(range(95, 105))), cabin=101 in maps,
-                        helped=flag(1505))
+                        helped=flag(EVENT_RUBBED_CAPTAINS_BACK))
         if maps & {17, 73}:
             return goal("vermilion")
         if maps & {16, 70, 71, 72, 74, 119}:
             return goal("route6", tunnel=119 in maps, south=74 in maps)
-        if 62 in maps or flag(167):  # BEAT_CERULEAN_ROCKET_THIEF
-            return goal("route5", thief=flag(167))
+        if 62 in maps or flag(EVENT_BEAT_CERULEAN_ROCKET_THIEF):
+            return goal("route5", thief=flag(EVENT_BEAT_CERULEAN_ROCKET_THIEF))
         return goal("house", guard_gone=bool(status.get("cerulean_guard_gone")))
 
     if milestone == "rainbow-badge":
-        if 6 in maps or maps.intersection(range(122, 141)) or flag(441):
+        if 6 in maps or maps.intersection(range(122, 141)) or flag(EVENT_FOUND_ROCKET_HIDEOUT):
             return gym("celadon-gym", 134)
         if maps & {4, 18, 19, 77, 80, 121} or maps.intersection(range(141, 152)):
             return goal("celadon", tunnel=121 in maps, west=18 in maps)
@@ -256,27 +294,29 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
         return goal("tunnel", east=20 in maps, mountain=21 in maps)
 
     if milestone == "soul-badge":
-        if 7 in maps or maps.intersection(range(152, 159)) or flag(2176):
+        if 7 in maps or maps.intersection(range(152, 159)) or flag(EVENT_GOT_HM03):
             return gym("fuchsia-gym", 157)
-        if flag(1167) or flag(1225):  # BEAT_ROUTE12_SNORLAX / BEAT_ROUTE16_SNORLAX
+        if flag(EVENT_BEAT_ROUTE12_SNORLAX) or flag(EVENT_BEAT_ROUTE16_SNORLAX):
             return goal("fuchsia", coast=bool(maps & {24, 25, 28}), gate=bool(maps & {26, 29}))
-        if flag(296) or 0x49 in bag:
+        if flag(EVENT_GOT_POKE_FLUTE) or 0x49 in bag:
             return goal("snorlax")
-        if flag(1231) or flag(279):  # RESCUED_MR_FUJI / RESCUED_MR_FUJI_2
+        if flag(EVENT_RESCUED_MR_FUJI) or flag(EVENT_RESCUED_MR_FUJI_2):
             return goal("flute")
-        if 0x48 in bag or flag(271):
-            return goal("fuji", tower=142 in maps, ghost=flag(271))
-        if flag(441) or flag(1655) or flag(1703) or 0x4A in bag or maps.intersection(range(199, 204)):
-            return goal("scope", lift=0x4A in bag, boss=flag(1703))
+        if 0x48 in bag or flag(EVENT_BEAT_GHOST_MAROWAK):
+            return goal("fuji", tower=142 in maps, ghost=flag(EVENT_BEAT_GHOST_MAROWAK))
+        if (flag(EVENT_FOUND_ROCKET_HIDEOUT) or flag(EVENT_ENTERED_ROCKET_HIDEOUT)
+                or flag(EVENT_BEAT_ROCKET_HIDEOUT_GIOVANNI) or 0x4A in bag
+                or maps.intersection(range(199, 204))):
+            return goal("scope", lift=0x4A in bag, boss=flag(EVENT_BEAT_ROCKET_HIDEOUT_GIOVANNI))
         return goal("hideout", arcade=135 in maps)
 
     if milestone == "marsh-badge":
-        if flag(1935) or 178 in maps:  # BEAT_SILPH_CO_GIOVANNI
+        if flag(EVENT_BEAT_SILPH_CO_GIOVANNI) or 178 in maps:
             return gym("saffron-gym", 178)
-        if 10 in maps or maps.intersection(range(175, 184)) or maps.intersection(range(207, 214)) or (
-            maps.intersection(range(233, 237)) or 0x30 in bag or flag(1856)
-        ):
-            return goal("silph", office=181 in maps, card=0x30 in bag, rival=flag(1856))
+        saffron = 10 in maps or maps.intersection(range(175, 184))
+        offices = maps.intersection(range(207, 214)) or maps.intersection(range(233, 237))
+        if saffron or offices or 0x30 in bag or flag(EVENT_BEAT_SILPH_CO_RIVAL):
+            return goal("silph", office=181 in maps, card=0x30 in bag, rival=flag(EVENT_BEAT_SILPH_CO_RIVAL))
         return goal("saffron", drink=bool(bag & {0x3C, 0x3D, 0x3E}), gate=bool(status.get("saffron_open")))
 
     if milestone == "volcano-badge":
@@ -286,36 +326,39 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
             return goal("secret", mansion=165 in maps, basement=216 in maps)
         if "Surf" in moves:
             return goal("cinnabar", sea=32 in maps)
-        if flag(2176) or 0xC6 in bag:  # GOT_HM03
+        if flag(EVENT_GOT_HM03) or 0xC6 in bag:
             return goal("surf")
         return goal("surf-hm", park=220 in maps, west=219 in maps, house=222 in maps)
 
     if milestone == "earth-badge":
         # Viridian was visited before Brock. Only a current visit or gym entry counts here.
-        if 45 in maps or flag(40):
+        if 45 in maps or flag(EVENT_VIRIDIAN_GYM_OPEN):
             return goal(milestone if 45 in maps else "viridian-gym")
         return goal("viridian-gym" if here in {1, 41, 42, 43, 44} else "viridian")
 
     if milestone in {"elite-four", "champion"}:
         chapter = "Elite Four"
-        # The lobby clears this challenge's flags. Old room visits cannot prove wins.
-        if here == 120 or flag(2302):
+        # A loss leaves wins set until the lobby reloads. Only trust a round
+        # flag inside its own room, never the previous challenge's map history.
+        if here == 120:
             return goal("champion")
-        if here == 113 or flag(2289):
-            return goal("lance")
-        if here == 247 or flag(2281):
-            return goal("agatha")
-        if here == 246 or flag(2273):
-            return goal("bruno")
-        if here == 245 or maps & {9, 174}:
+        if here == 113:
+            return goal("champion" if flag(EVENT_BEAT_LANCE) else "lance")
+        if here == 247:
+            return goal("lance" if flag(EVENT_BEAT_AGATHAS_ROOM_TRAINER_0) else "agatha")
+        if here == 246:
+            return goal("agatha" if flag(EVENT_BEAT_BRUNOS_ROOM_TRAINER_0) else "bruno")
+        if here == 245:
+            return goal("bruno" if flag(EVENT_BEAT_LORELEIS_ROOM_TRAINER_0) else "lorelei")
+        if here in {9, 174}:
             return goal("lorelei")
-        if maps & {108, 194, 198}:
-            return goal("plateau", second=194 in maps, third=198 in maps)
         if "Strength" in moves:
+            if maps & {108, 194, 198, 9, 174}:
+                return goal("plateau", second=194 in maps, third=198 in maps)
             return goal("road", gate=193 in maps, checks=34 in maps)
-        if flag(568) or 0xC7 in bag:
+        if flag(EVENT_GOT_HM04) or 0xC7 in bag:
             return goal("strength")
-        return goal("strength-hm" if 0x40 in bag or flag(569) else "teeth")
+        return goal("strength-hm" if 0x40 in bag or flag(EVENT_GAVE_GOLD_TEETH) else "teeth")
 
     chapter = "Boulder Badge"
     # Keep the old training checkpoint internal. Team preparation belongs to the player.

@@ -99,10 +99,13 @@ def test_thunder_journey_and_early_hm(cerulean):
     (6, 8, [], [0x2B], "cinnabar-gym"),
     (7, 45, [], [], "earth-badge"),
     (8, 7, [568], [], "strength"),
+    (8, 108, [], [], "teeth"),
+    (8, 194, [], [0xC7], "strength"),
     (8, 245, [2273], [], "bruno"),
     (8, 246, [2281], [], "agatha"),
     (8, 247, [2289], [], "lance"),
     (8, 113, [2302], [], "champion"),
+    (8, 174, [2273, 2281, 2289, 2302], [], "lorelei"),
     (8, 118, [], [], "complete"),
 ])
 def test_resume_from_ram_without_sidecar(cerulean, badges, location, flags, items, expected):
@@ -124,6 +127,17 @@ def test_out_of_order_and_league_reset():
     assert meta.objective(status, {245, 246, 247, 113}).key == "lorelei"
     meta.milestones = FRLG_MILESTONES
     assert meta.objective(status, set()) is None
+
+
+def test_league_blackout_before_lobby_clears_round_flags(cerulean):
+    meta, *_ = make_meta()
+    cerulean.update({0xD356: 0xFF, 0xD35E: 41, 0xD16B + 8: 70})  # Viridian Center, Strength
+    for event in (2273, 2281):
+        _set_event(cerulean, event)
+    history = {108, 194, 198, 9, 174, 245, 246, 247}
+    assert meta.objective(snapshot(cerulean), history).key == "plateau"
+    cerulean[0xD35E] = 174
+    assert meta.objective(snapshot(cerulean), history).key == "lorelei"
 
 
 def test_bounded_escalation_and_real_advances():
@@ -161,20 +175,21 @@ def test_gym_trace_and_pauses(cerulean):
     status = snapshot(cerulean)
     state = {"status": status, "pokemon": {"x": 20, "y": 27}}
     with patch.object(agent, "state", return_value=state), patch.object(agent, "emit") as emit:
-        agent._tick_objective(status)
-        for labels in ({"joy_ignore": 1}, {"walk_counter": 2}, {"font_loaded": 1}, {"status_flags5": 64}):
+        agent._tick_objective(status, state["pokemon"])
+        for labels in ({"joy_ignore": 1}, {"walk_counter": 2}, {"font_loaded": 1},
+                       {"status_flags5": 64}, {"sprites_enabled": 0xFF}):
             state["pokemon"] = labels
-            agent._tick_objective(status)
+            agent._tick_objective(status, state["pokemon"])
             assert emit.call_args.args[1]["paused"]
         state["pokemon"] = {"x": 20, "y": 27}
-        agent._tick_objective({**status, "battle": {"kind": "wild"}})
+        agent._tick_objective({**status, "battle": {"kind": "wild"}}, state["pokemon"])
         assert emit.call_args.args == ("objective", {
             "objective": "bridge", "title": STEPS["bridge"].title, "chapter": "Thunder Badge",
             "previous": None, "tier": 0, "objective_turns": 0, "exploration_turns": 0, "paused": True,
         })
-        agent._tick_objective(status)
+        agent._tick_objective(status, state["pokemon"])
         agent._remember_tile(3, 21, 27)
-        agent._tick_objective(status)
+        agent._tick_objective(status, state["pokemon"])
         assert emit.call_args.args[1]["exploration_turns"] == 0
         assert agent._meta.guidance.objective_turns == 2
         text = agent._observation_text(status)

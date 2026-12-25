@@ -1235,14 +1235,15 @@ class GymAgent(PokemonAgent):
         pokemon = state.get("pokemon") or {}
         return pokemon.get("x"), pokemon.get("y")
 
-    def _input_locked(self) -> bool:
+    def _input_locked(self, pokemon: dict[str, Any] | None = None) -> bool:
         """True while the game runs a scripted scene (player not controllable).
 
         Covers both wJoyIgnore and wStatusFlags5 bit 6 (simulated movement),
         which together catch the Oak-walks-you-to-the-lab style cutscenes that
         wJoyIgnore alone misses.
         """
-        pokemon = self.state().get("pokemon") or {}
+        if pokemon is None:
+            pokemon = self.state().get("pokemon") or {}
         if pokemon.get("joy_ignore"):
             return True
         flags5 = pokemon.get("status_flags5")
@@ -1339,8 +1340,8 @@ class GymAgent(PokemonAgent):
                 self._loop_streak += 1
                 lines.append(
                     "!! LOOP DETECTED: you have hovered around this spot for many turns. "
-                    "Stop oscillating. Pick the direction that gets you closer to the GOAL "
-                    "coordinates, commit to 4+ steps, and do not re-enter a door you just left."
+                    "Stop oscillating. Pick a direction toward the current objective, "
+                    "commit to 4+ steps, and do not re-enter a door you just left."
                 )
             else:
                 self._loop_streak = 0
@@ -1817,11 +1818,11 @@ class GymAgent(PokemonAgent):
                     events.append(f"{name}'s {move_name} PP reached 0.")
         return events
 
-    def _loop_count_paused(self, status: dict[str, Any]) -> bool:
+    def _loop_count_paused(self, status: dict[str, Any], pokemon: dict[str, Any] | None = None) -> bool:
         """Battle, dialogue, and menus are not overworld movement turns."""
         if status.get("battle"):
             return True
-        return self._script_holds_movement() or self._text_box_holds_control()
+        return self._script_holds_movement(pokemon) or self._text_box_holds_control(pokemon)
 
     def _is_looping(self, map_id: Any, x: Any, y: Any) -> bool:
         self._recent_positions.append((map_id, x, y))
@@ -2734,9 +2735,10 @@ class GymAgent(PokemonAgent):
             pokemon.get("movement_flags"), int
         )
 
-    def _warp_in_progress(self) -> bool:
+    def _warp_in_progress(self, pokemon: dict[str, Any] | None = None) -> bool:
         """True while fade, door walk-out, or warp flags still own the player."""
-        pokemon = self.state().get("pokemon") or {}
+        if pokemon is None:
+            pokemon = self.state().get("pokemon") or {}
         walk_counter = pokemon.get("walk_counter")
         if isinstance(walk_counter, int) and walk_counter:
             return True
@@ -3301,20 +3303,21 @@ class GymAgent(PokemonAgent):
                 return True
         return False
 
-    def _text_box_holds_control(self) -> bool:
+    def _text_box_holds_control(self, pokemon: dict[str, Any] | None = None) -> bool:
         """True when Gen 1 wFontLoaded / hWY show a text box or menu.
 
         Same labels press() already uses before learning a wall. Missing labels
         are not treated as a text box, so Fire Red move/goto can still record.
         """
-        pokemon = self.state().get("pokemon") or {}
+        if pokemon is None:
+            pokemon = self.state().get("pokemon") or {}
         font_loaded = pokemon.get("font_loaded")
         window_y = pokemon.get("window_y")
         if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
             return True
         return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
 
-    def _script_holds_movement(self) -> bool:
+    def _script_holds_movement(self, pokemon: dict[str, Any] | None = None) -> bool:
         """True when a script, trainer sight, or joypad lock owns movement.
 
         pret CheckFightingMapTrainers writes PAD_CTRL_PAD to wJoyIgnore, then
@@ -3322,9 +3325,10 @@ class GymAgent(PokemonAgent):
         and before wIsInBattle. wStatusFlags7 BIT_TRAINER_BATTLE stays set for
         that whole engage. wStatusFlags5 script bits match the in-game save gate.
         """
-        if self._input_locked():
+        if pokemon is None:
+            pokemon = self.state().get("pokemon") or {}
+        if self._input_locked(pokemon):
             return True
-        pokemon = self.state().get("pokemon") or {}
         flags5 = pokemon.get("status_flags5")
         if isinstance(flags5, int) and flags5 & (
             BIT_SCRIPTED_NPC_MOVEMENT | BIT_DISABLE_JOYPAD | BIT_SCRIPTED_MOVEMENT_STATE
@@ -3674,14 +3678,15 @@ class GymAgent(PokemonAgent):
 
     def _overworld_movement_attempt(self) -> bool:
         """True only when a directional press is an overworld step, not a menu move."""
-        if self._status().get("battle") or self._script_holds_movement():
+        state = self.state()
+        pokemon = state.get("pokemon") or {}
+        if (state.get("status") or {}).get("battle") or self._script_holds_movement(pokemon):
             return False
-        pokemon = self.state().get("pokemon") or {}
         font_loaded = pokemon.get("font_loaded")
         window_y = pokemon.get("window_y")
         if not isinstance(font_loaded, int) or not isinstance(window_y, int):
             return False
-        return not self._text_box_holds_control()
+        return not self._text_box_holds_control(pokemon)
 
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         start_map = self._status().get("map_id")
@@ -5766,10 +5771,14 @@ class GymAgent(PokemonAgent):
             return True
         return False
 
-    def _tick_objective(self, status: dict[str, Any]) -> None:
+    def _tick_objective(self, status: dict[str, Any], pokemon: dict[str, Any]) -> None:
         objective = self._meta.objective(status, set(self._world))
         if objective is not None:
-            paused = self._loop_count_paused(status) or self._warp_in_progress()
+            # Battle wipes and the healing animation can precede other input locks.
+            paused = (
+                self._loop_count_paused(status, pokemon) or self._warp_in_progress(pokemon)
+                or pokemon.get("sprites_enabled") == 0xFF
+            )
             self.emit("objective", self._meta.guidance.tick(
                 objective, event_bits(status), self._route_epoch, paused,
             ))
@@ -5817,10 +5826,11 @@ class GymAgent(PokemonAgent):
                 joined = " ".join(steer)
                 self._notes = ((self._notes + "\n[HUMAN] " + joined).strip())[-MAX_NOTES_CHARS:]
                 self._durable_memory_dirty = True
-        status = self._status()
+        state = self.state()
+        status = state.get("status") or {}
         self._update_world(status)
         self._record_tile_visit(status)
-        self._tick_objective(status)
+        self._tick_objective(status, state.get("pokemon") or {})
         observation = self._observation_text(status, steer=steer)
         if self._circuit_breaker(status):
             # Context was wiped — rebuild the observation with the fresh notes.
