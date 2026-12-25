@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from env.sprites_gen1 import adjacent_direction
 from harness.objectives import OBJECTIVE_MAPS, select
-from tests.test_goto_collision import GridGame, _run_goto
+from tests.test_goto_collision import GridGame, _ledge_map, _run_goto
 from tests.test_gym_agent import make_agent
 from tests.test_object_blockers import SpriteGrid
 
@@ -120,3 +120,55 @@ def test_exits_drop_untaken_lure_when_objective_targets_current_map() -> None:
     away = select({"map_id": 36, "badges": _CASCADE, "bag": []}, "thunder-badge", set())
     assert away.key == "bill"
     assert 36 not in away.maps
+
+
+def test_goto_ledge_from_takeoff_turns_without_hopping() -> None:
+    game = _ledge_map(start=(2, 1))
+    game.facing = 0x0C  # RIGHT, away from the south ledge
+    result, pressed = _run_goto_buttons(make_agent(), game, 2, 2)
+    assert (game.x, game.y) == (2, 1)
+    assert (2, 3) not in game.visited
+    assert _facing_name(game) == "DOWN"
+    assert result.get("arrived_adjacent") is True
+    assert result.get("facing_target") is True
+    assert result.get("no_path") is not True
+    assert "A" not in pressed
+
+
+class _WarpApproachGame(GridGame):
+    """Solid tile whose only open neighbour is a warp."""
+
+    def __init__(self, start: tuple[int, int]) -> None:
+        blocked = {(1, 1), (0, 1), (1, 0), (1, 2)}
+        super().__init__(5, 5, start, blocked=blocked)
+        self.exits = [{"x": 2, "y": 1, "to": "outside"}]
+        self.map_id = 14
+
+    def state(self) -> dict[str, Any]:
+        payload = super().state()
+        payload["status"]["map_id"] = self.map_id
+        payload["status"]["exits"] = list(self.exits)
+        return payload
+
+    def press(self, button: str) -> None:
+        before = (self.x, self.y)
+        super().press(button)
+        if (self.x, self.y) == (2, 1) and before != (2, 1):
+            self.map_id = 15
+
+
+def test_goto_solid_does_not_approach_through_a_warp() -> None:
+    game = _WarpApproachGame(start=(3, 1))
+    result = _run_goto(make_agent(), game, 1, 1)
+    assert (game.x, game.y) == (3, 1)
+    assert game.map_id == 14
+    assert result.get("arrived_adjacent") is not True
+    assert result.get("no_path") is True
+
+    standing = _WarpApproachGame(start=(2, 1))
+    standing.facing = 0x0C
+    stood = _run_goto(make_agent(), standing, 1, 1)
+    assert (standing.x, standing.y) == (2, 1)
+    assert standing.map_id == 14
+    assert stood.get("arrived_adjacent") is True
+    assert _facing_name(standing) == "LEFT"

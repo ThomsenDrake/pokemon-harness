@@ -108,8 +108,14 @@ class GridGame:
         if button not in _DELTA:
             return
         self.attempts += 1
-        self.facing = {"DOWN": 0x00, "UP": 0x04, "LEFT": 0x08, "RIGHT": 0x0C}[button]
+        wanted = {"DOWN": 0x00, "UP": 0x04, "LEFT": 0x08, "RIGHT": 0x0C}[button]
+        turned = self.facing != wanted
+        self.facing = wanted
         if self._movement_ignored():
+            return
+        # Gen 1 turns on the first input when the player is not already facing
+        # that way. A later press walks or hops.
+        if turned:
             return
         dx, dy = _DELTA[button]
         nx, ny = self.x + dx, self.y + dy
@@ -183,7 +189,8 @@ def test_ledge_blocks_upward_travel_but_allows_downward_jump() -> None:
     assert down_result.get("no_path") is not True
     # A hop is one DOWN that lands two tiles south; it must not walk past (2,3).
     assert (2, 4) not in down.visited
-    assert down.attempts == 1
+    # Start faces RIGHT, so the first DOWN turns and the second hops.
+    assert down.attempts == 2
 
     agent = make_agent()
     up = _ledge_map(start=(2, 3))

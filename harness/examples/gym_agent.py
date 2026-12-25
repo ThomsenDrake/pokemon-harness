@@ -90,6 +90,8 @@ def _stop_after_badge_enabled() -> bool:
 # direction you are not facing spends ~8 frames just turning. Read position
 # only after the step animation has fully committed.
 MOVE_SETTLE_FRAMES = 24
+# Turn in place without the 16-frame walk hold, which can hop a ledge after the turn.
+TURN_FRAMES = 8
 MAX_NOTES_CHARS = 1200
 MAX_WALLS_PER_MAP = 200
 MAX_UNEXPLORED_EDGES = 8
@@ -3182,6 +3184,10 @@ class GymAgent(PokemonAgent):
             nx, ny = tx + dx, ty + dy
             if (nx, ny) not in reachable or self._solid_goto_tile(status, nx, ny):
                 continue
+            # A warp is a legal goto destination, but standing on one to face a
+            # solid tile would leave the map. Keep it only if already there.
+            if (nx, ny) in warp_tiles and (nx, ny) != (start_x, start_y):
+                continue
             if (nx, ny) == (start_x, start_y):
                 path_len = 0
             else:
@@ -3191,23 +3197,38 @@ class GymAgent(PokemonAgent):
                 if path is None:
                     continue
                 path_len = len(path)
-            warp_rank = 1 if (nx, ny) in warp_tiles else 0
-            candidates.append((warp_rank, path_len, abs(nx - start_x) + abs(ny - start_y), ny, nx))
+            candidates.append((path_len, abs(nx - start_x) + abs(ny - start_y), ny, nx))
         if not candidates:
             return None
-        _warp, _plen, _dist, ny, nx = min(candidates)
+        _plen, _dist, ny, nx = min(candidates)
         return (nx, ny)
+
+    def _turn_toward(self, direction: str) -> None:
+        """Face `direction` without walking or hopping a ledge."""
+        # Tests replace press and have no frame control. Live play uses a
+        # turn-length hold so the input cannot start a step after turning.
+        if getattr(self.press, "__func__", None) is PokemonAgent.press:
+            self._client.press_button(direction, TURN_FRAMES)
+        else:
+            self.press(direction)
 
     def _face_tile(self, tx: int, ty: int) -> bool:
         """Turn to face (tx, ty) from an adjacent tile. Does not press A or step."""
-        x, y = self._position(self._status())
+        before = self._status()
+        x, y = self._position(before)
         direction = adjacent_direction(x, y, tx, ty)
         if direction is None:
             return False
         if self._facing_direction() != direction:
-            self.press(direction)
+            self._turn_toward(direction)
             self._wait_move_settle()
-        return self._facing_direction() == direction
+        after = self._status()
+        ax, ay = self._position(after)
+        return (
+            (ax, ay) == (x, y)
+            and after.get("map_id") == before.get("map_id")
+            and self._facing_direction() == direction
+        )
 
     def _collision_constraints(
         self, status: dict[str, Any]
