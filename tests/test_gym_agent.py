@@ -504,9 +504,8 @@ def test_observation_includes_story_progress_and_key_items() -> None:
     assert "STORY: starter yes; parcel received; pokedex no; gyms none" in text
     assert "BAG: Potion x3, Oak's Parcel (key) | PC items: 2" in text
     assert "KEY ITEMS:" not in text
-    assert "GOAL: Deliver Oak's Parcel:" in text
-    assert "Oak's Lab" in text
-    assert "press A" in text
+    assert "CURRENT OBJECTIVE: Deliver Oak's Parcel" in text
+    assert "HINT:" not in text
     assert "Head north to Route 2" not in text
 
 

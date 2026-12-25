@@ -534,6 +534,25 @@ def read_game_status(
 
     started = _game_session_started(symbols, read_byte)
     out["game_started"] = started
+    if started is not False:
+        # pret/pokered ram/wram.asm. Keep the bitset compact and JSON-safe.
+        # This lets exploration notice even events outside the authored journey.
+        events = addr("wEventFlags")
+        if events is not None:
+            bits = bytes(read_byte(events + i) for i in range(320))
+            out["event_bits"] = bits.rstrip(b"\0").hex()
+            # ChampionsRoom sets this before the Hall of Fame resets League events.
+            out["champion"] = champion or bool(bits[2305 >> 3] & (1 << (2305 & 7)))
+        toggles = addr("wToggleableObjectFlags", "wMissableObjectFlags")
+        if toggles is not None:
+            # TOGGLE_CERULEAN_GUARD_2, set means hidden (toggle_constants.asm).
+            out["cerulean_guard_gone"] = event_flag_set(read_byte, toggles, 9)
+        flags1 = addr("wStatusFlags1")
+        if flags1 is not None:
+            out["saffron_open"] = bool(read_byte(flags1) & (1 << 6))
+        towns = addr("wTownVisitedFlag")
+        if towns is not None:
+            out["towns_visited"] = [i for i in range(11) if event_flag_set(read_byte, towns, i)]
     if started is False:
         # Keep the raw map_id for debugging; hide HUD fields that are not
         # meaningful until a session is actually running.

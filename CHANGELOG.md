@@ -2,6 +2,9 @@
 
 ## 2026-12-25
 
+### Added
+- Red/Blue campaign objectives through the Champion in `harness/objectives.py` and `harness/meta.py`. The Gym Agent presents one immediate goal and logs its progress and hint tier. The status reader supplies native event, town, guard and gate state so Continue can resume without a new save format.
+
 ### Fixed
 - `harness/examples/gym_agent.py`, `env/symbols.py` — a live Gen 1 YES/NO box is classified as `yes_no` from pret `wTextBoxID=TWO_OPTION_MENU`, `wMaxMenuItem=1`, the menu cursor, and `wMenuWatchedKeys` A/B wait, including trainer switch `(Y=8,X=1)`, catch nickname `(Y=8,X=15)`, and wild `Use next POKéMON?` `(Y=10,X=14)` after a faint. `wMenuExitMethod` 1/2 rejects a completed box whose leftover bytes survive CloseTextDisplay, so declining Save does not leave a phantom `MENU: yes_no`. `battle_move` and `run_away` return `{status: yes_no, phase: yes_no}` and send no buttons, so the model can answer with `press`. Post-battle A cleanup stops if that box is still up. The observation adds one factual `MENU: yes_no` line while the prompt is waiting. Intro, text, and attack-animation `resolving` still report `in_transition`. The battle-strategy paragraph and GOAL text are unchanged.
 

@@ -31,6 +31,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from harness.objectives import Guidance, Objective, select
+
 Status = dict[str, Any]
 
 
@@ -625,6 +627,7 @@ class MetaHarness:
         # Fire Red). Same keys/labels across generations so the UI journey tracker works.
         self.milestones = milestones if milestones is not None else MILESTONES
         self._last_status: Status = {}
+        self.guidance = Guidance()
 
     # ── persistence (rides along in checkpoint sidecars) ─────────────
 
@@ -640,6 +643,7 @@ class MetaHarness:
     def restore(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
             return
+        self.guidance = Guidance()
         self.state.reached = [k for k in data.get("reached", []) if isinstance(k, str)]
         self.state.turns = int(data.get("turns", 0))
         self.state.turns_since_progress = 0
@@ -908,6 +912,13 @@ class MetaHarness:
                 # memory still lists if an earlier flag-gated step is open.
                 return milestone
         return None
+
+    def objective(self, status: Status, visited: set[int]) -> Objective | None:
+        # Keep custom journeys and Fire Red on their own map/flag vocabulary.
+        if self.milestones is not MILESTONES or status.get("game_started") is False:
+            return None
+        current = self.current_milestone(status)
+        return select(status, current.key if current else "complete", visited)
 
     def goal(self, status: Status | None = None) -> str:
         milestone = self.current_milestone(status)

@@ -68,6 +68,7 @@ from harness.meta import (
     MetaHarness,
     default_escalation_model,
 )
+from harness.objectives import event_bits
 
 load_dotenv()
 
@@ -269,7 +270,7 @@ INGAME_SAVE_REQUIRED_LABELS = (
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
 Red/Blue or Pokemon Fire Red; trust the LOCATION, EXITS, CONNECTIONS, battle state, \
-and GOAL lines in each observation. Follow the current GOAL. End goal: beat the Elite Four.
+and CURRENT OBJECTIVE (or GOAL) in each observation. Prefer it over outdated NOTES.
 
 How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
@@ -1355,7 +1356,12 @@ class GymAgent(PokemonAgent):
             lines.extend(event_lines)
         if self._notes:
             lines.append(f"NOTES: {self._notes}")
-        lines.append(f"GOAL: {self._meta.goal(status)}")
+        objective = self._meta.objective(status, set(self._world))
+        if objective is None:
+            lines.append(f"GOAL: {self._meta.goal(status)}")
+        else:
+            guidance = self._meta.guidance
+            lines.append(objective.render(guidance.tier if guidance.key == objective.key else 0))
         return "\n".join(lines)
 
     def _format_visible_objects(
@@ -3686,10 +3692,18 @@ class GymAgent(PokemonAgent):
                 before_xy = self._position(status_before)
                 facing_before = self._facing_direction()
                 learn_wall = button in _DELTA and self._overworld_movement_attempt()
+                talking = button == "A" and self._overworld_movement_attempt()
                 self.press(button)
                 self.sequence([{"type": "wait", "frames": 30}])
                 after_status = self._status()
                 after_map = after_status.get("map_id")
+                if talking and before_map == after_map and self._text_box_holds_control():
+                    # A new dialogue, not every A used to advance its text.
+                    target = next((
+                        obj["slot"] for obj in status_before.get("objects") or []
+                        if "slot" in obj and adjacent_direction(*before_xy, obj["x"], obj["y"]) == facing_before
+                    ), (before_xy, facing_before))
+                    self._meta.guidance.interaction((before_map, target))
                 direction = button if button in _DELTA else None
                 if after_map != before_map:
                     if learn_wall:
@@ -5752,6 +5766,14 @@ class GymAgent(PokemonAgent):
             return True
         return False
 
+    def _tick_objective(self, status: dict[str, Any]) -> None:
+        objective = self._meta.objective(status, set(self._world))
+        if objective is not None:
+            paused = self._loop_count_paused(status) or self._warp_in_progress()
+            self.emit("objective", self._meta.guidance.tick(
+                objective, event_bits(status), self._route_epoch, paused,
+            ))
+
     def _play_one_turn(self) -> bool:
         """Run one agent turn. False when an LLM failure skipped the decision (not gameplay)."""
         if self._recover_lab_softlock():
@@ -5798,6 +5820,7 @@ class GymAgent(PokemonAgent):
         status = self._status()
         self._update_world(status)
         self._record_tile_visit(status)
+        self._tick_objective(status)
         observation = self._observation_text(status, steer=steer)
         if self._circuit_breaker(status):
             # Context was wiped — rebuild the observation with the fresh notes.
@@ -5986,6 +6009,9 @@ class GymAgent(PokemonAgent):
         )
 
     def _overlay_goal(self, status: dict[str, Any]) -> str:
+        objective = self._meta.objective(status, set(self._world))
+        if objective is not None:
+            return objective.step.title
         milestone = self._meta.current_milestone(status)
         if milestone is None:
             return "Champion"

@@ -1,0 +1,184 @@
+"""Synthetic WRAM only. No game, network or LLM needed."""
+from unittest.mock import patch
+
+import pytest
+
+from env.gamestate import read_game_status
+from env.symbols import SymbolMap
+from harness.meta import BADGE_ORDER, FRLG_MILESTONES
+from harness.objectives import Guidance, Objective, STEPS, event_bits
+from test_gamestate import _STORY_LABELS, _build_memory, _set_event
+from test_gym_agent import make_agent
+from test_meta import make_meta
+
+
+@pytest.fixture
+def cerulean():
+    memory = _build_memory()
+    memory.update({0xD057: 0, 0xD356: 3, 0xD35E: 3, 0xD31D: 3})
+    for i, item in enumerate((0xEA, 0x2A, 0xD3)):  # TM34, Helix Fossil, TM11
+        memory[0xD31E + 2 * i] = item
+        memory[0xD31F + 2 * i] = 1
+    for event in (34, 37, 56, 119, 191, 1407):  # BEAT_MISTY, GOT_HELIX_FOSSIL
+        _set_event(memory, event)
+    return memory
+
+
+def snapshot(memory):
+    symbols = SymbolMap(labels={**_STORY_LABELS, "wToggleableObjectFlags": 0xD5A6})
+    return read_game_status(symbols, lambda addr: memory.get(addr, 0))
+
+
+def test_cerulean_save_and_pret_bits(cerulean):
+    status = snapshot(cerulean)
+    assert status["story"]["gyms_beaten"] == ["Brock", "Misty"]
+    assert [item["name"] for item in status["bag"]] == ["TM34", "Helix Fossil", "TM11"]
+    assert not status["cerulean_guard_gone"]
+    meta, *_ = make_meta()
+    meta.restore({"reached": ["thunder-badge"]})
+    obj = meta.objective(status, set())
+    assert obj.step.title == "Reach Route 24 over Nugget Bridge"
+    assert obj.chapter == "Thunder Badge" and not obj.progress
+    _set_event(cerulean, 152)
+    assert meta.objective(snapshot(cerulean), set()).progress == ("rival",)
+    _set_event(cerulean, 1360)
+    assert meta.objective(snapshot(cerulean), set()).key == "bill"
+    _set_event(cerulean, 1372)
+    cerulean[0xD5A7] = 2
+    status = snapshot(cerulean)
+    assert status["cerulean_guard_gone"]
+    assert event_bits(status) & (1 << 1372)
+    assert make_meta()[0].objective(status, set()).key == "house"
+    _set_event(cerulean, 2305)
+    assert snapshot(cerulean)["champion"]
+
+
+def test_thunder_journey_and_early_hm(cerulean):
+    meta, *_ = make_meta()
+    visited = set()
+
+    def visit(location, expected):
+        cerulean[0xD35E] = location
+        visited.add(location)
+        assert meta.objective(snapshot(cerulean), visited).key == expected
+
+    visit(35, "route25")
+    visit(36, "bill")
+    visit(88, "bill")  # Going inside doesn't prove Bill handed over the ticket.
+    _set_event(cerulean, 1372)
+    visit(3, "house")
+    visit(62, "route5")
+    visit(3, "route5")
+    visit(16, "route6")
+    visit(119, "route6")
+    visit(17, "vermilion")
+    visit(5, "captain")
+    visit(101, "captain")
+    _set_event(cerulean, 1504)
+    visited.clear()
+    visit(3, "cut")
+    cerulean[0xD16B + 8] = 15
+    visit(3, "vermilion-gym")
+    visit(92, "thunder-badge")
+    cerulean[0xD356] |= 4
+    visit(92, "tunnel")
+
+
+@pytest.mark.parametrize("badges,location,flags,items,expected", [
+    (1, 61, [], [], "fossil"),
+    (1, 61, [1406], [], "cerulean"),
+    (2, 3, [], [0xC4], "cut"),
+    (2, 3, [], [0x3F], "house"),
+    (2, 3, [1372, 167], [], "route5"),
+    (2, 5, [1372], [], "captain"),
+    (3, 232, [], [], "lavender"),
+    (4, 6, [], [0x48], "fuji"),
+    (4, 4, [296], [], "snorlax"),
+    (5, 10, [1935], [], "saffron-gym"),
+    (6, 7, [2176], [], "surf"),
+    (6, 8, [], [0x2B], "cinnabar-gym"),
+    (7, 45, [], [], "earth-badge"),
+    (8, 7, [568], [], "strength"),
+    (8, 245, [2273], [], "bruno"),
+    (8, 246, [2281], [], "agatha"),
+    (8, 247, [2289], [], "lance"),
+    (8, 113, [2302], [], "champion"),
+    (8, 118, [], [], "complete"),
+])
+def test_resume_from_ram_without_sidecar(cerulean, badges, location, flags, items, expected):
+    # Replace the two-badge save with an independent event snapshot.
+    for address in range(0xD747, 0xD747 + 320):
+        cerulean.pop(address, None)
+    cerulean.update({0xD356: (1 << badges) - 1, 0xD35E: location, 0xD31D: len(items)})
+    for flag in flags:
+        _set_event(cerulean, flag)
+    for i, item in enumerate(items):
+        cerulean[0xD31E + 2 * i] = item
+    assert make_meta()[0].objective(snapshot(cerulean), set()).key == expected
+
+
+def test_out_of_order_and_league_reset():
+    meta, *_ = make_meta()
+    assert meta.objective({"badges": ["Boulder", "Cascade", "Rainbow"]}, set()).key == "bridge"
+    status = {"badges": list(BADGE_ORDER), "map_id": 174}
+    assert meta.objective(status, {245, 246, 247, 113}).key == "lorelei"
+    meta.milestones = FRLG_MILESTONES
+    assert meta.objective(status, set()) is None
+
+
+def test_bounded_escalation_and_real_advances():
+    g = Guidance()
+    bridge = Objective("bridge", "Thunder Badge", ())
+    for n in range(69):
+        result = g.tick(bridge, 0, n, False)  # continuous new tiles
+        assert result["tier"] == sum(n >= t for t in (20, 32, 48, 68))
+        assert result["exploration_turns"] == 0
+    progress = Objective("bridge", "Thunder Badge", (), ("rival",))
+    assert g.tick(progress, 1 << 152, 68, True)["tier"] == 0
+    assert g.objective_turns == 0
+    for n in range(1, 61):
+        assert g.tick(progress, 1 << 152, 68, False)["tier"] == sum(n >= t for t in (12, 24, 40, 60))
+    assert g.tick(progress, 0, 69, False)["tier"] == 4
+    transition = g.tick(Objective("route25", "Thunder Badge", ()), 0, 69, False)
+    assert transition["previous"] == "bridge" and transition["tier"] == 0
+
+
+def test_counter_resets_require_novelty():
+    g = Guidance()
+    obj = Objective("bridge", "Thunder Badge", ())
+    for bits in (0, 0, 2, 0, 2):
+        g.tick(obj, bits, 0, False)
+    assert (g.exploration_turns, g.objective_turns) == (2, 4)
+    g.interaction((3, 11))
+    assert g.exploration_turns == 0
+    g.tick(obj, 2, 0, False)
+    g.interaction((3, 11))
+    assert (g.exploration_turns, g.objective_turns) == (1, 5)
+
+
+def test_gym_trace_and_pauses(cerulean):
+    agent = make_agent()
+    status = snapshot(cerulean)
+    state = {"status": status, "pokemon": {"x": 20, "y": 27}}
+    with patch.object(agent, "state", return_value=state), patch.object(agent, "emit") as emit:
+        agent._tick_objective(status)
+        for labels in ({"joy_ignore": 1}, {"walk_counter": 2}, {"font_loaded": 1}, {"status_flags5": 64}):
+            state["pokemon"] = labels
+            agent._tick_objective(status)
+            assert emit.call_args.args[1]["paused"]
+        state["pokemon"] = {"x": 20, "y": 27}
+        agent._tick_objective({**status, "battle": {"kind": "wild"}})
+        assert emit.call_args.args == ("objective", {
+            "objective": "bridge", "title": STEPS["bridge"].title, "chapter": "Thunder Badge",
+            "previous": None, "tier": 0, "objective_turns": 0, "exploration_turns": 0, "paused": True,
+        })
+        agent._tick_objective(status)
+        agent._remember_tile(3, 21, 27)
+        agent._tick_objective(status)
+        assert emit.call_args.args[1]["exploration_turns"] == 0
+        assert agent._meta.guidance.objective_turns == 2
+        text = agent._observation_text(status)
+        assert "CURRENT OBJECTIVE: Reach Route 24 over Nugget Bridge" in text
+        assert "Route 25" not in text and "HINT:" not in text and "Lt. Surge" not in text
+        assert agent._overlay_goal(status) == STEPS["bridge"].title
+        assert agent._meta.guidance.objective_turns == 2
