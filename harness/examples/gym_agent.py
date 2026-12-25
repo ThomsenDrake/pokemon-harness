@@ -214,7 +214,15 @@ BATTLE_FORGET_MENU_X = 0x05
 # writes BATTLE_MENU_TEMPLATE. Gen 1 keeps hWY=0 for the whole battle, so window_y
 # cannot tell dialogue from the next input menu. The forget list leaves MESSAGE_BOX
 # set, so learn-move coordinates still count as an input prompt.
+# DisplayTwoOptionMenu writes TWO_OPTION_MENU and waits on A/B.
 TEXT_BOX_MESSAGE = 0x01
+TEXT_BOX_TWO_OPTION = 0x14
+PAD_A = 0x01
+PAD_B = 0x02
+# pret constants/menu_constants.asm two-option exit methods. DisplayTwoOptionMenu
+# zeros wMenuExitMethod before HandleMenuInput and writes 1/2 after the choice.
+TWO_OPTION_CHOSE_FIRST = 1
+TWO_OPTION_CHOSE_SECOND = 2
 BATTLE_MENU_SETTLE_FRAMES = 20
 MAX_BATTLE_MENU_POLLS = 48
 MAX_BATTLE_MOVE_CURSOR_STEPS = 8
@@ -1298,6 +1306,8 @@ class GymAgent(PokemonAgent):
                 f"** IN {battle.get('kind', 'wild').upper()} BATTLE ** enemy {enemy} | "
                 f"your {mine.get('species')} {mine.get('hp')}/{mine.get('max_hp')}HP — moves: {my_moves}"
             )
+        if self._two_option_menu_ready(pokemon):
+            lines.append("MENU: yes_no")
         exits = status.get("exits") or []
         if exits:
             lines.append("EXITS on this map: " + "; ".join(self._format_exits(status, x, y, exits)))
@@ -3814,11 +3824,7 @@ class GymAgent(PokemonAgent):
             return True
         if top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X:
             return True
-        return (
-            max_item == 1
-            and isinstance(top_y, int)
-            and top_y not in {0, BATTLE_ACTION_MENU_Y}
-        )
+        return self._two_option_menu_ready(pokemon)
 
     def _battle_message_box_up(self, pokemon: dict[str, Any]) -> bool:
         """True when pret PrintText owns the battle dialogue box.
@@ -3860,6 +3866,10 @@ class GymAgent(PokemonAgent):
         # must not be classified as intro, or battle_move would confirm BALL.
         if self._safari_battle_menu_open(pokemon) and not self._battle_message_box_up(pokemon):
             return "safari_menu"
+        # TWO_OPTION_MENU is input-ready even after a faint ("Use next POKéMON?")
+        # and after a catch nickname prompt. Classify it before intro/faint text.
+        if self._two_option_menu_ready(pokemon):
+            return "yes_no"
         # pret sets wIsInBattle before wBattleMon. Leftover FIGHT bytes from the
         # previous encounter are not a live menu until the active mon is loaded.
         if not my_loaded:
@@ -3884,14 +3894,6 @@ class GymAgent(PokemonAgent):
             return "party_menu"
         if top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X:
             return "item_menu"
-        if (
-            max_item == 1
-            and isinstance(top_y, int)
-            and top_y not in {0, BATTLE_ACTION_MENU_Y}
-        ):
-            if my_hp == 0:
-                return "faint_switch"
-            return "yes_no"
 
         if my_hp == 0:
             return "faint_switch" if top_y == BATTLE_PARTY_MENU_Y else "text"
@@ -3961,6 +3963,20 @@ class GymAgent(PokemonAgent):
             "used_slot": slot,
             "battle_over": False,
         }
+
+    def _battle_yes_no_result(self, slot: int) -> dict[str, Any]:
+        """Factual result when a YES/NO box is waiting. Does not answer it."""
+        return {
+            "status": "yes_no",
+            "phase": "yes_no",
+            "used_slot": slot,
+            "battle_over": False,
+        }
+
+    def _battle_choice_or_transition_result(self, slot: int, phase: str) -> dict[str, Any]:
+        if phase == "yes_no":
+            return self._battle_yes_no_result(slot)
+        return self._battle_transition_result(slot, phase)
 
     def _battle_move_menu_open(self, pokemon: dict[str, Any]) -> bool:
         cursor = self._label_int(pokemon, "menu_state")
@@ -4240,6 +4256,9 @@ class GymAgent(PokemonAgent):
         self._note_live_enemy_hp(after)
         if not after.get("battle"):
             for _ in range(3):
+                after_state = self.state()
+                if self._two_option_menu_ready(after_state.get("pokemon") or {}):
+                    break
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": 60}])
             after_state = self.state()
@@ -4315,6 +4334,8 @@ class GymAgent(PokemonAgent):
             return self._tool_battle_move_legacy(slot)
 
         phase = self._battle_phase(state)
+        if phase == "yes_no" or self._two_option_menu_ready(pokemon):
+            return self._battle_yes_no_result(slot)
         if phase in BATTLE_CHOICE_PHASES:
             return self._battle_transition_result(slot, phase)
 
@@ -4348,14 +4369,14 @@ class GymAgent(PokemonAgent):
                 if committed or _already_used():
                     committed = True
                     break
-                return self._battle_transition_result(slot, self._battle_phase())
+                return self._battle_choice_or_transition_result(slot, self._battle_phase())
             if outcome != "moves":
                 if committed or _already_used():
                     committed = True
                     break
                 last_error = "fight menu did not open"
                 if not self._active_battle_mon_loaded():
-                    return self._battle_transition_result(slot, self._battle_phase())
+                    return self._battle_choice_or_transition_result(slot, self._battle_phase())
                 continue
             # Intro sets wIsInBattle before wBattleMon is loaded. Leftover FIGHT
             # bytes must not stall the tool; retry so intro text can advance.
@@ -4432,7 +4453,7 @@ class GymAgent(PokemonAgent):
             if committed or _already_used():
                 committed = True
             elif not self._active_battle_mon_loaded() or self._battle_phase() in BATTLE_TRANSITIONAL_PHASES:
-                return self._battle_transition_result(slot, self._battle_phase())
+                return self._battle_choice_or_transition_result(slot, self._battle_phase())
             else:
                 pokemon = self.state().get("pokemon") or {}
                 move_id, selected_slot, selected_name = self._read_selected_battle_move(pokemon)
@@ -4463,7 +4484,7 @@ class GymAgent(PokemonAgent):
         if not used and after.get("battle") and not committed:
             phase = self._battle_phase(after_state)
             if phase in BATTLE_TRANSITIONAL_PHASES:
-                return self._battle_transition_result(slot, phase)
+                return self._battle_choice_or_transition_result(slot, phase)
         return self._battle_move_result(
             slot=slot,
             wanted=wanted,
@@ -4482,6 +4503,15 @@ class GymAgent(PokemonAgent):
             return {"error": "not in battle"}
         if battle.get("kind") == "trainer":
             return {"error": "cannot run from a trainer battle — fight with battle_move"}
+        pokemon = self.state().get("pokemon") or {}
+        if self._two_option_menu_ready(pokemon) or self._battle_phase() == "yes_no":
+            # B would choose NO on a live YES/NO box. Leave the prompt for the model.
+            return {
+                "status": "yes_no",
+                "phase": "yes_no",
+                "escaped": False,
+                "battle_over": False,
+            }
         before = status
         self._battle_wipe_seen = False
         self._run_confirmed = False
@@ -4517,6 +4547,8 @@ class GymAgent(PokemonAgent):
         self._note_battle_wipe(after)
         if not after.get("battle"):
             for _ in range(2):
+                if self._two_option_menu_ready(self.state().get("pokemon") or {}):
+                    break
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": 45}])
             after = self._status()
@@ -4948,6 +4980,44 @@ class GymAgent(PokemonAgent):
             self._label_int(pokemon, "max_menu_item") == YES_NO_MAX_MENU_ITEM
             and self._label_int(pokemon, "top_menu_x") == YES_NO_TOP_X
             and self._label_int(pokemon, "top_menu_y") == YES_NO_TOP_Y
+        )
+
+    def _two_option_menu_ready(self, pokemon: dict[str, Any]) -> bool:
+        """True when a Gen 1 YES/NO box is drawn and waiting for A/B.
+
+        pret DisplayTwoOptionMenu writes wTextBoxID=TWO_OPTION_MENU, wMaxMenuItem=1,
+        the cursor in wCurrentMenuItem, and wMenuWatchedKeys=A|B before
+        HandleMenuInput. Battle prompts do not share one (Y, X): trainer switch
+        and SAVE use (8, 1), nickname uses (8, 15), wild "Use next POKéMON?"
+        uses (10, 14). When wTextBoxID is readable it is authoritative so leftover
+        YES/NO bytes during MESSAGE_BOX dialogue are not treated as a live prompt.
+        Snapshots without wTextBoxID fall back to the two-option menu bytes.
+        After the choice, pret leaves those bytes and wTextBoxID in place;
+        wMenuExitMethod 1/2 is the completed-menu signal when that label exists.
+        """
+        text_state = self._label_int(pokemon, "text_state")
+        max_item = self._label_int(pokemon, "max_menu_item")
+        cursor = self._label_int(pokemon, "menu_state")
+        watched = self._label_int(pokemon, "menu_watched_keys")
+        exit_method = self._label_int(pokemon, "menu_exit_method")
+        top_y = self._label_int(pokemon, "top_menu_y")
+        if isinstance(exit_method, int) and exit_method in {
+            TWO_OPTION_CHOSE_FIRST,
+            TWO_OPTION_CHOSE_SECOND,
+        }:
+            return False
+        if isinstance(watched, int) and (watched & (PAD_A | PAD_B)) == 0:
+            return False
+        if isinstance(cursor, int) and cursor not in {0, 1}:
+            return False
+        if isinstance(text_state, int):
+            if text_state != TEXT_BOX_TWO_OPTION:
+                return False
+            return max_item in {None, YES_NO_MAX_MENU_ITEM}
+        return (
+            max_item == YES_NO_MAX_MENU_ITEM
+            and isinstance(top_y, int)
+            and top_y not in {0, BATTLE_ACTION_MENU_Y}
         )
 
     def _overworld_has_control(self, state: dict[str, Any]) -> bool:
@@ -5952,6 +6022,9 @@ class GymAgent(PokemonAgent):
             if result.get("status") == "in_transition":
                 phase = result.get("phase") or "battle"
                 parts.append(f"{call} -> in_transition({phase})")
+                continue
+            if result.get("status") == "yes_no" or result.get("phase") == "yes_no":
+                parts.append(f"{call} -> yes_no")
                 continue
             pos = result.get("position") or result.get("to") or {}
             bits: list[str] = []
