@@ -1235,6 +1235,10 @@ class GymAgent(PokemonAgent):
         pokemon = state.get("pokemon") or {}
         return pokemon.get("x"), pokemon.get("y")
 
+    def _pokemon_labels(self, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        """Use the decision snapshot when checking several input locks together."""
+        return snapshot if snapshot is not None else (self.state().get("pokemon") or {})
+
     def _input_locked(self, pokemon: dict[str, Any] | None = None) -> bool:
         """True while the game runs a scripted scene (player not controllable).
 
@@ -1242,8 +1246,7 @@ class GymAgent(PokemonAgent):
         which together catch the Oak-walks-you-to-the-lab style cutscenes that
         wJoyIgnore alone misses.
         """
-        if pokemon is None:
-            pokemon = self.state().get("pokemon") or {}
+        pokemon = self._pokemon_labels(pokemon)
         if pokemon.get("joy_ignore"):
             return True
         flags5 = pokemon.get("status_flags5")
@@ -2737,8 +2740,7 @@ class GymAgent(PokemonAgent):
 
     def _warp_in_progress(self, pokemon: dict[str, Any] | None = None) -> bool:
         """True while fade, door walk-out, or warp flags still own the player."""
-        if pokemon is None:
-            pokemon = self.state().get("pokemon") or {}
+        pokemon = self._pokemon_labels(pokemon)
         walk_counter = pokemon.get("walk_counter")
         if isinstance(walk_counter, int) and walk_counter:
             return True
@@ -3309,8 +3311,7 @@ class GymAgent(PokemonAgent):
         Same labels press() already uses before learning a wall. Missing labels
         are not treated as a text box, so Fire Red move/goto can still record.
         """
-        if pokemon is None:
-            pokemon = self.state().get("pokemon") or {}
+        pokemon = self._pokemon_labels(pokemon)
         font_loaded = pokemon.get("font_loaded")
         window_y = pokemon.get("window_y")
         if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
@@ -3325,8 +3326,7 @@ class GymAgent(PokemonAgent):
         and before wIsInBattle. wStatusFlags7 BIT_TRAINER_BATTLE stays set for
         that whole engage. wStatusFlags5 script bits match the in-game save gate.
         """
-        if pokemon is None:
-            pokemon = self.state().get("pokemon") or {}
+        pokemon = self._pokemon_labels(pokemon)
         if self._input_locked(pokemon):
             return True
         flags5 = pokemon.get("status_flags5")
@@ -3702,12 +3702,15 @@ class GymAgent(PokemonAgent):
                 self.sequence([{"type": "wait", "frames": 30}])
                 after_status = self._status()
                 after_map = after_status.get("map_id")
-                if talking and before_map == after_map and self._text_box_holds_control():
-                    # A new dialogue, not every A used to advance its text.
+                x, y = before_xy
+                if (talking and before_map == after_map and facing_before in _DELTA
+                        and x is not None and y is not None and self._text_box_holds_control()):
+                    # Identify moving NPCs by slot and signs by their tile.
+                    dx, dy = _DELTA[facing_before]
                     target = next((
                         obj["slot"] for obj in status_before.get("objects") or []
-                        if "slot" in obj and adjacent_direction(*before_xy, obj["x"], obj["y"]) == facing_before
-                    ), (before_xy, facing_before))
+                        if "slot" in obj and (obj.get("x"), obj.get("y")) == (x + dx, y + dy)
+                    ), (x + dx, y + dy))
                     self._meta.guidance.interaction((before_map, target))
                 direction = button if button in _DELTA else None
                 if after_map != before_map:

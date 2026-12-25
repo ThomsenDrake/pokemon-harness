@@ -87,6 +87,7 @@ def test_thunder_journey_and_early_hm(cerulean):
 @pytest.mark.parametrize("badges,location,flags,items,expected", [
     (1, 61, [], [], "fossil"),
     (1, 61, [1406], [], "cerulean"),
+    (2, 3, [1344], [], "route25"),
     (2, 3, [], [0xC4], "cut"),
     (2, 3, [], [0x3F], "house"),
     (2, 3, [1372, 167], [], "route5"),
@@ -168,6 +169,24 @@ def test_counter_resets_require_novelty():
     g.tick(obj, 2, 0, False)
     g.interaction((3, 11))
     assert (g.exploration_turns, g.objective_turns) == (1, 5)
+
+
+def test_press_tracks_a_new_conversation_once_even_if_npc_moves():
+    agent = make_agent()
+    g = agent._meta.guidance
+    npc = {"x": 27, "y": 12, "slot": 11}
+    labels = {"x": 27, "y": 13, "facing": 4, "font_loaded": 0, "window_y": 0x90}
+    state = {"status": {"map_id": 3, "objects": [npc]}, "pokemon": labels}
+    with patch.object(agent, "state", return_value=state), patch.object(agent, "sequence"), \
+            patch.object(agent, "press", side_effect=lambda _: labels.update(font_loaded=1)):
+        g.exploration_turns = g.objective_turns = 9
+        agent._tool_press(["A"])
+        assert (g.exploration_turns, g.objective_turns) == (0, 9)
+        g.exploration_turns = 5
+        npc["x"] += 1
+        labels.update(x=28, font_loaded=0)
+        agent._tool_press(["A", "A"])
+        assert (g.exploration_turns, g.objective_turns) == (5, 9)
 
 
 def test_gym_trace_and_pauses(cerulean):

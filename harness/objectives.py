@@ -269,7 +269,7 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
             if maps & {36, 88} or flag(EVENT_MET_BILL) or flag(EVENT_USED_CELL_SEPARATOR_ON_BILL):
                 return goal("bill", cottage=88 in maps, met=flag(EVENT_MET_BILL),
                             separator=flag(EVENT_USED_CELL_SEPARATOR_ON_BILL))
-            if 35 in maps or flag(EVENT_BEAT_ROUTE24_ROCKET):
+            if 35 in maps or flag(EVENT_GOT_NUGGET) or flag(EVENT_BEAT_ROUTE24_ROCKET):
                 return goal("route25", nugget=flag(EVENT_GOT_NUGGET), rocket=flag(EVENT_BEAT_ROUTE24_ROCKET))
             return goal("bridge", rival=flag(EVENT_BEAT_CERULEAN_RIVAL))
         done.append("S.S. Ticket")
@@ -361,6 +361,11 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
         return goal("strength-hm" if 0x40 in bag or flag(EVENT_GAVE_GOLD_TEETH) else "teeth")
 
     chapter = "Boulder Badge"
+    story = status.get("story") or {}
+    if story.get("got_starter"):
+        done.append("Starter")
+    if story.get("oaks_parcel") == "delivered" or story.get("got_pokedex"):
+        done.append("Parcel delivered")
     # Keep the old training checkpoint internal. Team preparation belongs to the player.
     if milestone == "ready-for-gym":
         milestone = "pewter-gym"
