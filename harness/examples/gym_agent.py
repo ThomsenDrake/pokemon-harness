@@ -31,6 +31,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from env.pokered_names import MOVE_NAMES
+from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction
 from harness import PokemonAgent
 from harness.durable_memory import (
     DEFAULT_MEMORY_INTERVAL_SEC,
@@ -254,6 +255,7 @@ How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
 - EXITS lists this map's door/stair/mat tiles and where they lead — walk ONTO an exit \
 tile to use it. Use goto(x,y) to reach any exact tile: exits, pokeballs, NPCs, doors.
+- VISIBLE OBJECTS lists sprites on this map and their tiles.
 - CONNECTIONS lists neighbouring outdoor maps — walk past the map edge in that \
 direction to cross (goto a tile on that edge, then move once more in that direction).
 - Buildings are entered through their door at the bottom-front.
@@ -1259,6 +1261,10 @@ class GymAgent(PokemonAgent):
             lines.append(
                 "CONNECTIONS: " + ", ".join(self._format_connections(status, x, y, conns))
             )
+        object_lines = self._format_visible_objects(status, x, y)
+        if object_lines:
+            lines.append("VISIBLE OBJECTS:")
+            lines.extend(object_lines)
         failed_gotos = self._format_failed_gotos(status, x, y)
         if failed_gotos:
             lines.append(failed_gotos)
@@ -1293,6 +1299,39 @@ class GymAgent(PokemonAgent):
             lines.append(f"NOTES: {self._notes}")
         lines.append(f"GOAL: {self._meta.goal(status)}")
         return "\n".join(lines)
+
+    def _format_visible_objects(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> list[str]:
+        raw = status.get("objects")
+        if not isinstance(raw, list) or not raw:
+            return []
+        objects: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            ox, oy = item.get("x"), item.get("y")
+            if isinstance(ox, int) and isinstance(oy, int):
+                objects.append(item)
+        if isinstance(x, int) and isinstance(y, int):
+            objects.sort(
+                key=lambda obj: (
+                    abs(int(obj["x"]) - x) + abs(int(obj["y"]) - y),
+                    int(obj["y"]),
+                    int(obj["x"]),
+                )
+            )
+        else:
+            objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
+        lines: list[str] = []
+        for obj in objects[:MAX_VISIBLE_OBJECTS]:
+            motion = "stationary" if obj.get("stationary") else "moving"
+            line = f"- object at ({obj['x']},{obj['y']}), {motion}"
+            direction = adjacent_direction(x, y, int(obj["x"]), int(obj["y"]))
+            if direction:
+                line += f", adjacent {direction}"
+            lines.append(line)
+        return lines
 
     def _format_recent_events(self) -> list[str]:
         lines = list(self._recent_events[-MAX_RECENT_EVENTS:])
