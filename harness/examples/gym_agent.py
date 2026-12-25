@@ -172,10 +172,33 @@ BATTLE_ACTION_MENU_Y = 0x0E
 BATTLE_ACTION_MENU_RIGHT_X = 0x0F
 BATTLE_MOVE_MENU_Y = 0x0C
 BATTLE_MOVE_MENU_X = 0x05
+# pret PartyMenuInit / DisplayListMenuID / MoveSelectionMenu .relearnmenu
+BATTLE_PARTY_MENU_Y = 0x01
+BATTLE_PARTY_MENU_X = 0x00
+BATTLE_ITEM_MENU_Y = 0x04
+BATTLE_ITEM_MENU_X = 0x05
+BATTLE_LEARN_MENU_Y = 0x07
+BATTLE_LEARN_MENU_X = 0x05
 BATTLE_MENU_SETTLE_FRAMES = 20
-MAX_BATTLE_MENU_POLLS = 16
+MAX_BATTLE_MENU_POLLS = 48
 MAX_BATTLE_MOVE_CURSOR_STEPS = 8
 MAX_BATTLE_MOVE_ATTEMPTS = 2
+MAX_BATTLE_RESOLVE_POLLS = 32
+BATTLE_CHOICE_PHASES = frozenset({"faint_switch", "yes_no", "learn_move"})
+BATTLE_BACK_OUT_PHASES = frozenset({"party_menu", "item_menu"})
+BATTLE_TRANSITIONAL_PHASES = frozenset(
+    {
+        "intro",
+        "text",
+        "resolving",
+        "faint_switch",
+        "party_menu",
+        "item_menu",
+        "yes_no",
+        "learn_move",
+        "blackout",
+    }
+)
 # pret constants/move_constants.asm: STRUGGLE is move 165. AnyMoveToSelect writes
 # it to wPlayerSelectedMove and skips the FIGHT list when every move is unusable.
 STRUGGLE_MOVE_ID = 165
@@ -2959,6 +2982,151 @@ class GymAgent(PokemonAgent):
             for key in ("menu_state", "max_menu_item", "top_menu_x", "top_menu_y")
         )
 
+    def _active_battle_mon(self, status: dict[str, Any] | None) -> dict[str, Any] | None:
+        battle = (status or {}).get("battle")
+        if not isinstance(battle, dict):
+            return None
+        mine = battle.get("my")
+        return mine if isinstance(mine, dict) else None
+
+    def _active_battle_mon_loaded(self, state: dict[str, Any] | None = None) -> bool:
+        status = (state or self.state()).get("status") or {}
+        mine = self._active_battle_mon(status)
+        if mine is None:
+            return False
+        return bool(mine.get("species") or mine.get("moves") or mine.get("hp") is not None)
+
+    def _battle_text_box_up(self, pokemon: dict[str, Any]) -> bool:
+        font_loaded = self._label_int(pokemon, "font_loaded")
+        window_y = self._label_int(pokemon, "window_y")
+        if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
+            return True
+        return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
+
+    def _battle_phase(self, state: dict[str, Any] | None = None) -> str:
+        """Classify the live Gen 1 battle from RAM/menu bytes.
+
+        Phases: intro, text, action_menu, move_select, party_menu, item_menu,
+        resolving, faint_switch, yes_no, learn_move, ended, blackout.
+        """
+        state = state if state is not None else self.state()
+        status = state.get("status") or {}
+        pokemon = state.get("pokemon") or {}
+        battle = status.get("battle") if isinstance(status.get("battle"), dict) else None
+        in_battle = bool(battle) or bool(self._label_int(pokemon, "in_battle"))
+        if not in_battle:
+            if self._party_all_fainted(status) or self._battle_wipe_seen:
+                return "blackout"
+            return "ended"
+
+        top_y = self._label_int(pokemon, "top_menu_y")
+        top_x = self._label_int(pokemon, "top_menu_x")
+        max_item = self._label_int(pokemon, "max_menu_item")
+        mine = self._active_battle_mon(status)
+        my_hp = mine.get("hp") if isinstance(mine, dict) else None
+        my_loaded = self._active_battle_mon_loaded(state)
+
+        if (
+            top_y == BATTLE_LEARN_MENU_Y
+            and top_x == BATTLE_LEARN_MENU_X
+            and isinstance(max_item, int)
+            and max_item >= 2
+        ):
+            return "learn_move"
+        if self._battle_move_menu_open(pokemon):
+            if self._label_int(pokemon, "move_menu_type") == 2:
+                return "learn_move"
+            return "move_select"
+        if self._battle_action_menu_open(pokemon):
+            return "action_menu"
+        if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
+            if (not my_loaded) or my_hp == 0:
+                return "faint_switch"
+            return "party_menu"
+        if top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X:
+            return "item_menu"
+        if (
+            max_item == 1
+            and isinstance(top_y, int)
+            and top_y not in {0, BATTLE_ACTION_MENU_Y}
+        ):
+            if my_hp == 0:
+                return "faint_switch"
+            return "yes_no"
+
+        if self._party_all_fainted(status):
+            return "blackout"
+        if not my_loaded:
+            return "intro"
+        if my_hp == 0:
+            return "faint_switch" if top_y == BATTLE_PARTY_MENU_Y else "text"
+        enemy_hp = battle.get("enemy_hp") if isinstance(battle, dict) else None
+        if enemy_hp == 0:
+            return "text"
+        if self._battle_text_box_up(pokemon):
+            return "text"
+        if (max_item or 0) == 0 and (top_y or 0) == 0:
+            # Live RAM always exposes font/window labels. Cleared menus with
+            # those labels idle are mid-animation; missing labels are text.
+            if (
+                self._label_int(pokemon, "font_loaded") is None
+                and self._label_int(pokemon, "window_y") is None
+            ):
+                return "text"
+            return "resolving"
+        return "text"
+
+    def _slot_pp(self, battle: dict[str, Any] | None, slot: int) -> int | None:
+        entry = self._battle_move_entry(battle or {}, slot)
+        if not entry:
+            return None
+        pp = entry.get("pp")
+        return pp if isinstance(pp, int) else None
+
+    def _battle_pp_dropped(self, slot: int, before_pp: int | None) -> bool:
+        if not isinstance(before_pp, int):
+            return False
+        after_pp = self._slot_pp(self._status().get("battle") or {}, slot)
+        return isinstance(after_pp, int) and after_pp < before_pp
+
+    def _battle_turn_resolved(
+        self,
+        *,
+        slot: int,
+        before_pp: int | None,
+        before_enemy: Any,
+        before_mine: Any,
+        committed: bool,
+    ) -> bool:
+        """True when the selected move's PP dropped or the turn otherwise finished."""
+        if self._battle_pp_dropped(slot, before_pp):
+            return True
+        state = self.state()
+        status = state.get("status") or {}
+        phase = self._battle_phase(state)
+        if phase in {"ended", "blackout"}:
+            return committed
+        if not committed:
+            return False
+        if phase in {"action_menu", "faint_switch", "yes_no", "learn_move"}:
+            return True
+        battle = status.get("battle") or {}
+        enemy_hp = battle.get("enemy_hp")
+        my_hp = (battle.get("my") or {}).get("hp")
+        if isinstance(before_enemy, int) and isinstance(enemy_hp, int) and enemy_hp != before_enemy:
+            return True
+        if isinstance(before_mine, int) and isinstance(my_hp, int) and my_hp != before_mine:
+            return True
+        return False
+
+    def _battle_transition_result(self, slot: int, phase: str) -> dict[str, Any]:
+        return {
+            "status": "in_transition",
+            "phase": phase,
+            "used_slot": slot,
+            "battle_over": False,
+        }
+
     def _battle_move_menu_open(self, pokemon: dict[str, Any]) -> bool:
         cursor = self._label_int(pokemon, "menu_state")
         max_item = self._label_int(pokemon, "max_menu_item")
@@ -3007,10 +3175,12 @@ class GymAgent(PokemonAgent):
         return bool(moves) and all(not move.get("pp") for move in moves)
 
     def _open_gen1_fight_menu(self) -> str:
-        """Advance battle text / park FIGHT.
+        """Drive the battle to the FIGHT list from the live phase.
 
         Returns ``moves`` when the 1-based list is up, ``struggle`` when FIGHT
-        already committed Struggle, or ``failed`` if neither happened.
+        already committed Struggle, ``transition`` when a choice/intro phase
+        still owns the screen, ``ended`` if the battle flag cleared, or
+        ``failed`` if the list never appeared.
         """
         fight_opened = False
         for _ in range(MAX_BATTLE_MENU_POLLS):
@@ -3019,7 +3189,10 @@ class GymAgent(PokemonAgent):
             state = self.state()
             pokemon = state.get("pokemon") or {}
             battle = (state.get("status") or {}).get("battle") or {}
-            if self._battle_move_menu_open(pokemon):
+            phase = self._battle_phase(state)
+            if phase in {"ended", "blackout"}:
+                return "ended"
+            if phase == "move_select" or self._battle_move_menu_open(pokemon):
                 return "moves"
             if fight_opened:
                 # FIGHT was confirmed. Struggle never opens the list; waiting
@@ -3028,7 +3201,7 @@ class GymAgent(PokemonAgent):
                     return "struggle"
                 self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
                 continue
-            if self._battle_action_menu_open(pokemon):
+            if phase == "action_menu" or self._battle_action_menu_open(pokemon):
                 if self._label_int(pokemon, "top_menu_x") == BATTLE_ACTION_MENU_RIGHT_X:
                     self._press_battle("LEFT")
                     continue
@@ -3042,19 +3215,30 @@ class GymAgent(PokemonAgent):
                     continue
                 self._press_battle("UP")
                 continue
-            # Text box, or a leftover submenu: B backs out of PKMN/ITEM, A advances text.
-            max_item = self._label_int(pokemon, "max_menu_item")
-            if isinstance(max_item, int) and max_item > 1:
+            if phase in BATTLE_CHOICE_PHASES:
+                return "transition"
+            if phase in BATTLE_BACK_OUT_PHASES:
+                # Living-mon PKMN/ITEM menus can be closed; faint-switch cannot.
                 self._press_battle("B")
-            else:
+                continue
+            if phase in {"intro", "text", "resolving"}:
+                # A advances intro/faint/level-up text. After FIGHT is confirmed
+                # the fight_opened branch waits instead, so A cannot re-select.
                 self._press_battle("A")
+                continue
+            self._press_battle("A")
         state = self.state()
         pokemon = state.get("pokemon") or {}
         battle = (state.get("status") or {}).get("battle") or {}
-        if self._battle_move_menu_open(pokemon):
+        phase = self._battle_phase(state)
+        if phase == "move_select" or self._battle_move_menu_open(pokemon):
             return "moves"
         if fight_opened and self._fight_committed_struggle(pokemon, battle):
             return "struggle"
+        if phase in {"ended", "blackout"}:
+            return "ended"
+        if phase in BATTLE_TRANSITIONAL_PHASES or not self._active_battle_mon_loaded(state):
+            return "transition"
         return "failed"
 
     def _move_fight_cursor(self, slot: int) -> bool:
@@ -3147,15 +3331,27 @@ class GymAgent(PokemonAgent):
         return result
 
     def _flush_battle_turn(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        self.sequence([{"type": "wait", "frames": 300}])  # attack + enemy reply animations
+        """Wait out the committed turn from live phase, without a second FIGHT."""
         after_state = self.state()
-        pokemon = after_state.get("pokemon") or {}
-        # Flush a leftover message box, but do not confirm FIGHT again if the
-        # next action menu (or a rejected move list) is already up.
-        if not self._battle_action_menu_open(pokemon) and not self._battle_move_menu_open(pokemon):
-            self.press("A")
-            self.sequence([{"type": "wait", "frames": 120}])
+        for _ in range(MAX_BATTLE_RESOLVE_POLLS):
+            if self.should_stop():
+                break
             after_state = self.state()
+            phase = self._battle_phase(after_state)
+            pokemon = after_state.get("pokemon") or {}
+            if phase in {"ended", "blackout", "action_menu", "move_select"}:
+                break
+            if phase in BATTLE_CHOICE_PHASES:
+                # Leave faint/switch, learn-move, and YES/NO prompts for the model.
+                break
+            if phase in {"text", "resolving", "intro"} or (
+                not self._battle_action_menu_open(pokemon)
+                and not self._battle_move_menu_open(pokemon)
+            ):
+                self.press("A")
+                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
+                continue
+            self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
         after = after_state.get("status") or {}
         self._note_battle_wipe(after)
         battle_now = after.get("battle") or {}
@@ -3225,6 +3421,7 @@ class GymAgent(PokemonAgent):
             return {"error": "not in battle"}
         before_enemy = battle.get("enemy_hp")
         before_mine = (battle.get("my") or {}).get("hp")
+        before_pp = self._slot_pp(battle, slot)
         self._battle_wipe_seen = False
         self._run_confirmed = False
         self._last_enemy_hp = before_enemy if isinstance(before_enemy, int) else None
@@ -3235,26 +3432,71 @@ class GymAgent(PokemonAgent):
         if not self._gen1_rom_loaded(state) or not self._battle_menu_labels_ready(pokemon):
             return self._tool_battle_move_legacy(slot)
 
+        phase = self._battle_phase(state)
+        if phase in BATTLE_CHOICE_PHASES:
+            return self._battle_transition_result(slot, phase)
+        if phase == "blackout":
+            return self._battle_transition_result(slot, phase)
+
         last_error = "fight menu did not open"
         wanted: dict[str, Any] | None = None
         committed_struggle = False
+        committed = False
+
+        def _already_used() -> bool:
+            return self._battle_turn_resolved(
+                slot=slot,
+                before_pp=before_pp,
+                before_enemy=before_enemy,
+                before_mine=before_mine,
+                committed=committed,
+            )
+
         for _ in range(MAX_BATTLE_MOVE_ATTEMPTS):
+            if committed or _already_used():
+                committed = True
+                break
             outcome = self._open_gen1_fight_menu()
             if outcome == "struggle":
                 committed_struggle = True
+                committed = True
                 break
+            if outcome == "ended":
+                committed = committed or _already_used()
+                break
+            if outcome == "transition":
+                if committed or _already_used():
+                    committed = True
+                    break
+                return self._battle_transition_result(slot, self._battle_phase())
             if outcome != "moves":
+                if committed or _already_used():
+                    committed = True
+                    break
                 last_error = "fight menu did not open"
+                if not self._active_battle_mon_loaded():
+                    return self._battle_transition_result(slot, self._battle_phase())
                 continue
             # Intro sets wIsInBattle before wBattleMon is loaded, so the slot
-            # check waits until the live FIGHT list is up.
+            # check waits until the active mon and FIGHT list are both live.
+            if not self._active_battle_mon_loaded():
+                return self._battle_transition_result(slot, "intro")
             battle, wanted = self._live_battle_move(slot)
+            if before_pp is None:
+                before_pp = self._slot_pp(battle, slot)
+                if before_enemy is None:
+                    before_enemy = battle.get("enemy_hp")
+                if before_mine is None:
+                    before_mine = (battle.get("my") or {}).get("hp")
             if wanted is None:
                 return self._reject_open_fight_list(slot, f"no move in slot {slot}", None)
             if not wanted.get("pp"):
                 name = wanted.get("name") or "move"
                 return self._reject_open_fight_list(slot, f"{name} has no PP left", wanted)
             if not self._move_fight_cursor(slot):
+                if _already_used():
+                    committed = True
+                    break
                 last_error = "could not move cursor to requested slot"
                 self._press_battle("B")
                 continue
@@ -3262,12 +3504,18 @@ class GymAgent(PokemonAgent):
             cursor = self._label_int(pokemon, "menu_state")
             hovered_id = self._label_int(pokemon, "player_selected_move")
             if cursor != slot or not self._battle_move_menu_open(pokemon):
+                if _already_used():
+                    committed = True
+                    break
                 last_error = "cursor did not match requested slot"
                 self._press_battle("B")
                 continue
             expected_name = wanted.get("name")
             hovered_name = MOVE_NAMES.get(hovered_id) if hovered_id else None
             if hovered_name and expected_name and hovered_name != expected_name:
+                if _already_used():
+                    committed = True
+                    break
                 last_error = "highlighted move did not match requested slot"
                 self._press_battle("B")
                 continue
@@ -3276,27 +3524,44 @@ class GymAgent(PokemonAgent):
                 name = (wanted or {}).get("name") or "move"
                 return self._reject_open_fight_list(slot, f"{name} has no PP left", wanted)
             self._press_battle("A")  # use the verified move
+            committed = True
+            for _settle in range(MAX_BATTLE_MOVE_CURSOR_STEPS):
+                pokemon = self.state().get("pokemon") or {}
+                if not self._battle_move_menu_open(pokemon) or _already_used():
+                    break
+                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
             pokemon = self.state().get("pokemon") or {}
-            if self._battle_move_menu_open(pokemon):
+            if self._battle_move_menu_open(pokemon) and not _already_used():
                 # SelectMenuItem saved the slot, then rejected 0 PP / disabled
                 # and reopened MoveSelectionMenu. Do not report the move as used.
+                committed = False
                 last_error = "move selection was rejected"
                 continue
             break
         else:
-            pokemon = self.state().get("pokemon") or {}
-            move_id, selected_slot, selected_name = self._read_selected_battle_move(pokemon)
-            return {
-                "error": last_error,
-                "used_slot": slot,
-                "selected_slot": selected_slot,
-                "selected_move": selected_name,
-                "selected_move_id": move_id,
-            }
+            if committed or _already_used():
+                committed = True
+            elif not self._active_battle_mon_loaded() or self._battle_phase() in BATTLE_TRANSITIONAL_PHASES:
+                return self._battle_transition_result(slot, self._battle_phase())
+            else:
+                pokemon = self.state().get("pokemon") or {}
+                move_id, selected_slot, selected_name = self._read_selected_battle_move(pokemon)
+                return {
+                    "error": last_error,
+                    "used_slot": slot,
+                    "selected_slot": selected_slot,
+                    "selected_move": selected_name,
+                    "selected_move_id": move_id,
+                }
 
         after_state, after = self._flush_battle_turn()
         after_pokemon = after_state.get("pokemon") or {}
-        if not committed_struggle and after.get("battle") and self._battle_move_menu_open(after_pokemon):
+        used = committed_struggle or _already_used() or self._battle_pp_dropped(slot, before_pp)
+        if (
+            not used
+            and after.get("battle")
+            and self._battle_move_menu_open(after_pokemon)
+        ):
             move_id, selected_slot, selected_name = self._read_selected_battle_move(after_pokemon)
             return {
                 "error": "move selection was rejected",
@@ -3305,6 +3570,10 @@ class GymAgent(PokemonAgent):
                 "selected_move": selected_name,
                 "selected_move_id": move_id,
             }
+        if not used and after.get("battle") and not committed:
+            phase = self._battle_phase(after_state)
+            if phase in BATTLE_TRANSITIONAL_PHASES:
+                return self._battle_transition_result(slot, phase)
         return self._battle_move_result(
             slot=slot,
             wanted=wanted,
@@ -4541,6 +4810,10 @@ class GymAgent(PokemonAgent):
             result = action.get("result") or {}
             if result.get("error") is not None:
                 parts.append(f"{call} ERROR:{result['error']}")
+                continue
+            if result.get("status") == "in_transition":
+                phase = result.get("phase") or "battle"
+                parts.append(f"{call} -> in_transition({phase})")
                 continue
             pos = result.get("position") or result.get("to") or {}
             bits: list[str] = []
