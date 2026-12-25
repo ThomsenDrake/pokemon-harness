@@ -2,7 +2,11 @@
 
 ## 2026-12-25
 
+### Fixed
+- `harness/examples/gym_agent.py`, `harness/durable_memory.py` — the same-spot circuit breaker now records a scoped fact (map, tile, last action, optional goto target, nearby-turn count) instead of lasting advice in NOTES. The observation line expires when the player leaves that map, walks outside the 2-tile loop neighborhood, or spends 24 settled overworld turns nearby without the hover loop still active. Intermediate `goto`/`move`/`press` tiles also expire it, so a detour that leaves and returns cannot keep a stale stall. Battle, dialogue, menus, cutscenes, and in-progress warps hold the line so it does not flap off while the stall is unchanged. `note()` is not recorded as the stall action, and a rewind resets the loop streak so a discarded branch cannot re-fire the breaker. Legacy `CIRCUIT BREAKER:` notes, including a stale `(25,10)` line, are stripped from the scratchpad on load and then follow the same rules. PREVIOUS NAVIGATION, RECENT EVENTS, BAG/PP, and battle-phase lines are unchanged.
+
 ### Added
+- `tests/test_circuit_breaker.py` — factual scoped firing, last-action/target recording, repeated-loop persistence, no flap inside the neighborhood, expiry on neighborhood/map/blackout/surf/successful move, hold across battle/dialogue/menu/cutscene/warp, idle expiry versus an active loop, legacy stale-note load, unparseable legacy drop, durable round-trip, and old-file load.
 - `env/gamestate.py`, `env/runtime.py` — Gen 1 bag items now resolve to pret display names (Potion, Poke Ball, Ether, TMs, …) instead of `#14`-style ids. Status includes `pc_item_count` from `wNumBoxItems` when that label is present. Party and battle moves include `max_pp`, computed from the loaded ROM's Moves table (bank `0x0E`, `0x4000`, PP byte) plus PP Ups in the top two bits of the PP byte (each Up adds `min(base/5, 7)`, max 3 Ups). Empty move slots stay omitted.
 - `harness/examples/gym_agent.py` — the observation lists the full bag with quantities and marks key items, and prints each occupied move as `slot N: NAME cur/max PP` so missing slots 3/4 are obvious. PREVIOUS NAVIGATION, RECENT EVENTS, and battle-phase lines are unchanged.
 - `tests/test_gamestate.py`, `tests/test_gym_agent.py` — bag name decoding, ROM Moves PP reads, max PP with 0–3 PP Ups, empty-slot omission, and observation rendering of the bag and move list.
