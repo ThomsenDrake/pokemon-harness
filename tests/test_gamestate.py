@@ -1,6 +1,17 @@
 from __future__ import annotations
 
-from env.gamestate import read_game_status
+from pathlib import Path
+
+from env.gamestate import (
+    MOVES_ADDRESS,
+    MOVES_BANK,
+    MOVE_LENGTH,
+    MOVE_PP_OFFSET,
+    load_move_base_pp_from_rom,
+    max_pp_with_ups,
+    read_game_status,
+    rom_file_offset,
+)
 from env.symbols import SymbolMap
 
 
@@ -260,7 +271,7 @@ def test_event_flags_and_bag_decode_from_recorded_ram() -> None:
     }
     assert status["key_items"] == ["Oak's Parcel"]
     assert status["bag"] == [
-        {"id": 0x14, "quantity": 3, "name": "#14", "key_item": False},
+        {"id": 0x14, "quantity": 3, "name": "Potion", "key_item": False},
         {"id": 0x46, "quantity": 1, "name": "Oak's Parcel", "key_item": True},
     ]
 
@@ -430,3 +441,96 @@ def test_read_game_status_save_menu_without_tileset_label_stays_pregame() -> Non
     assert status["map_name"] == "title screen"
     assert status["party"] == []
     assert status["badges"] == []
+
+
+def _write_moves_rom(path: Path, base_pp: dict[int, int]) -> Path:
+    """Minimal ROM with a Moves table at bank 0x0E, 0x4000."""
+    start = rom_file_offset(MOVES_BANK, MOVES_ADDRESS)
+    data = bytearray(start + 165 * MOVE_LENGTH)
+    for move_id, pp in base_pp.items():
+        data[start + (move_id - 1) * MOVE_LENGTH + MOVE_PP_OFFSET] = pp
+    path.write_bytes(data)
+    return path
+
+
+def test_load_move_base_pp_from_rom_reads_moves_table(tmp_path: Path) -> None:
+    rom = _write_moves_rom(tmp_path / "pokeblue.gb", {33: 35, 45: 40, 10: 35})
+    table = load_move_base_pp_from_rom(rom)
+    assert table[33] == 35
+    assert table[45] == 40
+    assert table[10] == 35
+    assert table[1] == 0
+
+
+def test_load_move_base_pp_from_short_rom_is_empty(tmp_path: Path) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(b"\x00" * 0x200)
+    assert load_move_base_pp_from_rom(rom) == {}
+
+
+def test_max_pp_with_zero_to_three_pp_ups() -> None:
+    assert max_pp_with_ups(35, 0) == 35
+    assert max_pp_with_ups(35, 1) == 42
+    assert max_pp_with_ups(35, 2) == 49
+    assert max_pp_with_ups(35, 3) == 56
+    # pret AddBonusPP caps the per-Up bonus at 7, so Growl (40) gains 7 not 8.
+    assert max_pp_with_ups(40, 1) == 47
+    assert max_pp_with_ups(40, 3) == 61
+    assert max_pp_with_ups(35, 4) == 56
+
+
+def test_party_moves_include_max_pp_from_rom_and_omit_empty_slots(tmp_path: Path) -> None:
+    rom = _write_moves_rom(tmp_path / "pokeblue.gb", {33: 35, 45: 40})
+    table = load_move_base_pp_from_rom(rom)
+    memory = _build_memory()
+    symbols = SymbolMap(labels=dict(_LABELS))
+    read = lambda address: memory.get(address, 0)
+
+    memory[0xD16B + 29] = 35  # Tackle, 0 PP Ups
+    memory[0xD16B + 30] = 40  # Growl, 0 PP Ups
+    status = read_game_status(symbols, read, move_base_pp=table)
+    assert status["party"][0]["moves"] == [
+        {"slot": 1, "name": "Tackle", "pp": 35, "max_pp": 35},
+        {"slot": 2, "name": "Growl", "pp": 40, "max_pp": 40},
+    ]
+    assert [move["slot"] for move in status["party"][0]["moves"]] == [1, 2]
+
+    for ups, expected in ((1, 42), (2, 49), (3, 56)):
+        memory[0xD16B + 29] = (ups << 6) | 35
+        status = read_game_status(symbols, read, move_base_pp=table)
+        tackle = status["party"][0]["moves"][0]
+        assert tackle["pp"] == 35
+        assert tackle["max_pp"] == expected
+
+    memory[0xD16B + 9] = 0  # empty slot 2
+    memory[0xD16B + 10] = 45  # Growl in slot 3
+    memory[0xD16B + 30] = 0
+    memory[0xD16B + 31] = (2 << 6) | 40
+    status = read_game_status(symbols, read, move_base_pp=table)
+    assert status["party"][0]["moves"] == [
+        {"slot": 1, "name": "Tackle", "pp": 35, "max_pp": 56},
+        {"slot": 3, "name": "Growl", "pp": 40, "max_pp": 54},
+    ]
+
+
+def test_battle_moves_include_max_pp_from_rom(tmp_path: Path) -> None:
+    rom = _write_moves_rom(tmp_path / "pokeblue.gb", {10: 35})
+    table = load_move_base_pp_from_rom(rom)
+    memory = _build_memory()
+    memory[0xD02D] = (1 << 6) | 30  # Scratch with one PP Up
+    symbols = SymbolMap(labels=dict(_LABELS))
+    status = read_game_status(
+        symbols, lambda address: memory.get(address, 0), move_base_pp=table
+    )
+    assert status["battle"]["my"]["moves"] == [
+        {"slot": 1, "name": "Scratch", "pp": 30, "max_pp": 42},
+    ]
+
+
+def test_pc_item_count_from_box_label() -> None:
+    memory = _build_memory()
+    memory[0xD53A] = 4
+    labels = {**_STORY_LABELS, "wNumBoxItems": 0xD53A}
+    symbols = SymbolMap(labels=labels)
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["pc_item_count"] == 4

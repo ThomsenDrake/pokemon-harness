@@ -477,6 +477,11 @@ def test_observation_includes_story_progress_and_key_items() -> None:
             "gyms_beaten": [],
         },
         "key_items": ["Oak's Parcel"],
+        "bag": [
+            {"id": 0x14, "quantity": 3, "name": "Potion", "key_item": False},
+            {"id": 0x46, "quantity": 1, "name": "Oak's Parcel", "key_item": True},
+        ],
+        "pc_item_count": 2,
     }
     agent._meta.restore(
         {
@@ -493,7 +498,8 @@ def test_observation_includes_story_progress_and_key_items() -> None:
     with patch.object(agent, "state", return_value={"pokemon": {"x": 29, "y": 19}}):
         text = agent._observation_text(status)
     assert "STORY: starter yes; parcel received; pokedex no; gyms none" in text
-    assert "KEY ITEMS: Oak's Parcel" in text
+    assert "BAG: Potion x3, Oak's Parcel (key) | PC items: 2" in text
+    assert "KEY ITEMS:" not in text
     assert "GOAL: Deliver Oak's Parcel:" in text
     assert "Oak's Lab" in text
     assert "press A" in text
@@ -1774,4 +1780,73 @@ def test_history_after_pokecenter_warp_keeps_live_map_and_tool_outcome() -> None
     assert "goto" in summary
     assert "Viridian City" in summary
     assert "entered new map" in summary
+
+
+def test_observation_renders_full_bag_with_quantities() -> None:
+    agent = make_agent()
+    status = {
+        "map_id": 1,
+        "map_name": "Viridian City",
+        "party": [],
+        "badges": [],
+        "money": 1200,
+        "bag": [
+            {"id": 0x04, "quantity": 5, "name": "Poke Ball", "key_item": False},
+            {"id": 0x14, "quantity": 3, "name": "Potion", "key_item": False},
+            {"id": 0x50, "quantity": 1, "name": "Ether", "key_item": False},
+            {"id": 0x08, "quantity": 12, "name": "Safari Ball", "key_item": True},
+            {"id": 0x09, "quantity": 1, "name": "Pokedex", "key_item": True},
+        ],
+        "pc_item_count": 0,
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 29, "y": 19}}):
+        text = agent._observation_text(status)
+    assert "BAG: Poke Ball x5, Potion x3, Ether x1, Safari Ball x12 (key), Pokedex (key) | PC items: 0" in text
+    assert "KEY ITEMS:" not in text
+
+
+def test_observation_lists_only_occupied_move_slots_with_max_pp() -> None:
+    agent = make_agent()
+    status = {
+        "map_id": 12,
+        "map_name": "Route 1",
+        "party": [
+            {
+                "slot": 1,
+                "nickname": "BLASTOISE",
+                "level": 16,
+                "hp": 40,
+                "max_hp": 45,
+                "status": None,
+                "moves": [
+                    {"slot": 1, "name": "Tackle", "pp": 30, "max_pp": 35},
+                    {"slot": 2, "name": "Tail Whip", "pp": 0, "max_pp": 30},
+                ],
+            }
+        ],
+        "badges": [],
+        "money": 0,
+        "battle": {
+            "kind": "wild",
+            "enemy_species": "Pidgey",
+            "enemy_level": 3,
+            "enemy_hp": 12,
+            "enemy_max_hp": 14,
+            "my": {
+                "species": "Blastoise",
+                "hp": 40,
+                "max_hp": 45,
+                "moves": [
+                    {"slot": 1, "name": "Tackle", "pp": 30, "max_pp": 35},
+                    {"slot": 2, "name": "Tail Whip", "pp": 0, "max_pp": 30},
+                ],
+            },
+        },
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 4, "y": 5}}):
+        text = agent._observation_text(status)
+    assert "slot 1: Tackle 30/35 PP, slot 2: Tail Whip 0/30 PP" in text
+    assert "slot 3:" not in text
+    assert "slot 4:" not in text
+    assert "moves: slot 1: Tackle 30/35 PP, slot 2: Tail Whip 0/30 PP" in text
 
