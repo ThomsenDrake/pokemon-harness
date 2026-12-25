@@ -30,6 +30,7 @@ class SpriteGrid(GridGame):
         map_id: int = _MAP_ID,
         blocked: set[tuple[int, int]] | None = None,
         npcs: set[tuple[int, int]] | None = None,
+        ledges: dict[tuple[int, int], str] | None = None,
     ) -> None:
         object_tiles = {
             (int(obj["x"]), int(obj["y"]))
@@ -42,6 +43,7 @@ class SpriteGrid(GridGame):
             start,
             blocked=blocked,
             npcs=set(npcs or ()) | object_tiles,
+            ledges=ledges,
         )
         self.objects = [dict(obj) for obj in (objects or [])]
         self.map_id = map_id
@@ -288,6 +290,86 @@ def test_known_walls_omit_object_edges() -> None:
     assert "VISIBLE OBJECTS:" in text
     assert "- object at (2,2), stationary, adjacent RIGHT" in text
     assert "slot" not in text.lower().split("visible objects:", 1)[1].split("goal:", 1)[0]
+
+
+class LeavingSpriteGrid(SpriteGrid):
+    """Sprite occupies the destination during input, then leaves during settle."""
+
+    def __init__(self, *args: Any, leave_after_failures: int = 1, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.leave_after_failures = leave_after_failures
+
+    def sequence(self, steps: list[dict[str, Any]]) -> dict[str, Any]:
+        result = super().sequence(steps)
+        if self.failed_attempts >= self.leave_after_failures:
+            self.set_objects([])
+        return result
+
+
+def test_sprite_leaving_during_settle_does_not_learn_terrain_wall() -> None:
+    move_agent = make_agent()
+    move_game = LeavingSpriteGrid(
+        5,
+        5,
+        start=(1, 2),
+        objects=[{"x": 2, "y": 2, "stationary": False, "slot": 1}],
+        leave_after_failures=2,
+    )
+    moved = _run_move(move_agent, move_game, "RIGHT")
+    assert moved["moved"] is False
+    assert move_agent._walls.get(_MAP_ID, set()) == set()
+    assert move_agent._object_blockers == {}
+
+    press_agent = make_agent()
+    press_game = LeavingSpriteGrid(
+        5,
+        5,
+        start=(1, 2),
+        objects=[{"x": 2, "y": 2, "stationary": False, "slot": 1}],
+        leave_after_failures=1,
+    )
+    press_game.facing = 0x0C
+    _run_press(press_agent, press_game, ["RIGHT"])
+    assert press_agent._walls.get(_MAP_ID, set()) == set()
+    assert press_agent._object_blockers == {}
+
+
+def test_ledge_hop_respects_object_on_landing() -> None:
+    agent = make_agent()
+    blocked = {(x, y) for x in range(5) for y in range(6) if x in (0, 4) or y in (0, 5)}
+    game = SpriteGrid(
+        5,
+        6,
+        start=(2, 1),
+        blocked=blocked,
+        ledges={(1, 2): "DOWN", (2, 2): "DOWN", (3, 2): "DOWN"},
+        objects=[{"x": 2, "y": 3, "stationary": True, "slot": 1}],
+    )
+    status = game.state()["status"]
+    agent._object_blockers[_MAP_ID] = [{"x": 2, "y": 3, "slot": 1}]
+    with patch.object(agent, "state", side_effect=game.state):
+        walls, hops, bounds = agent._pathing_walls(status, _MAP_ID)
+        reachable = reachable_tiles((2, 1), walls, hops=hops, bounds=bounds)
+    assert (2, 3) not in reachable
+
+    result = _run_goto(agent, game, 2, 3)
+    assert result["arrived"] is False
+    assert agent._walls.get(_MAP_ID, set()) == set()
+    assert _blocker_tiles(agent, _MAP_ID) == {(2, 3)}
+
+    bump_agent = make_agent()
+    bump_game = SpriteGrid(
+        5,
+        6,
+        start=(2, 1),
+        blocked=blocked,
+        ledges={(1, 2): "DOWN", (2, 2): "DOWN", (3, 2): "DOWN"},
+        objects=[{"x": 2, "y": 3, "stationary": True, "slot": 1}],
+    )
+    bumped = _run_goto(bump_agent, bump_game, 2, 3)
+    assert bumped["arrived"] is False
+    assert bump_agent._walls.get(_MAP_ID, set()) == set()
+    assert _blocker_tiles(bump_agent, _MAP_ID) == {(2, 3)}
 
 
 def test_object_blockers_round_trip_in_history() -> None:

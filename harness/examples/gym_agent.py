@@ -1789,7 +1789,7 @@ class GymAgent(PokemonAgent):
         for entry in sorted(self._walls.get(map_id, ())):
             try:
                 ex, ey, direction = entry.split(",")
-                dest = self._step_destination(int(ex), int(ey), direction)
+                dest = self._move_destination(status, int(ex), int(ey), direction)
                 if occupied is not None and dest is not None and dest in occupied:
                     continue
                 if abs(int(ex) - x) + abs(int(ey) - y) <= 5:
@@ -2567,7 +2567,7 @@ class GymAgent(PokemonAgent):
             status = self._status()
             nx, ny = self._position(status)
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
-            self._record_wall(before_map, px, py, direction)
+            self._record_wall(before_map, px, py, direction, before_status=src_status)
             return False
         self._forget_wall(before_map, px, py, direction)
         self._record_taken_warp(src_status, (px, py), direction)
@@ -2816,7 +2816,7 @@ class GymAgent(PokemonAgent):
         self._sync_object_blockers(status)
         learned = self._walls.get(map_id, set()) if isinstance(map_id, int) else set()
         terrain_walls, hops, bounds = self._collision_constraints(status)
-        object_walls = self._object_blocker_edges(status, map_id)
+        object_walls = self._object_blocker_edges(status, map_id, hops)
         return set(learned) | terrain_walls | object_walls, hops, bounds
 
     def _format_exits(
@@ -2986,7 +2986,14 @@ class GymAgent(PokemonAgent):
         flags7 = pokemon.get("status_flags7")
         return bool(isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE)
 
-    def _record_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> None:
+    def _record_wall(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        direction: str,
+        before_status: dict[str, Any] | None = None,
+    ) -> None:
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
             return
         # Battle menus also ignore overworld movement. This can happen when a wild
@@ -2998,11 +3005,16 @@ class GymAgent(PokemonAgent):
         # holds control says nothing about walls.
         if self._script_holds_movement() or self._text_box_holds_control():
             return
-        dest = self._step_destination(x, y, direction)
-        occupant = self._object_on_tile(self._status(), dest)
+        after = self._status()
+        dest = self._move_destination(after, x, y, direction)
+        occupant = self._object_on_tile(after, dest)
         if occupant is not None and dest is not None:
             self._record_object_blocker(map_id, dest[0], dest[1], occupant)
             return
+        # The sprite may have blocked the input, then left during the settle wait.
+        if before_status is not None and dest is not None:
+            if self._object_on_tile(before_status, dest) is not None:
+                return
         walls = self._walls.setdefault(map_id, set())
         if len(walls) < MAX_WALLS_PER_MAP:
             walls.add(f"{x},{y},{direction}")
@@ -3018,7 +3030,7 @@ class GymAgent(PokemonAgent):
         if walls and key in walls:
             walls.discard(key)
             self._durable_memory_dirty = True
-        dest = self._step_destination(x, y, direction)
+        dest = self._move_destination(self._status(), x, y, direction)
         if dest is not None:
             self._forget_object_blocker(map_id, dest[0], dest[1])
 
@@ -3033,6 +3045,16 @@ class GymAgent(PokemonAgent):
         if delta is None:
             return None
         return x + delta[0], y + delta[1]
+
+    def _move_destination(
+        self, status: dict[str, Any], x: int, y: int, direction: str
+    ) -> tuple[int, int] | None:
+        """Tile a directional step would enter, including a ledge-hop landing."""
+        _walls, hops, _bounds = self._collision_constraints(status)
+        land = hops.get((x, y, direction))
+        if land is not None:
+            return land
+        return self._step_destination(x, y, direction)
 
     def _live_objects(self, status: dict[str, Any]) -> list[dict[str, Any]] | None:
         raw = status.get("objects")
@@ -3112,10 +3134,12 @@ class GymAgent(PokemonAgent):
         map_id = status.get("map_id")
         if not isinstance(map_id, int):
             return
-        self._migrate_object_walls(map_id, objects)
+        self._migrate_object_walls(status, map_id, objects)
         self._revalidate_object_blockers(map_id, objects)
 
-    def _migrate_object_walls(self, map_id: int, objects: list[dict[str, Any]]) -> None:
+    def _migrate_object_walls(
+        self, status: dict[str, Any], map_id: int, objects: list[dict[str, Any]]
+    ) -> None:
         walls = self._walls.get(map_id)
         if not walls:
             return
@@ -3127,7 +3151,7 @@ class GymAgent(PokemonAgent):
         for entry in list(walls):
             try:
                 ex, ey, direction = entry.split(",")
-                dest = self._step_destination(int(ex), int(ey), direction)
+                dest = self._move_destination(status, int(ex), int(ey), direction)
             except ValueError:
                 continue
             occupant = occupied.get(dest) if dest is not None else None
@@ -3186,7 +3210,12 @@ class GymAgent(PokemonAgent):
             self._object_blockers.pop(map_id, None)
         self._durable_memory_dirty = True
 
-    def _object_blocker_edges(self, status: dict[str, Any], map_id: Any) -> set[str]:
+    def _object_blocker_edges(
+        self,
+        status: dict[str, Any],
+        map_id: Any,
+        hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    ) -> set[str]:
         if not isinstance(map_id, int):
             return set()
         objects = self._live_objects(status)
@@ -3209,6 +3238,9 @@ class GymAgent(PokemonAgent):
             for direction, (dx, dy) in _DELTA.items():
                 walls.add(f"{ox - dx},{oy - dy},{direction}")
                 walls.add(f"{ox},{oy},{direction}")
+        for (hx, hy, direction), land in (hops or {}).items():
+            if land in tiles:
+                walls.add(f"{hx},{hy},{direction}")
         return walls
 
     def _blocked_by_object(
@@ -3337,7 +3369,13 @@ class GymAgent(PokemonAgent):
                 # A first press that only turns the player is not a wall. Record the
                 # edge only when the player was already facing that direction.
                 if facing_before == button:
-                    self._record_wall(before_map, before_xy[0], before_xy[1], button)
+                    self._record_wall(
+                        before_map,
+                        before_xy[0],
+                        before_xy[1],
+                        button,
+                        before_status=status_before,
+                    )
             finally:
                 self._record_tile_visit()
         after = self._status()
