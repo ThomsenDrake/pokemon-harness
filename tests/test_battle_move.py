@@ -35,7 +35,9 @@ MOVE_MENU_X = 0x05
 TEXT_BOX_MESSAGE = 0x01
 TEXT_BOX_BATTLE_MENU = 0x0B
 TEXT_BOX_TWO_OPTION = 0x14
+TEXT_BOX_SAFARI_BATTLE_MENU = 0x1B
 WINDOW_BATTLE_Y = 0
+SAFARI_MENU_LEFT_X = 0x01
 
 
 class FakeGen1BattleMenu:
@@ -92,6 +94,7 @@ class FakeGen1BattleMenu:
         self.next_prompt_after_use = next_prompt_after_use
         self.party_confirms = 0
         self.learn_confirms = 0
+        self.safari_throws = 0
         self.text_box_id = TEXT_BOX_BATTLE_MENU
         self._linger_menu = 0
         self.struggle_menu_return_polls = struggle_menu_return_polls
@@ -120,6 +123,9 @@ class FakeGen1BattleMenu:
             self._open_yes_no()
         elif start == "learn_move":
             self._open_learn_menu()
+        elif start == "safari":
+            self.my_loaded = False
+            self._open_safari_menu()
         else:
             self._open_action_menu(cursor=0, column="left")
         if leftover_move_cursor and start not in {"moves_unloaded", "intro", "intro_stuck", "text"}:
@@ -184,6 +190,16 @@ class FakeGen1BattleMenu:
         self.ram[W_TOP_MENU_ITEM_X] = 0x01
         self.ram[W_CURRENT_MENU_ITEM] = 0
         self.ram[W_MAX_MENU_ITEM] = 1
+
+    def _open_safari_menu(self) -> None:
+        # pret Safari DisplayBattleMenu: Y=$0e, left X=1, BALL is cursor 0.
+        self.phase = "safari"
+        self.text_box_id = TEXT_BOX_SAFARI_BATTLE_MENU
+        self.ram[W_TOP_MENU_ITEM_Y] = ACTION_MENU_Y
+        self.ram[W_TOP_MENU_ITEM_X] = SAFARI_MENU_LEFT_X
+        self.ram[W_CURRENT_MENU_ITEM] = 0
+        self.ram[W_MAX_MENU_ITEM] = 1
+        self.safari_throws = getattr(self, "safari_throws", 0)
 
     def _open_learn_menu(self) -> None:
         # pret TryingToLearn: Y=8, X=5, 0-based cursor, max=wNumMovesMinusOne.
@@ -329,6 +345,11 @@ class FakeGen1BattleMenu:
                     return
                 self.my_loaded = True
                 self._open_action_menu(cursor=0, column="left")
+            return
+        if self.phase == "safari":
+            if button == "A" and self.ram[W_CURRENT_MENU_ITEM] == 0:
+                # Live Safari menu: A on BALL throws. A failed catch reopens it.
+                self.safari_throws += 1
             return
         if self.phase in {"party", "item", "yes_no", "learn_move"}:
             if button == "A":
@@ -675,6 +696,7 @@ def _phase_state(
     party_hp: int = 20,
     move_menu_type: int = 0,
     battle: bool = True,
+    text_state: int | None = None,
 ) -> dict:
     battle_obj = None
     if battle:
@@ -697,6 +719,7 @@ def _phase_state(
             "font_loaded": font_loaded,
             "window_y": window_y,
             "move_menu_type": move_menu_type,
+            **({"text_state": text_state} if text_state is not None else {}),
         },
         "status": {
             "battle": battle_obj,
@@ -749,6 +772,19 @@ def test_battle_phase_detects_intro_menus_and_endings() -> None:
             )
         )
         == "action_menu"
+    )
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=None,
+                top_y=ACTION_MENU_Y,
+                top_x=SAFARI_MENU_LEFT_X,
+                max_item=1,
+                window_y=0,
+                text_state=TEXT_BOX_SAFARI_BATTLE_MENU,
+            )
+        )
+        == "safari_menu"
     )
     assert agent._battle_phase(_phase_state(my=loaded, font_loaded=1, window_y=0x60)) == "text"
     assert (
@@ -870,6 +906,22 @@ def test_battle_move_does_not_double_execute_after_pp_drop() -> None:
     assert game.fight_confirms == 1
     assert "error" not in result
     assert result.get("selected_move") == "Tackle"
+
+
+def test_battle_move_safari_menu_does_not_throw_ball() -> None:
+    """Safari never loads wBattleMon; battle_move must not confirm BALL."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="safari")
+    assert "my" not in (game.state()["status"]["battle"] or {})
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "in_transition"
+    assert result.get("phase") == "safari_menu"
+    assert "error" not in result
+    assert game.presses == []
+    assert game.safari_throws == 0
+    again = _run_battle_move(agent, game, 1)
+    assert again.get("phase") == "safari_menu"
+    assert game.safari_throws == 0
 
 
 def test_battle_move_forget_list_sends_no_buttons() -> None:

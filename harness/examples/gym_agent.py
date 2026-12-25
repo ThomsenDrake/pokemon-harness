@@ -170,6 +170,10 @@ WARP_STATUS_FLAGS6 = (
 # wMaxMenuItem cc28, wPlayerMoveListIndex cc2e, wPlayerSelectedMove ccdc.
 BATTLE_ACTION_MENU_Y = 0x0E
 BATTLE_ACTION_MENU_RIGHT_X = 0x0F
+# pret DisplayBattleMenu safari columns: left X=1, right X=$0d. BALL is the
+# top-left item. Safari encounters never load wBattleMon.
+BATTLE_SAFARI_MENU_LEFT_X = 0x01
+BATTLE_SAFARI_MENU_RIGHT_X = 0x0D
 BATTLE_MOVE_MENU_Y = 0x0C
 BATTLE_MOVE_MENU_X = 0x05
 # pret PartyMenuInit / DisplayListMenuID / MoveSelectionMenu .relearnmenu
@@ -192,7 +196,7 @@ MAX_BATTLE_MENU_POLLS = 48
 MAX_BATTLE_MOVE_CURSOR_STEPS = 8
 MAX_BATTLE_MOVE_ATTEMPTS = 2
 MAX_BATTLE_RESOLVE_POLLS = 32
-BATTLE_CHOICE_PHASES = frozenset({"faint_switch", "yes_no", "learn_move"})
+BATTLE_CHOICE_PHASES = frozenset({"faint_switch", "yes_no", "learn_move", "safari_menu"})
 BATTLE_BACK_OUT_PHASES = frozenset({"party_menu", "item_menu"})
 BATTLE_TRANSITIONAL_PHASES = frozenset(
     {
@@ -204,6 +208,7 @@ BATTLE_TRANSITIONAL_PHASES = frozenset(
         "item_menu",
         "yes_no",
         "learn_move",
+        "safari_menu",
         "blackout",
     }
 )
@@ -3047,7 +3052,7 @@ class GymAgent(PokemonAgent):
         """Classify the live Gen 1 battle from RAM/menu bytes.
 
         Phases: intro, text, action_menu, move_select, party_menu, item_menu,
-        resolving, faint_switch, yes_no, learn_move, ended, blackout.
+        resolving, faint_switch, yes_no, learn_move, safari_menu, ended, blackout.
         """
         state = state if state is not None else self.state()
         status = state.get("status") or {}
@@ -3065,6 +3070,10 @@ class GymAgent(PokemonAgent):
         mine = self._active_battle_mon(status)
         my_hp = mine.get("hp") if isinstance(mine, dict) else None
         my_loaded = self._active_battle_mon_loaded(state)
+        # Safari Zone never loads wBattleMon. The live BALL/BAIT/ROCK/RUN menu
+        # must not be classified as intro, or battle_move would confirm BALL.
+        if self._safari_battle_menu_open(pokemon) and not self._battle_message_box_up(pokemon):
+            return "safari_menu"
         # pret sets wIsInBattle before wBattleMon. Leftover FIGHT bytes from the
         # previous encounter are not a live menu until the active mon is loaded.
         if not my_loaded:
@@ -3184,6 +3193,16 @@ class GymAgent(PokemonAgent):
             bool(self._label_int(pokemon, "in_battle"))
             and self._label_int(pokemon, "top_menu_y") == BATTLE_ACTION_MENU_Y
             and self._label_int(pokemon, "max_menu_item") == 1
+            and not self._safari_battle_menu_open(pokemon)
+        )
+
+    def _safari_battle_menu_open(self, pokemon: dict[str, Any]) -> bool:
+        return (
+            bool(self._label_int(pokemon, "in_battle"))
+            and self._label_int(pokemon, "top_menu_y") == BATTLE_ACTION_MENU_Y
+            and self._label_int(pokemon, "max_menu_item") == 1
+            and self._label_int(pokemon, "top_menu_x")
+            in {BATTLE_SAFARI_MENU_LEFT_X, BATTLE_SAFARI_MENU_RIGHT_X}
         )
 
     def _press_battle(self, button: str, frames: int = BATTLE_MENU_SETTLE_FRAMES) -> None:
