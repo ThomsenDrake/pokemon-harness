@@ -165,9 +165,13 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   nickname YES/NO can open the naming screen. It's unit-tested against a simulated lab
   dialogue (`tests/test_gym_agent.py`) but not yet confirmed on a live Oak's-lab run.
 - `GymAgent._world` (structured world memory), stood-on tiles (`_tiles`), failed
-  goto records (`_failed_gotos`), and the `note()` scratchpad ride in
-  `serialize_history()`; anything you add there must be added to
-  `restore_history()` too or it silently won't rewind with checkpoints.
+  goto records (`_failed_gotos`), the last interrupted goto (`_pending_goto`),
+  and the `note()` scratchpad ride in `serialize_history()`; anything you add
+  there must be added to `restore_history()` too or it silently won't rewind
+  with checkpoints. A pending goto is cleared when the player stands on that
+  tile, issues a different overworld `goto`, the same target later returns
+  `no_path` (the stored result becomes `no_path`), or the live map is no longer
+  the map where the goto was issued. It is never auto-resumed.
 - Across harness process restarts the same durable fields also persist to a save-keyed
   file (`POKEMON_AGENT_MEMORY_PATH`, default `<POKEMON_SAV_PATH>.memory.json`). The
   committed file is stamped with the last Continue/in-game save play time; live notes

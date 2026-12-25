@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-25
+
+### Added
+- `harness/examples/gym_agent.py`, `harness/durable_memory.py` — when `goto` stops short of its tile because of a battle, trainer-sight script, dialogue, or other observed movement lock, the Gym Agent stores that target, the interrupt cause from the tool result, and the last position. The observation adds one `PREVIOUS NAVIGATION:` line while that record is set. The record is cleared when the player stands on the tile, issues a different overworld `goto`, or leaves the map; a later `no_path` on the same target replaces the stored result. Compact history now labels `goto` outcomes as `arrived`, `interrupted(...)`, `no_path`, or `entered new map`. Old memory files without `pending_goto` still load. The stored destination is never auto-resumed.
+- `tests/test_interrupted_goto.py` — wild/trainer/dialogue interrupts, refused in-battle `goto`, same-target retry, reach/map-change/replace/no_path clearing, history labels, durable round-trip, old-file load, and `_clear_durable_fields`.
+
 ## 2026-12-24
 
 ### Fixed

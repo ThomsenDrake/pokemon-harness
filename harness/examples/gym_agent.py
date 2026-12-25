@@ -629,6 +629,9 @@ class GymAgent(PokemonAgent):
         self._tiles: dict[int, set[tuple[int, int]]] = {}
         # goto no_path results: map, pocket seed, target, count, last turn.
         self._failed_gotos: list[dict[str, int]] = []
+        # Last goto that stopped short of its tile because of a battle or
+        # another observed interrupt. Factual only; never auto-resumed.
+        self._pending_goto: dict[str, Any] | None = None
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -698,6 +701,7 @@ class GymAgent(PokemonAgent):
                 "warps": {k: dict(v) for k, v in sorted(self._warps.items())},
                 "tiles": self._encode_tiles(self._tiles),
                 "failed_gotos": self._encode_failed_gotos(self._failed_gotos),
+                "pending_goto": dict(self._pending_goto) if self._pending_goto else None,
                 "meta": self._meta.serialize(),
             }
 
@@ -731,6 +735,7 @@ class GymAgent(PokemonAgent):
             self._warps = self._parse_warps(data.get("warps"))
             self._tiles = self._parse_tiles(data.get("tiles"))
             self._failed_gotos = self._parse_failed_gotos(data.get("failed_gotos"))
+            self._pending_goto = self._parse_pending_goto(data.get("pending_goto"))
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
             if isinstance(data.get("history"), list):
@@ -856,6 +861,7 @@ class GymAgent(PokemonAgent):
             self._warps = {}
             self._tiles = {}
             self._failed_gotos = []
+            self._pending_goto = None
         self._meta.restore({})
 
     def _prepare_durable_memory(self) -> None:
@@ -1115,6 +1121,9 @@ class GymAgent(PokemonAgent):
         failed_gotos = self._format_failed_gotos(status, x, y)
         if failed_gotos:
             lines.append(failed_gotos)
+        pending_goto = self._format_pending_goto(status, x, y)
+        if pending_goto:
+            lines.append(pending_goto)
         if self._world:
             visited = ", ".join(sorted({e.get("name", "?") for e in self._world.values()}))
             lines.append(f"VISITED MAPS: {visited}")
@@ -1480,6 +1489,153 @@ class GymAgent(PokemonAgent):
             for entry in others[:MAX_FAILED_GOTO_LINES]
         ]
         return "FAILED GOTOS: " + ", ".join(parts)
+
+    @staticmethod
+    def _parse_pending_goto(raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        map_id = raw.get("map_id")
+        tx, ty = raw.get("tx"), raw.get("ty")
+        x, y = raw.get("x"), raw.get("y")
+        result = raw.get("result")
+        if not (
+            isinstance(map_id, int)
+            and isinstance(tx, int)
+            and isinstance(ty, int)
+            and isinstance(x, int)
+            and isinstance(y, int)
+        ):
+            return None
+        if min(tx, ty, x, y) < 0:
+            return None
+        if not isinstance(result, str) or not result:
+            return None
+        return {
+            "map_id": map_id,
+            "tx": tx,
+            "ty": ty,
+            "x": x,
+            "y": y,
+            "result": result,
+        }
+
+    def _clear_pending_goto(self) -> None:
+        if self._pending_goto is None:
+            return
+        self._pending_goto = None
+        self._durable_memory_dirty = True
+
+    def _set_pending_goto(
+        self,
+        map_id: int,
+        tx: int,
+        ty: int,
+        x: Any,
+        y: Any,
+        result: str,
+    ) -> None:
+        if not (isinstance(x, int) and isinstance(y, int)):
+            return
+        self._pending_goto = {
+            "map_id": map_id,
+            "tx": tx,
+            "ty": ty,
+            "x": x,
+            "y": y,
+            "result": result,
+        }
+        self._durable_memory_dirty = True
+
+    def _replace_pending_goto_if_new_target(self, map_id: Any, tx: int, ty: int) -> None:
+        pending = self._pending_goto
+        if pending is None:
+            return
+        if pending["map_id"] == map_id and pending["tx"] == tx and pending["ty"] == ty:
+            return
+        self._clear_pending_goto()
+
+    def _goto_interrupt_label(self, after: dict[str, Any]) -> str | None:
+        """Cause of a stopped goto, taken from observed battle/dialogue/script state."""
+        battle = after.get("battle")
+        if battle:
+            kind = battle.get("kind") if isinstance(battle, dict) else None
+            if kind == "wild":
+                return "interrupted by wild battle"
+            if kind == "trainer":
+                return "interrupted by trainer battle"
+            return "interrupted by battle"
+        pokemon = self.state().get("pokemon") or {}
+        flags7 = pokemon.get("status_flags7")
+        if isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE:
+            return "interrupted by trainer battle"
+        if self._text_box_holds_control():
+            return "interrupted by dialogue"
+        if self._script_holds_movement():
+            return "interrupted by script"
+        return None
+
+    def _update_pending_goto(
+        self,
+        map_id: Any,
+        tx: int,
+        ty: int,
+        x: Any,
+        y: Any,
+        result: dict[str, Any],
+    ) -> None:
+        if not isinstance(map_id, int):
+            return
+        pending = self._pending_goto
+        same_target = (
+            pending is not None
+            and pending["map_id"] == map_id
+            and pending["tx"] == tx
+            and pending["ty"] == ty
+        )
+        if result.get("arrived"):
+            if same_target:
+                self._clear_pending_goto()
+            return
+        if result.get("entered_new_map"):
+            # A goto target is a tile on the map where the call started.
+            self._clear_pending_goto()
+            return
+        if result.get("no_path"):
+            if same_target:
+                self._set_pending_goto(map_id, tx, ty, x, y, "no_path")
+            return
+        interrupted = result.get("interrupted")
+        if isinstance(interrupted, str) and interrupted:
+            self._set_pending_goto(map_id, tx, ty, x, y, interrupted)
+
+    def _sync_pending_goto(self, status: dict[str, Any], x: Any, y: Any) -> dict[str, Any] | None:
+        """Drop a pending goto that the live map or position has made obsolete.
+
+        Obsolete when the player is no longer on the map where the goto was
+        issued, or is standing on the target tile. A map change makes the
+        stored coordinate meaningless; standing on the tile means it was reached.
+        """
+        pending = self._pending_goto
+        if pending is None:
+            return None
+        map_id = status.get("map_id")
+        if map_id != pending["map_id"]:
+            self._clear_pending_goto()
+            return None
+        if isinstance(x, int) and isinstance(y, int) and (x, y) == (pending["tx"], pending["ty"]):
+            self._clear_pending_goto()
+            return None
+        return pending
+
+    def _format_pending_goto(self, status: dict[str, Any], x: Any, y: Any) -> str:
+        pending = self._sync_pending_goto(status, x, y)
+        if pending is None:
+            return ""
+        return (
+            f"PREVIOUS NAVIGATION: target map {pending['map_id']} "
+            f"({pending['tx']},{pending['ty']}) | result: {pending['result']} | "
+            f"last position ({pending['x']},{pending['y']}) | reached: no"
+        )
 
     def _record_tile_visit(self, status: dict[str, Any] | None = None) -> None:
         """Remember the tile the player is standing on, if the position is settled."""
@@ -1852,6 +2008,8 @@ class GymAgent(PokemonAgent):
                 "entered_new_map": False,
                 "in_battle": True,
             }
+        # A different overworld goto replaces any unfinished destination.
+        self._replace_pending_goto_if_new_target(before_map, tx, ty)
         # Warp tiles to route around: stepping onto a door/stair teleports you, so A* must
         # never path *through* one en route to an unreachable target (that's how the agent
         # accidentally bounced upstairs while heading for a Pallet/Route coordinate).
@@ -1949,6 +2107,11 @@ class GymAgent(PokemonAgent):
             pocket_x, pocket_y = (ax, ay) if arrived else (start_x, start_y)
             pocket_status = after if arrived else start_status
             self._forget_failed_goto(before_map, pocket_x, pocket_y, tx, ty, pocket_status)
+        if not arrived and not entered_new_map and not result.get("no_path"):
+            interrupted = self._goto_interrupt_label(after)
+            if interrupted:
+                result["interrupted"] = interrupted
+        self._update_pending_goto(before_map, tx, ty, ax, ay, result)
         return result
 
     def _collision_constraints(
@@ -3866,14 +4029,33 @@ class GymAgent(PokemonAgent):
                 continue
             pos = result.get("position") or result.get("to") or {}
             bits: list[str] = []
+            if action.get("tool") == "goto":
+                outcome = self._goto_history_outcome(result)
+                if outcome:
+                    bits.append(outcome)
             if pos:
                 bits.append(f"{pos.get('map_name')} ({pos.get('x')},{pos.get('y')})")
-            if result.get("entered_new_map"):
+            if action.get("tool") != "goto" and result.get("entered_new_map"):
                 bits.append("map changed")
             if result.get("moved") is False:
                 bits.append("blocked")
             parts.append(f"{call} -> {', '.join(bits)}" if bits else call)
         return "; ".join(parts) or "(no action)"
+
+    @staticmethod
+    def _goto_history_outcome(result: dict[str, Any]) -> str:
+        if result.get("arrived"):
+            return "arrived"
+        if result.get("no_path"):
+            return "no_path"
+        interrupted = result.get("interrupted")
+        if isinstance(interrupted, str) and interrupted.startswith("interrupted by "):
+            return f"interrupted({interrupted.removeprefix('interrupted by ')})"
+        if result.get("in_battle"):
+            return "interrupted(battle)"
+        if result.get("entered_new_map"):
+            return "entered new map"
+        return ""
 
 
 if __name__ == "__main__":
