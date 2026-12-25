@@ -86,6 +86,64 @@ def test_bad_flags_keep_hint_and_allow_action_then_recover(cerulean):
         assert agent._meta.guidance.key == "route25" and agent._meta.guidance.tier == 0
 
 
+def _party_with_none_moves(status):
+    party = [dict(mon) for mon in (status.get("party") or [{"slot": 1, "level": 5}])]
+    party[0]["moves"] = None
+    return party
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda status: {**status, "event_bits": "invalid"},
+    lambda status: {**status, "event_bits": None},
+    lambda status: {**status, "party": _party_with_none_moves(status)},
+])
+def test_bad_objective_snapshot_keeps_turn_running(cerulean, mutate):
+    agent = make_agent()
+    status = snapshot(cerulean)
+    labels = {"x": 20, "y": 27}
+    live = {"status": mutate(status), "pokemon": labels}
+    with _play_turn_stack(agent, {"status": status, "pokemon": labels}, lambda *_args, **_kwargs: _goto_response()):
+        agent._tick_objective(status, labels)
+        previous = agent._meta.guidance.last_objective
+        hint = (agent._meta.guidance.key, agent._meta.guidance.tier, agent._meta.guidance.objective_turns)
+        agent.state.side_effect = lambda: live
+        agent._status.side_effect = lambda: live["status"]
+        assert agent._play_one_turn()
+        agent._tool_goto.assert_called_once()
+        assert agent._meta.guidance.last_objective == previous
+        assert (agent._meta.guidance.key, agent._meta.guidance.tier, agent._meta.guidance.objective_turns) == hint
+        text = next(call.args[1]["text"] for call in agent.emit.call_args_list
+                    if call.args[0] == "observation")
+        assert STEPS["bridge"].title in text
+        assert agent._overlay_goal(live["status"]) == STEPS["bridge"].title
+        errors = [call for call in agent.emit.call_args_list if call.args[0] == "objective_error"]
+        assert len(errors) == 1
+        agent._tick_objective(live["status"], labels)
+        assert sum(call.args[0] == "objective_error" for call in agent.emit.call_args_list) == 1
+
+
+def test_select_exception_keeps_turn_running(cerulean):
+    agent = make_agent()
+    status = snapshot(cerulean)
+    labels = {"x": 20, "y": 27}
+    live = {"status": status, "pokemon": labels}
+    with _play_turn_stack(agent, live, lambda *_args, **_kwargs: _goto_response()), \
+            patch("harness.meta.select", side_effect=RuntimeError("bad snapshot")):
+        agent._meta.guidance.last_objective = Objective("bridge", "Thunder Badge", ())
+        agent._meta.guidance.key = "bridge"
+        agent._meta.guidance.tier = 1
+        agent._meta.guidance.objective_turns = 12
+        assert agent._play_one_turn()
+        agent._tool_goto.assert_called_once()
+        assert agent._meta.guidance.last_objective.key == "bridge"
+        assert agent._meta.guidance.tier == 1 and agent._meta.guidance.objective_turns == 12
+        text = next(call.args[1]["text"] for call in agent.emit.call_args_list
+                    if call.args[0] == "observation")
+        assert STEPS["bridge"].title in text
+        assert agent._overlay_goal(status) == STEPS["bridge"].title
+        assert any(call.args[0] == "objective_error" for call in agent.emit.call_args_list)
+
+
 def test_failed_selection_at_start_and_after_restore(cerulean):
     agent = make_agent()
     status = snapshot(cerulean)

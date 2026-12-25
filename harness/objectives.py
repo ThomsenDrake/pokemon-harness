@@ -222,7 +222,23 @@ class Objective:
 
 
 def event_bits(status: dict[str, Any]) -> int:
-    return int.from_bytes(bytes.fromhex(status.get("event_bits", "")), "little")
+    raw = "" if "event_bits" not in status else status["event_bits"]
+    if not isinstance(raw, str):
+        raise ValueError("invalid event_bits")
+    try:
+        return int.from_bytes(bytes.fromhex(raw), "little")
+    except ValueError:
+        raise ValueError("invalid event_bits") from None
+
+
+def _party_move_names(status: dict[str, Any]) -> set[Any]:
+    names: set[Any] = set()
+    for mon in status.get("party") or []:
+        mon_moves = mon.get("moves", [])
+        if mon_moves is None:
+            raise ValueError("invalid moves")
+        names.update(move.get("name") for move in mon_moves)
+    return names
 
 
 def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objective:
@@ -235,7 +251,7 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
     maps = visited | {here} | set(status.get("towns_visited") or [])
     events = event_bits(status)
     bag = {item["id"] for item in status.get("bag") or [] if "id" in item}
-    moves = {move.get("name") for mon in status.get("party") or [] for move in mon.get("moves", [])}
+    moves = _party_move_names(status)
     done = list(status.get("badges") or [])
     chapter = milestone.split("-")[0].title() + " Badge"
 
@@ -384,6 +400,7 @@ class Guidance:
     tier: int = 0
     last_objective: Objective | None = None
     error: str | None = None
+    logged_error: str | None = None
     _epoch: int = -1
     _seen_bits: int = 0
     _advances: set[str] = field(default_factory=set)
