@@ -262,7 +262,7 @@ direction to cross (goto a tile on that edge, then move once more in that direct
 - goto() is precise; use move() only for short freestyle exploration.
 - When text/dialogue is on screen, advance it with press(["A"]). Choose YES/NO with \
 the cursor (UP/DOWN) then A. B cancels/backs out of menus.
-- KNOWN WALLS lists directions that failed before from nearby tiles — do not retry them.
+- KNOWN WALLS lists terrain directions that failed before from nearby tiles — do not retry them. Object-occupied tiles are listed under VISIBLE OBJECTS.
 - To pick up a pokeball on a table (e.g. your starter in Oak's lab), goto the tile next \
 to it, move INTO it to face it, then call take_starter() — it handles the "Do you want \
 X?" and nickname prompts for you. Do not mash A through that dialogue.
@@ -713,6 +713,9 @@ class GymAgent(PokemonAgent):
         self._notes: str = ""
         # walls[map_id] = set of "x,y,DIR" strings that failed to move.
         self._walls: dict[int, set[str]] = {}
+        # object_blockers[map_id] = tiles occupied by a live sprite when a step
+        # failed. Revalidated against current sprite RAM; not terrain walls.
+        self._object_blockers: dict[int, list[dict[str, Any]]] = {}
         # Structured, checkpointed world map: every map_id the agent has actually
         # set foot on, with its name, when it was first seen, a visit count, and
         # the outdoor connections observed from it. Inspectable (emitted as
@@ -805,6 +808,7 @@ class GymAgent(PokemonAgent):
                 "history": sanitize_chat_messages(list(self._history)),
                 "notes": self._notes,
                 "walls": {str(k): sorted(v) for k, v in self._walls.items()},
+                "object_blockers": self._encode_object_blockers(self._object_blockers),
                 "world": {str(k): v for k, v in self._world.items()},
                 "warps": {k: dict(v) for k, v in sorted(self._warps.items())},
                 "tiles": self._encode_tiles(self._tiles),
@@ -840,6 +844,7 @@ class GymAgent(PokemonAgent):
                             self._purge_boxed_tiles(wall_set, int(x), int(y))
                         except ValueError:
                             continue
+            self._object_blockers = self._parse_object_blockers(data.get("object_blockers"))
             world = data.get("world")
             if isinstance(world, dict):
                 self._world = {
@@ -982,6 +987,7 @@ class GymAgent(PokemonAgent):
         with self._lock:
             self._notes = ""
             self._walls = {}
+            self._object_blockers = {}
             self._world = {}
             self._warps = {}
             self._tiles = {}
@@ -1070,6 +1076,7 @@ class GymAgent(PokemonAgent):
             return
         self.restore_history(history_from_payload(pending))
         pokemon = state.get("pokemon") or {}
+        self._sync_object_blockers(status)
         self._sync_circuit_breaker(
             status, pokemon.get("x"), pokemon.get("y"), count_idle=False
         )
@@ -1200,6 +1207,7 @@ class GymAgent(PokemonAgent):
         pokemon = state.get("pokemon") or {}
         map_id = status.get("map_id")
         x, y = pokemon.get("x"), pokemon.get("y")
+        self._sync_object_blockers(status)
         self._record_recent_events(status, x, y)
         lines = [
             f"LOCATION: {status.get('map_name') or f'map {map_id}'} (map {map_id}), position ({x},{y})",
@@ -1275,7 +1283,7 @@ class GymAgent(PokemonAgent):
             visited = ", ".join(sorted({e.get("name", "?") for e in self._world.values()}))
             lines.append(f"VISITED MAPS: {visited}")
         lines.extend(self._format_explored(status, x, y))
-        walls = self._nearby_walls(map_id, x, y)
+        walls = self._nearby_walls(status, map_id, x, y)
         if walls:
             lines.append(f"KNOWN WALLS (from failed moves): {'; '.join(walls)}")
         if not self._loop_count_paused(status):
@@ -1771,13 +1779,19 @@ class GymAgent(PokemonAgent):
             for m, px, py in recent
         )
 
-    def _nearby_walls(self, map_id: Any, x: Any, y: Any) -> list[str]:
+    def _nearby_walls(
+        self, status: dict[str, Any], map_id: Any, x: Any, y: Any
+    ) -> list[str]:
         if not isinstance(map_id, int) or not isinstance(x, int) or not isinstance(y, int):
             return []
+        occupied = self._occupied_object_tiles(status)
         out = []
         for entry in sorted(self._walls.get(map_id, ())):
             try:
                 ex, ey, direction = entry.split(",")
+                dest = self._move_destination(status, int(ex), int(ey), direction)
+                if occupied is not None and dest is not None and dest in occupied:
+                    continue
                 if abs(int(ex) - x) + abs(int(ey) - y) <= 5:
                     out.append(f"({ex},{ey})->{direction}")
             except ValueError:
@@ -2553,7 +2567,7 @@ class GymAgent(PokemonAgent):
             status = self._status()
             nx, ny = self._position(status)
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
-            self._record_wall(before_map, px, py, direction)
+            self._record_wall(before_map, px, py, direction, before_status=src_status)
             return False
         self._forget_wall(before_map, px, py, direction)
         self._record_taken_warp(src_status, (px, py), direction)
@@ -2657,8 +2671,7 @@ class GymAgent(PokemonAgent):
                 break
             # Walk the planned path until a step fails (new wall) or the map changes,
             # then the outer loop re-plans from the new position.
-            learned = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
-            walls_before = len(learned)
+            walls_before = self._learned_block_count(before_map)
             for direction in path:
                 if self._position(self._status()) == (tx, ty):
                     break
@@ -2671,8 +2684,10 @@ class GymAgent(PokemonAgent):
                 break
             if self._position(self._status()) == (tx, ty):
                 break
-            learned_after = self._walls.get(before_map, set()) if isinstance(before_map, int) else set()
-            if self._position(self._status()) == (x, y) and len(learned_after) == walls_before:
+            if (
+                self._position(self._status()) == (x, y)
+                and self._learned_block_count(before_map) == walls_before
+            ):
                 # Step failed without learning a new edge (input lock / battle).
                 break
 
@@ -2717,6 +2732,10 @@ class GymAgent(PokemonAgent):
                 result["no_path"] = True
                 result["blocked_at"] = {"x": ax, "y": ay}
                 self._record_failed_goto(before_map, ax, ay, tx, ty, after)
+        if not arrived and not entered_new_map and not in_battle:
+            blocked_by_object = self._blocked_by_object(after, ax, ay, tx, ty)
+            if blocked_by_object is not None:
+                result["blocked_by_object"] = blocked_by_object
         elif arrived or entered_new_map:
             pocket_x, pocket_y = (ax, ay) if arrived else (start_x, start_y)
             pocket_status = after if arrived else start_status
@@ -2794,9 +2813,11 @@ class GymAgent(PokemonAgent):
         self, status: dict[str, Any], map_id: Any
     ) -> tuple[set[str], dict[tuple[int, int, str], tuple[int, int]], tuple[int, int] | None]:
         """Learned walls plus live collision, matching goto's planner inputs."""
+        self._sync_object_blockers(status)
         learned = self._walls.get(map_id, set()) if isinstance(map_id, int) else set()
         terrain_walls, hops, bounds = self._collision_constraints(status)
-        return set(learned) | terrain_walls, hops, bounds
+        object_walls = self._object_blocker_edges(status, map_id, hops)
+        return set(learned) | terrain_walls | object_walls, hops, bounds
 
     def _format_exits(
         self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
@@ -2965,7 +2986,14 @@ class GymAgent(PokemonAgent):
         flags7 = pokemon.get("status_flags7")
         return bool(isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE)
 
-    def _record_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> None:
+    def _record_wall(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        direction: str,
+        before_status: dict[str, Any] | None = None,
+    ) -> None:
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
             return
         # Battle menus also ignore overworld movement. This can happen when a wild
@@ -2977,6 +3005,16 @@ class GymAgent(PokemonAgent):
         # holds control says nothing about walls.
         if self._script_holds_movement() or self._text_box_holds_control():
             return
+        after = self._status()
+        dest = self._move_destination(after, x, y, direction)
+        occupant = self._object_on_tile(after, dest)
+        if occupant is not None and dest is not None:
+            self._record_object_blocker(map_id, dest[0], dest[1], occupant)
+            return
+        # The sprite may have blocked the input, then left during the settle wait.
+        if before_status is not None and dest is not None:
+            if self._object_on_tile(before_status, dest) is not None:
+                return
         walls = self._walls.setdefault(map_id, set())
         if len(walls) < MAX_WALLS_PER_MAP:
             walls.add(f"{x},{y},{direction}")
@@ -2988,12 +3026,291 @@ class GymAgent(PokemonAgent):
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
             return
         walls = self._walls.get(map_id)
-        if not walls:
-            return
         key = f"{x},{y},{direction}"
-        if key in walls:
+        if walls and key in walls:
             walls.discard(key)
             self._durable_memory_dirty = True
+        dest = self._move_destination(self._status(), x, y, direction)
+        if dest is not None:
+            self._forget_object_blocker(map_id, dest[0], dest[1])
+
+    def _learned_block_count(self, map_id: Any) -> int:
+        if not isinstance(map_id, int):
+            return 0
+        return len(self._walls.get(map_id, ())) + len(self._object_blockers.get(map_id, ()))
+
+    @staticmethod
+    def _step_destination(x: int, y: int, direction: str) -> tuple[int, int] | None:
+        delta = _DELTA.get(direction)
+        if delta is None:
+            return None
+        return x + delta[0], y + delta[1]
+
+    def _move_destination(
+        self, status: dict[str, Any], x: int, y: int, direction: str
+    ) -> tuple[int, int] | None:
+        """Tile a directional step would enter, including a ledge-hop landing."""
+        _walls, hops, _bounds = self._collision_constraints(status)
+        land = hops.get((x, y, direction))
+        if land is not None:
+            return land
+        return self._step_destination(x, y, direction)
+
+    def _live_objects(self, status: dict[str, Any]) -> list[dict[str, Any]] | None:
+        raw = status.get("objects")
+        if not isinstance(raw, list):
+            return None
+        objects: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            ox, oy = item.get("x"), item.get("y")
+            if isinstance(ox, int) and isinstance(oy, int):
+                objects.append(item)
+        return objects
+
+    def _occupied_object_tiles(
+        self, status: dict[str, Any]
+    ) -> set[tuple[int, int]] | None:
+        objects = self._live_objects(status)
+        if objects is None:
+            return None
+        return {(int(obj["x"]), int(obj["y"])) for obj in objects}
+
+    def _object_on_tile(
+        self, status: dict[str, Any], tile: tuple[int, int] | None
+    ) -> dict[str, Any] | None:
+        if tile is None:
+            return None
+        objects = self._live_objects(status)
+        if not objects:
+            return None
+        for obj in objects:
+            if (int(obj["x"]), int(obj["y"])) == tile:
+                return obj
+        return None
+
+    def _record_object_blocker(
+        self, map_id: int, x: int, y: int, occupant: dict[str, Any]
+    ) -> None:
+        blockers = self._object_blockers.setdefault(map_id, [])
+        slot = occupant.get("slot")
+        for entry in blockers:
+            if entry.get("x") == x and entry.get("y") == y:
+                if isinstance(slot, int) and entry.get("slot") != slot:
+                    entry["slot"] = slot
+                    self._durable_memory_dirty = True
+                return
+            if isinstance(slot, int) and entry.get("slot") == slot:
+                entry["x"] = x
+                entry["y"] = y
+                self._durable_memory_dirty = True
+                return
+        if len(blockers) >= MAX_WALLS_PER_MAP:
+            return
+        record: dict[str, Any] = {"x": x, "y": y}
+        if isinstance(slot, int):
+            record["slot"] = slot
+        blockers.append(record)
+        self._durable_memory_dirty = True
+
+    def _forget_object_blocker(self, map_id: int, x: int, y: int) -> None:
+        blockers = self._object_blockers.get(map_id)
+        if not blockers:
+            return
+        kept = [entry for entry in blockers if not (entry.get("x") == x and entry.get("y") == y)]
+        if len(kept) != len(blockers):
+            if kept:
+                self._object_blockers[map_id] = kept
+            else:
+                self._object_blockers.pop(map_id, None)
+            self._durable_memory_dirty = True
+
+    def _sync_object_blockers(self, status: dict[str, Any]) -> None:
+        """Revalidate object blockers against live sprites and migrate stale walls."""
+        objects = self._live_objects(status)
+        if objects is None:
+            return
+        map_id = status.get("map_id")
+        if not isinstance(map_id, int):
+            return
+        self._migrate_object_walls(status, map_id, objects)
+        self._revalidate_object_blockers(map_id, objects)
+
+    def _migrate_object_walls(
+        self, status: dict[str, Any], map_id: int, objects: list[dict[str, Any]]
+    ) -> None:
+        walls = self._walls.get(map_id)
+        if not walls:
+            return
+        occupied = {
+            (int(obj["x"]), int(obj["y"])): obj
+            for obj in objects
+        }
+        changed = False
+        for entry in list(walls):
+            try:
+                ex, ey, direction = entry.split(",")
+                dest = self._move_destination(status, int(ex), int(ey), direction)
+            except ValueError:
+                continue
+            occupant = occupied.get(dest) if dest is not None else None
+            if occupant is None or dest is None:
+                continue
+            walls.discard(entry)
+            self._record_object_blocker(map_id, dest[0], dest[1], occupant)
+            changed = True
+        if changed:
+            if not walls:
+                self._walls.pop(map_id, None)
+            self._durable_memory_dirty = True
+
+    def _revalidate_object_blockers(
+        self, map_id: int, objects: list[dict[str, Any]]
+    ) -> None:
+        blockers = self._object_blockers.get(map_id)
+        if not blockers:
+            return
+        by_slot = {
+            obj["slot"]: obj
+            for obj in objects
+            if isinstance(obj.get("slot"), int)
+        }
+        by_tile = {(int(obj["x"]), int(obj["y"])): obj for obj in objects}
+        kept: list[dict[str, Any]] = []
+        seen: set[tuple[int, int]] = set()
+        changed = False
+        for entry in blockers:
+            slot = entry.get("slot")
+            live = by_slot.get(slot) if isinstance(slot, int) else None
+            if live is None:
+                live = by_tile.get((entry.get("x"), entry.get("y")))
+            if live is None:
+                changed = True
+                continue
+            tile = (int(live["x"]), int(live["y"]))
+            if tile in seen:
+                changed = True
+                continue
+            seen.add(tile)
+            updated: dict[str, Any] = {"x": tile[0], "y": tile[1]}
+            live_slot = live.get("slot")
+            if isinstance(live_slot, int):
+                updated["slot"] = live_slot
+            elif isinstance(slot, int):
+                updated["slot"] = slot
+            if updated != entry:
+                changed = True
+            kept.append(updated)
+        if not changed and kept == blockers:
+            return
+        if kept:
+            self._object_blockers[map_id] = kept
+        else:
+            self._object_blockers.pop(map_id, None)
+        self._durable_memory_dirty = True
+
+    def _object_blocker_edges(
+        self,
+        status: dict[str, Any],
+        map_id: Any,
+        hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    ) -> set[str]:
+        if not isinstance(map_id, int):
+            return set()
+        objects = self._live_objects(status)
+        blockers = self._object_blockers.get(map_id) or []
+        tiles: set[tuple[int, int]] = set()
+        if objects is None:
+            tiles = {
+                (int(entry["x"]), int(entry["y"]))
+                for entry in blockers
+                if isinstance(entry.get("x"), int) and isinstance(entry.get("y"), int)
+            }
+        else:
+            occupied = {(int(obj["x"]), int(obj["y"])) for obj in objects}
+            for entry in blockers:
+                ex, ey = entry.get("x"), entry.get("y")
+                if isinstance(ex, int) and isinstance(ey, int) and (ex, ey) in occupied:
+                    tiles.add((ex, ey))
+        walls: set[str] = set()
+        for ox, oy in tiles:
+            for direction, (dx, dy) in _DELTA.items():
+                walls.add(f"{ox - dx},{oy - dy},{direction}")
+                walls.add(f"{ox},{oy},{direction}")
+        for (hx, hy, direction), land in (hops or {}).items():
+            if land in tiles:
+                walls.add(f"{hx},{hy},{direction}")
+        return walls
+
+    def _blocked_by_object(
+        self, status: dict[str, Any], ax: Any, ay: Any, tx: int, ty: int
+    ) -> dict[str, int] | None:
+        objects = self._live_objects(status)
+        if not objects or not isinstance(ax, int) or not isinstance(ay, int):
+            return None
+        candidates: list[tuple[int, int, int]] = []
+        for obj in objects:
+            ox, oy = int(obj["x"]), int(obj["y"])
+            dist = abs(ox - ax) + abs(oy - ay)
+            if (ox, oy) in {(ax, ay), (tx, ty)} or dist <= 1:
+                candidates.append((dist, oy, ox))
+        if not candidates:
+            return None
+        _, oy, ox = min(candidates)
+        return {"x": ox, "y": oy}
+
+    @staticmethod
+    def _encode_object_blockers(
+        blockers: dict[int, list[dict[str, Any]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        encoded: dict[str, list[dict[str, Any]]] = {}
+        for map_id, entries in blockers.items():
+            rows: list[dict[str, Any]] = []
+            for entry in entries:
+                x, y = entry.get("x"), entry.get("y")
+                if not (isinstance(x, int) and isinstance(y, int)):
+                    continue
+                row: dict[str, Any] = {"x": x, "y": y}
+                slot = entry.get("slot")
+                if isinstance(slot, int):
+                    row["slot"] = slot
+                rows.append(row)
+            if rows:
+                encoded[str(map_id)] = rows
+        return encoded
+
+    @staticmethod
+    def _parse_object_blockers(raw: Any) -> dict[int, list[dict[str, Any]]]:
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[int, list[dict[str, Any]]] = {}
+        for key, entries in raw.items():
+            try:
+                map_id = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(entries, list):
+                continue
+            rows: list[dict[str, Any]] = []
+            seen: set[tuple[int, int]] = set()
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                x, y = item.get("x"), item.get("y")
+                if not (isinstance(x, int) and isinstance(y, int)):
+                    continue
+                if (x, y) in seen:
+                    continue
+                seen.add((x, y))
+                row: dict[str, Any] = {"x": x, "y": y}
+                slot = item.get("slot")
+                if isinstance(slot, int):
+                    row["slot"] = slot
+                rows.append(row)
+            if rows:
+                parsed[map_id] = rows
+        return parsed
 
     @staticmethod
     def _purge_boxed_tiles(walls: set[str], x: int, y: int) -> None:
@@ -3052,7 +3369,13 @@ class GymAgent(PokemonAgent):
                 # A first press that only turns the player is not a wall. Record the
                 # edge only when the player was already facing that direction.
                 if facing_before == button:
-                    self._record_wall(before_map, before_xy[0], before_xy[1], button)
+                    self._record_wall(
+                        before_map,
+                        before_xy[0],
+                        before_xy[1],
+                        button,
+                        before_status=status_before,
+                    )
             finally:
                 self._record_tile_visit()
         after = self._status()
@@ -4875,6 +5198,7 @@ class GymAgent(PokemonAgent):
                 self.load_state(state_name)
                 if isinstance(map_id, int):
                     self._walls.pop(map_id, None)  # stale walls from the sealed state
+                    self._object_blockers.pop(map_id, None)
                 self._frozen_turns = 0
                 self._frozen_xy = None
                 self.emit("lifecycle", {"status": "lab_softlock_skip", "via": state_name})
@@ -4971,6 +5295,7 @@ class GymAgent(PokemonAgent):
         if after.get("map_id") != before_map:
             if isinstance(before_map, int):
                 self._walls.pop(before_map, None)
+                self._object_blockers.pop(before_map, None)
             self.emit(
                 "lifecycle",
                 {
@@ -5014,6 +5339,7 @@ class GymAgent(PokemonAgent):
         if after.get("map_id") != before_map:
             if isinstance(before_map, int):
                 self._walls.pop(before_map, None)
+                self._object_blockers.pop(before_map, None)
             self.emit(
                 "lifecycle",
                 {

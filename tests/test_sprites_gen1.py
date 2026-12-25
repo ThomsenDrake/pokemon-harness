@@ -73,7 +73,7 @@ def test_empty_slots_are_skipped() -> None:
     memory[0xD4E1] = 2
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True}]
+    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
 
 
 def test_map_coordinates_subtract_sprite_offset() -> None:
@@ -86,7 +86,7 @@ def test_map_coordinates_subtract_sprite_offset() -> None:
     memory[0xD4E1] = 1
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True}]
+    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
 
 
 def test_stationary_and_moving_from_movement_byte() -> None:
@@ -110,7 +110,7 @@ def test_hidden_missable_objects_are_skipped() -> None:
     memory[0xD5A6 + (9 >> 3)] = 1 << (9 & 7)
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True}]
+    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
 
 
 def test_legacy_missable_labels_hide_removed_objects() -> None:
@@ -144,7 +144,20 @@ def test_off_map_objects_are_skipped() -> None:
     memory[0xD4E1] = 3
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True}]
+    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
+
+
+def test_uncapped_read_returns_every_on_map_object() -> None:
+    memory = _memory()
+    memory[0xD368] = 16  # 32 walk tiles tall so y=7-10 stays on-map
+    for slot in range(1, 11):
+        _place(memory, slot, x=13, y=7 + slot)
+
+    symbols = SymbolMap(labels=dict(_LABELS))
+    objects = read_map_objects(
+        symbols, lambda address: memory.get(address, 0), limit=None
+    )
+    assert len(objects) == 10
 
 
 def test_cap_keeps_nearest_eight_on_map_objects() -> None:
@@ -176,7 +189,7 @@ def test_player_slot_is_not_listed() -> None:
     _place(memory, 1, x=12, y=6)
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True}]
+    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
 
 
 def test_observation_lists_visible_objects_without_identities() -> None:
@@ -251,4 +264,4 @@ def test_read_game_status_includes_map_objects() -> None:
     }
     status = read_game_status(SymbolMap(labels=labels), lambda address: memory.get(address, 0))
     assert status["game_started"] is True
-    assert status["objects"] == [{"x": 4, "y": 5, "stationary": True}]
+    assert status["objects"] == [{"x": 4, "y": 5, "stationary": True, "slot": 1}]

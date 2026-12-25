@@ -50,11 +50,13 @@ def read_map_objects(
     *,
     player_x: int | None = None,
     player_y: int | None = None,
+    limit: int | None = MAX_VISIBLE_OBJECTS,
 ) -> list[dict[str, Any]]:
-    """Return on-map sprite objects, nearest first, capped at MAX_VISIBLE_OBJECTS.
+    """Return on-map sprite objects, nearest first.
 
-    Each entry is ``{"x", "y", "stationary"}``. Empty slots, missable/hidden
+    Each entry is ``{"x", "y", "stationary", "slot"}``. Empty slots, missable/hidden
     objects, and off-map coordinates are omitted. Slot 0 (the player) is skipped.
+    ``limit`` defaults to the observation cap; pass ``None`` for every live object.
     """
     data1 = symbols.address("wSpriteStateData1", "wSpritePlayerStateData1")
     data2 = symbols.address("wSpriteStateData2", "wSpritePlayerStateData2")
@@ -90,11 +92,14 @@ def read_map_objects(
                 "x": x,
                 "y": y,
                 "stationary": movement == MOVEMENT_STAY,
+                "slot": slot,
             }
         )
 
     objects.sort(key=lambda obj: _sort_key(obj, player_x, player_y))
-    return objects[:MAX_VISIBLE_OBJECTS]
+    if limit is None:
+        return objects
+    return objects[: max(0, int(limit))]
 
 
 def adjacent_direction(
