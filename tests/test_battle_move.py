@@ -300,6 +300,12 @@ class FakeGen1BattleMenu:
             "top_menu_y": self.ram.get(W_TOP_MENU_ITEM_Y, 0),
             # pret DisplayTwoOptionMenu watches A|B while HandleMenuInput waits.
             "menu_watched_keys": 0x03 if self.phase == "yes_no" else 0,
+            # 0 while the box is waiting; leftover 1/2 means the choice already landed.
+            "menu_exit_method": (
+                0
+                if self.phase == "yes_no" or self.yes_no_choice is None
+                else self.yes_no_choice + 1
+            ),
             "player_move_list_index": self.ram.get(W_PLAYER_MOVE_LIST_INDEX, 0),
             "player_selected_move": self.ram.get(W_PLAYER_SELECTED_MOVE, 0),
             "player_move_num": self.ram.get(W_PLAYER_MOVE_NUM, 0),
@@ -754,6 +760,7 @@ def _phase_state(
     battle: bool = True,
     text_state: int | None = None,
     menu_watched_keys: int | None = None,
+    menu_exit_method: int | None = None,
 ) -> dict:
     battle_obj = None
     if battle:
@@ -780,6 +787,11 @@ def _phase_state(
             **(
                 {"menu_watched_keys": menu_watched_keys}
                 if menu_watched_keys is not None
+                else {}
+            ),
+            **(
+                {"menu_exit_method": menu_exit_method}
+                if menu_exit_method is not None
                 else {}
             ),
         },
@@ -1277,6 +1289,46 @@ def test_run_away_does_not_answer_yes_no() -> None:
     assert result.get("status") == "yes_no"
     assert game.presses == []
     assert game.yes_no_choice is None
+
+
+def test_closed_yes_no_bytes_are_not_a_live_prompt() -> None:
+    """Declining Save leaves TWO_OPTION_MENU bytes; wMenuExitMethod marks it done."""
+    agent = make_agent()
+    stale = _phase_state(
+        in_battle=0,
+        battle=False,
+        my=None,
+        top_y=8,
+        top_x=1,
+        cursor=1,
+        max_item=1,
+        font_loaded=0,
+        window_y=0x90,
+        text_state=TEXT_BOX_TWO_OPTION,
+        menu_watched_keys=0x03,
+        menu_exit_method=2,
+    )
+    assert agent._two_option_menu_ready(stale["pokemon"]) is False
+    with patch.object(agent, "state", return_value=stale):
+        text = agent._observation_text(stale["status"])
+    assert "MENU: yes_no" not in text
+
+    live = _phase_state(
+        in_battle=0,
+        battle=False,
+        my=None,
+        top_y=8,
+        top_x=15,
+        cursor=0,
+        max_item=1,
+        text_state=TEXT_BOX_TWO_OPTION,
+        menu_watched_keys=0x03,
+        menu_exit_method=0,
+    )
+    assert agent._two_option_menu_ready(live["pokemon"]) is True
+    with patch.object(agent, "state", return_value=live):
+        live_text = agent._observation_text(live["status"])
+    assert "MENU: yes_no" in live_text
 
 
 def test_history_summary_shows_yes_no() -> None:

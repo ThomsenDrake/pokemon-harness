@@ -62,6 +62,9 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     "top_menu_x": ("wTopMenuItemX",),
     "top_menu_y": ("wTopMenuItemY",),
     "menu_watched_keys": ("wMenuWatchedKeys",),
+    # pret DisplayTwoOptionMenu writes 0 while waiting, then CHOSE_FIRST_ITEM=1
+    # or CHOSE_SECOND_ITEM=2. CloseTextDisplay does not clear this byte.
+    "menu_exit_method": ("wMenuExitMethod",),
     "in_battle": ("wIsInBattle",),
     "font_loaded": ("wFontLoaded",),
     "walk_counter": ("wWalkCounter",),

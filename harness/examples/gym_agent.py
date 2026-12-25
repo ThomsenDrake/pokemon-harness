@@ -219,6 +219,10 @@ TEXT_BOX_MESSAGE = 0x01
 TEXT_BOX_TWO_OPTION = 0x14
 PAD_A = 0x01
 PAD_B = 0x02
+# pret constants/menu_constants.asm two-option exit methods. DisplayTwoOptionMenu
+# zeros wMenuExitMethod before HandleMenuInput and writes 1/2 after the choice.
+TWO_OPTION_CHOSE_FIRST = 1
+TWO_OPTION_CHOSE_SECOND = 2
 BATTLE_MENU_SETTLE_FRAMES = 20
 MAX_BATTLE_MENU_POLLS = 48
 MAX_BATTLE_MOVE_CURSOR_STEPS = 8
@@ -4988,12 +4992,20 @@ class GymAgent(PokemonAgent):
         uses (10, 14). When wTextBoxID is readable it is authoritative so leftover
         YES/NO bytes during MESSAGE_BOX dialogue are not treated as a live prompt.
         Snapshots without wTextBoxID fall back to the two-option menu bytes.
+        After the choice, pret leaves those bytes and wTextBoxID in place;
+        wMenuExitMethod 1/2 is the completed-menu signal when that label exists.
         """
         text_state = self._label_int(pokemon, "text_state")
         max_item = self._label_int(pokemon, "max_menu_item")
         cursor = self._label_int(pokemon, "menu_state")
         watched = self._label_int(pokemon, "menu_watched_keys")
+        exit_method = self._label_int(pokemon, "menu_exit_method")
         top_y = self._label_int(pokemon, "top_menu_y")
+        if isinstance(exit_method, int) and exit_method in {
+            TWO_OPTION_CHOSE_FIRST,
+            TWO_OPTION_CHOSE_SECOND,
+        }:
+            return False
         if isinstance(watched, int) and (watched & (PAD_A | PAD_B)) == 0:
             return False
         if isinstance(cursor, int) and cursor not in {0, 1}:
