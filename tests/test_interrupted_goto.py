@@ -8,7 +8,7 @@ from unittest.mock import patch
 from harness.durable_memory import atomic_write_json, load_memory_file
 from harness.examples.gym_agent import BIT_TRAINER_BATTLE
 from tests.test_exit_reachability import _observe
-from tests.test_goto_collision import GridGame, _PRESS_FRAMES, _DELTA, _run_goto
+from tests.test_goto_collision import GridGame, _PRESS_FRAMES, _DELTA, _run_goto, _run_move
 from tests.test_gym_agent import make_agent
 
 
@@ -173,6 +173,21 @@ def test_standing_on_the_target_clears_pending_goto() -> None:
     text = _observe(agent, game, [])
     assert "PREVIOUS NAVIGATION:" not in text
     assert agent._pending_goto is None
+
+
+def test_crossing_the_target_in_one_move_clears_pending_goto() -> None:
+    agent = make_agent()
+    game = InterruptGame()
+    _run_goto(agent, game, *TARGET)
+    game.battle = None
+    game.interrupt_after = 99
+    game.x, game.y = (4, 5)
+    result = _run_move(agent, game, "RIGHT", 2)
+    assert result["walked"] == 2
+    assert (game.x, game.y) == (6, 5)
+    assert agent._pending_goto is None
+    text = _observe(agent, game, [])
+    assert "PREVIOUS NAVIGATION:" not in text
 
 
 def test_different_goto_replaces_pending_target() -> None:

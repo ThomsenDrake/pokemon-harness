@@ -1651,6 +1651,9 @@ class GymAgent(PokemonAgent):
             return
         if x < 0 or y < 0:
             return
+        # A multi-step move can cross the pending tile and stop past it.
+        # Reconcile on every settled visit, not only the final observation.
+        self._sync_pending_goto(status, x, y)
         self._remember_tile(map_id, x, y)
 
     def _remember_tile(self, map_id: int, x: int, y: int) -> None:
