@@ -50,6 +50,7 @@ def _build_memory() -> dict[int, int]:
     write(0xD2B5, _encode_text("FLAME"))           # wPartyMonNicks slot 1
 
     memory[0xD057] = 1                             # wIsInBattle -> wild
+    memory[0xCF0B] = 0                             # wBattleResult -> win (unused until battle ends)
     memory[0xCFE5] = 0xA5                          # wEnemyMonSpecies
     memory[0xCFF3] = 5                             # wEnemyMonLevel
     memory[0xCFE6], memory[0xCFE7] = 0, 11         # wEnemyMonHP = 11
@@ -83,6 +84,7 @@ _LABELS = {
     "wPartyMon1": 0xD16B,
     "wPartyMonNicks": 0xD2B5,
     "wIsInBattle": 0xD057,
+    "wBattleResult": 0xCF0B,
     "wEnemyMonSpecies": 0xCFE5,
     "wEnemyMonLevel": 0xCFF3,
     "wEnemyMonHP": 0xCFE6,
@@ -135,6 +137,7 @@ def test_read_game_status_full_snapshot() -> None:
     assert battle["my"]["species"] == "Charmander"
     assert battle["my"]["hp"] == 17
     assert battle["my"]["moves"] == [{"slot": 1, "name": "Scratch", "pp": 30}]
+    assert status["battle_result"] == 0
 
 
 def test_read_game_status_no_party_no_battle() -> None:

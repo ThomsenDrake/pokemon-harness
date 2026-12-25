@@ -346,6 +346,9 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
 
     out["party"] = _read_party(symbols, read_byte)
     out["battle"] = _read_battle(symbols, read_byte)
+    # pret: 0 win, 1 lose, 2 draw/ran. Readable after wIsInBattle clears.
+    result_addr = symbols.address("wBattleResult")
+    out["battle_result"] = read_byte(result_addr) if result_addr is not None else None
 
     started = _game_session_started(symbols, read_byte)
     out["game_started"] = started

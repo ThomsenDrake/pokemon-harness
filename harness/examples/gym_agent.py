@@ -640,6 +640,8 @@ class GymAgent(PokemonAgent):
         self._event_prev: dict[str, Any] | None = None
         # Set while a battle tool sees the whole party at 0 HP.
         self._battle_wipe_seen = False
+        self._last_enemy_hp: int | None = None
+        self._run_confirmed = False
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -1235,16 +1237,26 @@ class GymAgent(PokemonAgent):
         )
 
     def _blackout_after_battle(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
-        if (
+        wiped = (
             self._battle_wipe_seen
             or self._party_all_fainted(before)
             or self._party_all_fainted(after)
-        ):
-            return True
+        )
         money_halved = self._money_halved(before.get("money"), after.get("money"))
         map_changed = (
             before.get("map_id") != after.get("map_id") and after.get("map_id") is not None
         )
+        # Oak's Lab rival loss heals the starter in place with no money drop.
+        if (
+            wiped
+            and self._party_has_living(after)
+            and not money_halved
+            and not map_changed
+            and before.get("money") == after.get("money")
+        ):
+            return False
+        if wiped or self._party_all_fainted(after):
+            return True
         after_party = self._real_party(after)
         before_party = self._real_party(before)
         if money_halved and (map_changed or self._party_fully_healed(after_party)):
@@ -1267,17 +1279,31 @@ class GymAgent(PokemonAgent):
         after: dict[str, Any],
         *,
         via_run: bool,
+        last_enemy_hp: Any = None,
+        run_confirmed: bool = False,
     ) -> str:
         if after.get("battle"):
             return "ended"
         if self._blackout_after_battle(before, after):
             return "blackout"
+        result = after.get("battle_result")
         alive = self._party_has_living(after) or (
             not self._real_party(after) and self._party_has_living(before)
         )
-        if via_run and alive:
-            return "escaped"
-        if alive:
+        if result == 1:
+            return "ended"
+        if via_run:
+            # Wild Teleport leaves wBattleResult unchanged, so a leftover 2
+            # from an earlier run or catch is not evidence of this escape.
+            newly_ran = result == 2 and before.get("battle_result") != 2
+            if alive and (run_confirmed or newly_ran):
+                return "escaped"
+            return "ended"
+        if result == 0 and (last_enemy_hp == 0 or last_enemy_hp is None):
+            return "won" if alive else "ended"
+        if last_enemy_hp == 0 and alive:
+            return "won"
+        if alive and result is None and last_enemy_hp in (0, None):
             return "won"
         return "ended"
 
@@ -1311,6 +1337,7 @@ class GymAgent(PokemonAgent):
             "battle_kind": battle.get("kind") if battle else None,
             "enemy_hp": battle.get("enemy_hp") if battle else None,
             "enemy_species": battle.get("enemy_species") if battle else None,
+            "battle_result": status.get("battle_result"),
             "party": party,
         }
 
@@ -1366,13 +1393,18 @@ class GymAgent(PokemonAgent):
             if blackout:
                 events.append(self._blackout_event_text(prev, curr, fainted))
             elif prev_kind == "trainer":
-                events.append(f"Won trainer battle at {self._event_place(prev)}.")
+                if self._trainer_battle_won(prev, curr):
+                    events.append(f"Won trainer battle at {self._event_place(prev)}.")
+                else:
+                    events.append(f"Lost trainer battle at {self._event_place(prev)}.")
             elif prev_kind == "wild":
                 if prev.get("enemy_hp") == 0:
                     self._wild_battles["won"] = int(self._wild_battles.get("won") or 0) + 1
-                else:
+                    wild_changed = True
+                elif curr.get("battle_result") == 2 and self._run_confirmed:
                     self._wild_battles["fled"] = int(self._wild_battles.get("fled") or 0) + 1
-                wild_changed = True
+                    wild_changed = True
+            self._run_confirmed = False
         elif blackout:
             events.append(self._blackout_event_text(prev, curr, fainted))
 
@@ -1390,6 +1422,21 @@ class GymAgent(PokemonAgent):
             if badge not in prev_badges:
                 events.append(f"Obtained {badge} badge.")
         return events, wild_changed
+
+    @staticmethod
+    def _trainer_battle_won(prev: dict[str, Any], curr: dict[str, Any]) -> bool:
+        if curr.get("battle_result") == 1:
+            return False
+        if prev.get("enemy_hp") == 0:
+            return True
+        before_money, after_money = prev.get("money"), curr.get("money")
+        if (
+            isinstance(before_money, int)
+            and isinstance(after_money, int)
+            and after_money > before_money
+        ):
+            return True
+        return curr.get("battle_result") == 0 and prev.get("enemy_hp") == 0
 
     @staticmethod
     def _newly_fainted_names(prev: dict[str, Any], curr: dict[str, Any]) -> list[str]:
@@ -1424,7 +1471,10 @@ class GymAgent(PokemonAgent):
         curr_alive = any((mon.get("hp") or 0) > 0 for mon in curr_party)
         money_halved = self._money_halved(prev.get("money"), curr.get("money"))
         map_changed = prev.get("map_id") != curr.get("map_id")
-        if prev_wiped and curr_alive:
+        # Lab rival losses heal in place; a wipe alone is not a blackout.
+        if prev_wiped and curr_alive and not map_changed and prev.get("money") == curr.get("money"):
+            return False
+        if prev_wiped and curr_alive and (map_changed or money_halved):
             return True
         if money_halved and (map_changed or prev.get("battle_kind") or prev_wiped):
             return True
@@ -3031,6 +3081,8 @@ class GymAgent(PokemonAgent):
         before_enemy = battle.get("enemy_hp")
         before_mine = (battle.get("my") or {}).get("hp")
         self._battle_wipe_seen = False
+        self._run_confirmed = False
+        self._last_enemy_hp = before_enemy if isinstance(before_enemy, int) else None
         self._note_battle_wipe(status)
         for button in ("B", "UP", "LEFT"):
             self.press(button)
@@ -3051,6 +3103,10 @@ class GymAgent(PokemonAgent):
         self.sequence([{"type": "wait", "frames": 120}])
         after = self._status()
         self._note_battle_wipe(after)
+        if after.get("battle"):
+            enemy_hp = (after.get("battle") or {}).get("enemy_hp")
+            if isinstance(enemy_hp, int):
+                self._last_enemy_hp = enemy_hp
         if not after.get("battle"):
             for _ in range(3):
                 self.press("A")
@@ -3068,7 +3124,7 @@ class GymAgent(PokemonAgent):
         }
         if result["battle_over"]:
             result["outcome"] = self._battle_end_outcome(
-                status, after, via_run=False
+                status, after, via_run=False, last_enemy_hp=self._last_enemy_hp
             )
             result["hint"] = "battle ended — press A a few times to clear messages, then continue"
         return result
@@ -3102,6 +3158,9 @@ class GymAgent(PokemonAgent):
             after_state = self.state()
         after = after_state.get("status") or {}
         self._note_battle_wipe(after)
+        battle_now = after.get("battle") or {}
+        if battle_now:
+            self._last_enemy_hp = battle_now.get("enemy_hp", self._last_enemy_hp)
         if not after.get("battle"):
             for _ in range(3):
                 self.press("A")
@@ -3153,6 +3212,7 @@ class GymAgent(PokemonAgent):
                 before_status or {},
                 after,
                 via_run=False,
+                last_enemy_hp=self._last_enemy_hp,
             )
             result["hint"] = "battle ended — press A a few times to clear messages, then continue"
         return result
@@ -3166,6 +3226,8 @@ class GymAgent(PokemonAgent):
         before_enemy = battle.get("enemy_hp")
         before_mine = (battle.get("my") or {}).get("hp")
         self._battle_wipe_seen = False
+        self._run_confirmed = False
+        self._last_enemy_hp = before_enemy if isinstance(before_enemy, int) else None
         self._note_battle_wipe(status)
 
         state = self.state()
@@ -3263,6 +3325,8 @@ class GymAgent(PokemonAgent):
             return {"error": "cannot run from a trainer battle — fight with battle_move"}
         before = status
         self._battle_wipe_seen = False
+        self._run_confirmed = False
+        self._last_enemy_hp = battle.get("enemy_hp") if isinstance(battle.get("enemy_hp"), int) else None
         self._note_battle_wipe(status)
         attempts = 0
         while attempts < 3 and self._status().get("battle"):
@@ -3273,8 +3337,23 @@ class GymAgent(PokemonAgent):
             for button in ("DOWN", "RIGHT", "A"):  # RUN is bottom-right
                 self.press(button)
                 self.sequence([{"type": "wait", "frames": 30}])
+            # A successful RUN ends the battle before the enemy acts.
+            for _ in range(8):
+                mid = self._status()
+                self._note_battle_wipe(mid)
+                if not mid.get("battle"):
+                    self._run_confirmed = True
+                    break
+                self.sequence([{"type": "wait", "frames": 15}])
+            if self._run_confirmed:
+                break
             self.sequence([{"type": "wait", "frames": 180}])
-            self._note_battle_wipe(self._status())
+            mid = self._status()
+            self._note_battle_wipe(mid)
+            if mid.get("battle"):
+                enemy_hp = (mid.get("battle") or {}).get("enemy_hp")
+                if isinstance(enemy_hp, int):
+                    self._last_enemy_hp = enemy_hp
         after = self._status()
         self._note_battle_wipe(after)
         if not after.get("battle"):
@@ -3285,7 +3364,13 @@ class GymAgent(PokemonAgent):
             self._note_battle_wipe(after)
         if after.get("battle"):
             return {"attempts": attempts, "escaped": False}
-        outcome = self._battle_end_outcome(before, after, via_run=True)
+        outcome = self._battle_end_outcome(
+            before,
+            after,
+            via_run=True,
+            last_enemy_hp=self._last_enemy_hp,
+            run_confirmed=self._run_confirmed,
+        )
         return {
             "attempts": attempts,
             "escaped": outcome == "escaped",
@@ -4360,6 +4445,9 @@ class GymAgent(PokemonAgent):
             overlay_reasoning = getattr(last_response, "reasoning", None)
         # History and the HUD must describe where the turn ended, not where it started.
         after_status = self._status()
+        after_xy = self.state().get("pokemon") or {}
+        # Record before milestone checkpoints and cartridge autosave serialize.
+        self._record_recent_events(after_status, after_xy.get("x"), after_xy.get("y"))
         self._write_overlay_status(after_status, last_response, summary, reasoning=overlay_reasoning)
 
         # Cross-turn history: live post-action location + action outcome.

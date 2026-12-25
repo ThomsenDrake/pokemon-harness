@@ -183,7 +183,10 @@ def test_wild_battles_are_counted_not_listed() -> None:
         agent,
         _status(battle={"kind": "wild", "enemy_species": "Zubat", "enemy_hp": 14}),
     )
-    fled = _observe(agent, _status(hp=100))
+    agent._run_confirmed = True
+    fled_status = _status(hp=100)
+    fled_status["battle_result"] = 2
+    fled = _observe(agent, fled_status)
     assert "Wild battles: 0 won, 1 fled." in fled
     _observe(
         agent,
@@ -405,13 +408,16 @@ class _BattleEndGame:
             "Route 4" if map_id == 15 else self.map_name
         )
         battle = None
+        battle_result = None
         if self.in_battle:
             battle = {
                 "kind": "trainer",
                 "enemy_species": "JrF",
-                "enemy_hp": 0,
+                "enemy_hp": 0 if self.hp_after == 12 else 18,
                 "my": {"species": "Blastoise", "hp": self.hp, "max_hp": 120, "moves": []},
             }
+        elif self.hp_after == 20 and self.money_after == self.money and self.map_after == self.map_id:
+            battle_result = 1
         return {
             "rom": {"filename": "firered.gba"},
             "pokemon": {"x": 11, "y": 19, "party_count": 1},
@@ -421,6 +427,7 @@ class _BattleEndGame:
                 "money": money,
                 "party": [_mon(hp=hp, max_hp=120)],
                 "battle": battle,
+                "battle_result": battle_result,
                 "badges": [],
             },
         }
@@ -444,14 +451,14 @@ def test_legacy_battle_move_reports_win_or_blackout() -> None:
     assert won["battle_over"] is True
     assert won["outcome"] == "won"
 
-    lose_game = _BattleEndGame(hp_after=0)
+    lose_game = _BattleEndGame(hp_after=20)
     agent = make_agent()
     with patch.object(agent, "state", side_effect=lose_game.state), patch.object(
         agent, "press", side_effect=lose_game.press
     ), patch.object(agent, "sequence", side_effect=lose_game.sequence):
         lost = agent._tool_battle_move(1)
     assert lost["battle_over"] is True
-    assert lost["outcome"] == "blackout"
+    assert lost["outcome"] == "ended"
 
     wiped = _BattleEndGame(hp_after=120, money_after=69, map_after=15)
     agent = make_agent()
@@ -494,3 +501,138 @@ def test_history_summary_shows_battle_outcome() -> None:
     assert blackout == "run_away() -> blackout"
     assert won == 'battle_move("slot":1) -> won'
     assert escaped == "run_away() -> escaped"
+
+
+def test_oaks_lab_rival_loss_is_not_a_blackout_or_win() -> None:
+    agent = make_agent()
+    _observe(
+        agent,
+        _status(
+            map_id=40,
+            map_name="Oak's Lab",
+            money=0,
+            hp=5,
+            battle={"kind": "trainer", "enemy_species": "Charmander", "enemy_hp": 18},
+        ),
+    )
+    sampled = _observe(
+        agent,
+        _status(
+            map_id=40,
+            map_name="Oak's Lab",
+            money=0,
+            hp=0,
+            battle={"kind": "trainer", "enemy_species": "Charmander", "enemy_hp": 18},
+        ),
+    )
+    assert "fainted" in sampled
+    healed = _observe(
+        agent,
+        _status(map_id=40, map_name="Oak's Lab", money=0, hp=20, max_hp=20),
+    )
+    assert "Lost trainer battle at map 40 (11,19)." in healed
+    assert "blacked out" not in healed
+    assert "Won trainer battle" not in healed
+
+    missed = make_agent()
+    _observe(
+        missed,
+        _status(
+            map_id=40,
+            map_name="Oak's Lab",
+            money=0,
+            hp=5,
+            battle={"kind": "trainer", "enemy_species": "Charmander", "enemy_hp": 18},
+        ),
+    )
+    skipped = _observe(
+        missed,
+        _status(map_id=40, map_name="Oak's Lab", money=0, hp=20, max_hp=20),
+    )
+    assert "Lost trainer battle at map 40 (11,19)." in skipped
+    assert "Won trainer battle" not in skipped
+    assert "blacked out" not in skipped
+
+
+def test_catch_does_not_count_as_a_flee() -> None:
+    agent = make_agent()
+    _observe(agent, _status())
+    _observe(
+        agent,
+        _status(battle={"kind": "wild", "enemy_species": "Pidgey", "enemy_hp": 3}),
+    )
+    caught = _status(hp=100)
+    caught["battle_result"] = 2
+    text = _observe(agent, caught)
+    assert "Wild battles:" not in text
+    assert agent._wild_battles == {"won": 0, "fled": 0}
+
+
+def test_badge_event_is_recorded_before_checkpoint_serialize() -> None:
+    agent = make_agent()
+    _observe(agent, _status(badges=[]))
+    awarded = _status(badges=["Boulder"])
+    with patch.object(agent, "state", return_value=_state(awarded)), patch(
+        "harness.examples.gym_agent.time.strftime", return_value="21:21"
+    ):
+        agent._record_recent_events(awarded, 11, 19)
+    snapshot = agent.serialize_history()
+    restored = make_agent()
+    restored.restore_history(snapshot)
+    text = _observe(restored, awarded)
+    assert "Obtained Boulder badge." in text
+
+
+class _TeleportAfterFailedRun(_RunAwayGame):
+    def press(self, button: str) -> None:
+        return None
+
+    def sequence(self, steps: list) -> None:
+        frames = 0
+        if steps and isinstance(steps[0], dict):
+            frames = int(steps[0].get("frames") or 0)
+        if frames >= 180:
+            self.in_battle = False
+
+
+def test_failed_run_then_enemy_teleport_is_not_escaped() -> None:
+    result = _run_away(_TeleportAfterFailedRun())
+    assert result["escaped"] is False
+    assert result["outcome"] == "ended"
+
+
+class _TeleportWithStaleRunResult(_TeleportAfterFailedRun):
+    def state(self) -> dict[str, Any]:
+        data = super().state()
+        data["status"]["battle_result"] = 2
+        return data
+
+
+def test_stale_battle_result_does_not_turn_teleport_into_escape() -> None:
+    result = _run_away(_TeleportWithStaleRunResult())
+    assert result["escaped"] is False
+    assert result["outcome"] == "ended"
+
+
+def test_run_confirmed_does_not_count_a_later_catch_as_fled() -> None:
+    agent = make_agent()
+    _observe(agent, _status())
+    _observe(
+        agent,
+        _status(battle={"kind": "wild", "enemy_species": "Zubat", "enemy_hp": 14}),
+    )
+    agent._run_confirmed = True
+    fled_status = _status(hp=100)
+    fled_status["battle_result"] = 2
+    _observe(agent, fled_status)
+    assert agent._wild_battles == {"won": 0, "fled": 1}
+    assert agent._run_confirmed is False
+    _observe(
+        agent,
+        _status(battle={"kind": "wild", "enemy_species": "Pidgey", "enemy_hp": 3}),
+    )
+    caught = _status(hp=100)
+    caught["battle_result"] = 2
+    text = _observe(agent, caught)
+    assert "Wild battles: 0 won, 1 fled." in text
+    assert agent._wild_battles == {"won": 0, "fled": 1}
