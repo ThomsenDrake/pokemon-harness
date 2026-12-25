@@ -182,6 +182,11 @@ BATTLE_LEARN_MENU_X = 0x05
 # pret TryingToLearn forget list: Y=8, X=5, 0-based cursor, max=wNumMovesMinusOne.
 BATTLE_FORGET_MENU_Y = 0x08
 BATTLE_FORGET_MENU_X = 0x05
+# pret constants/menu_constants.asm. PrintText writes MESSAGE_BOX; DisplayBattleMenu
+# writes BATTLE_MENU_TEMPLATE. Gen 1 keeps hWY=0 for the whole battle, so window_y
+# cannot tell dialogue from the next input menu. The forget list leaves MESSAGE_BOX
+# set, so learn-move coordinates still count as an input prompt.
+TEXT_BOX_MESSAGE = 0x01
 BATTLE_MENU_SETTLE_FRAMES = 20
 MAX_BATTLE_MENU_POLLS = 48
 MAX_BATTLE_MOVE_CURSOR_STEPS = 8
@@ -3006,6 +3011,38 @@ class GymAgent(PokemonAgent):
             return True
         return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
 
+    def _battle_input_menu_bytes(self, pokemon: dict[str, Any]) -> bool:
+        top_y = self._label_int(pokemon, "top_menu_y")
+        top_x = self._label_int(pokemon, "top_menu_x")
+        max_item = self._label_int(pokemon, "max_menu_item")
+        if self._battle_action_menu_open(pokemon) or self._battle_move_menu_open(pokemon):
+            return True
+        if top_x == BATTLE_LEARN_MENU_X and top_y in {BATTLE_LEARN_MENU_Y, BATTLE_FORGET_MENU_Y}:
+            return True
+        if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
+            return True
+        if top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X:
+            return True
+        return (
+            max_item == 1
+            and isinstance(top_y, int)
+            and top_y not in {0, BATTLE_ACTION_MENU_Y}
+        )
+
+    def _battle_message_box_up(self, pokemon: dict[str, Any]) -> bool:
+        """True when pret PrintText owns the battle dialogue box.
+
+        Live battles keep hWY at 0, so the window stays visible at the next
+        menu. wTextBoxID is MESSAGE_BOX during PrintText. Snapshots without
+        that label fall back to font/window only when no input menu is up.
+        """
+        text_state = self._label_int(pokemon, "text_state")
+        if isinstance(text_state, int):
+            return text_state == TEXT_BOX_MESSAGE
+        if self._battle_input_menu_bytes(pokemon):
+            return False
+        return self._battle_text_box_up(pokemon)
+
     def _battle_phase(self, state: dict[str, Any] | None = None) -> str:
         """Classify the live Gen 1 battle from RAM/menu bytes.
 
@@ -3028,6 +3065,10 @@ class GymAgent(PokemonAgent):
         mine = self._active_battle_mon(status)
         my_hp = mine.get("hp") if isinstance(mine, dict) else None
         my_loaded = self._active_battle_mon_loaded(state)
+        # pret sets wIsInBattle before wBattleMon. Leftover FIGHT bytes from the
+        # previous encounter are not a live menu until the active mon is loaded.
+        if not my_loaded:
+            return "intro"
 
         if (
             top_x == BATTLE_LEARN_MENU_X
@@ -3057,8 +3098,6 @@ class GymAgent(PokemonAgent):
                 return "faint_switch"
             return "yes_no"
 
-        if not my_loaded:
-            return "intro"
         if my_hp == 0:
             return "faint_switch" if top_y == BATTLE_PARTY_MENU_Y else "text"
         enemy_hp = battle.get("enemy_hp") if isinstance(battle, dict) else None
@@ -3191,9 +3230,10 @@ class GymAgent(PokemonAgent):
             pokemon = state.get("pokemon") or {}
             battle = (state.get("status") or {}).get("battle") or {}
             phase = self._battle_phase(state)
+            loaded = self._active_battle_mon_loaded(state)
             if phase in {"ended", "blackout"}:
                 return "ended"
-            if phase == "move_select" or self._battle_move_menu_open(pokemon):
+            if loaded and (phase == "move_select" or self._battle_move_menu_open(pokemon)):
                 return "moves"
             if fight_opened:
                 # FIGHT was confirmed. Struggle never opens the list; waiting
@@ -3202,7 +3242,7 @@ class GymAgent(PokemonAgent):
                     return "struggle"
                 self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
                 continue
-            if phase == "action_menu" or self._battle_action_menu_open(pokemon):
+            if loaded and (phase == "action_menu" or self._battle_action_menu_open(pokemon)):
                 if self._label_int(pokemon, "top_menu_x") == BATTLE_ACTION_MENU_RIGHT_X:
                     self._press_battle("LEFT")
                     continue
@@ -3232,7 +3272,9 @@ class GymAgent(PokemonAgent):
         pokemon = state.get("pokemon") or {}
         battle = (state.get("status") or {}).get("battle") or {}
         phase = self._battle_phase(state)
-        if phase == "move_select" or self._battle_move_menu_open(pokemon):
+        if self._active_battle_mon_loaded(state) and (
+            phase == "move_select" or self._battle_move_menu_open(pokemon)
+        ):
             return "moves"
         if fight_opened and self._fight_committed_struggle(pokemon, battle):
             return "struggle"
@@ -3350,26 +3392,33 @@ class GymAgent(PokemonAgent):
             self._note_battle_wipe(after)
             self._note_live_enemy_hp(after)
             phase = self._battle_phase(after_state)
-            text_up = self._battle_text_box_up(pokemon)
+            dialogue = self._battle_message_box_up(pokemon)
             party_wiped = self._party_all_fainted(after)
-            leftover_menu = phase in {"action_menu", "move_select"}
-            if text_up or party_wiped or not leftover_menu:
+            leftover_fight = phase in {"action_menu", "move_select"}
+            choice_prompt = phase in BATTLE_CHOICE_PHASES or phase in BATTLE_BACK_OUT_PHASES
+            if dialogue or party_wiped or not leftover_fight:
                 left_stale_menu = True
             if phase == "ended" or (phase == "blackout" and not after.get("battle")):
                 break
-            # Shared menu bytes linger after FIGHT/move confirm, including
-            # while "used MOVE" text is on screen. A live prompt is only
-            # trustworthy after that leftover window and with the text box down.
-            if left_stale_menu and not text_up and leftover_menu:
-                break
-            if left_stale_menu and not text_up and phase in BATTLE_CHOICE_PHASES:
-                # Leave faint/switch, learn-move, and YES/NO prompts for the model.
-                break
-            if not left_stale_menu and leftover_menu and not text_up:
+            # Shared FIGHT/action bytes linger after confirm. PrintText then
+            # sets wTextBoxID to MESSAGE_BOX while those bytes are still stale.
+            if leftover_fight and dialogue:
+                self.press("A")
                 self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
                 continue
+            if leftover_fight and not left_stale_menu:
+                # Struggle / slot-confirm pause: wait; do not treat as the next menu.
+                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
+                continue
+            if left_stale_menu and leftover_fight and not dialogue:
+                # Next live action menu. The battle window stays visible here.
+                break
+            if choice_prompt:
+                # Faint/switch, learn-move, YES/NO, PKMN/ITEM stay for the model.
+                # The forget list keeps wTextBoxID=MESSAGE_BOX, so this wins over A.
+                break
             if (
-                text_up
+                dialogue
                 or party_wiped
                 or phase in {"text", "resolving", "intro"}
                 or (
@@ -3503,10 +3552,10 @@ class GymAgent(PokemonAgent):
                 if not self._active_battle_mon_loaded():
                     return self._battle_transition_result(slot, self._battle_phase())
                 continue
-            # Intro sets wIsInBattle before wBattleMon is loaded, so the slot
-            # check waits until the active mon and FIGHT list are both live.
+            # Intro sets wIsInBattle before wBattleMon is loaded. Leftover FIGHT
+            # bytes must not stall the tool; retry so intro text can advance.
             if not self._active_battle_mon_loaded():
-                return self._battle_transition_result(slot, "intro")
+                continue
             battle, wanted = self._live_battle_move(slot)
             if before_pp is None:
                 before_pp = self._slot_pp(battle, slot)
