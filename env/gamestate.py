@@ -526,7 +526,8 @@ def read_game_status(
 
     out["party"] = _read_party(symbols, read_byte, move_base_pp)
     out["battle"] = _read_battle(symbols, read_byte, move_base_pp)
-    out["objects"] = read_map_objects(symbols, read_byte)
+    # Occupancy checks need every live object; the observation still caps at 8.
+    out["objects"] = read_map_objects(symbols, read_byte, limit=None)
     # pret: 0 win, 1 lose, 2 draw/ran. Readable after wIsInBattle clears.
     result_addr = symbols.address("wBattleResult")
     out["battle_result"] = read_byte(result_addr) if result_addr is not None else None

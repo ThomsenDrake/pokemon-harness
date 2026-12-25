@@ -28,6 +28,7 @@ DURABLE_KEYS = (
     "rom",
     "notes",
     "walls",
+    "object_blockers",
     "world",
     "warps",
     "tiles",
@@ -182,6 +183,11 @@ def durable_payload(
         "rom": identity.get("rom"),
         "notes": str(history.get("notes") or ""),
         "walls": history.get("walls") if isinstance(history.get("walls"), dict) else {},
+        "object_blockers": (
+            history.get("object_blockers")
+            if isinstance(history.get("object_blockers"), dict)
+            else {}
+        ),
         "world": history.get("world") if isinstance(history.get("world"), dict) else {},
         "warps": history.get("warps") if isinstance(history.get("warps"), dict) else {},
         "tiles": history.get("tiles") if isinstance(history.get("tiles"), dict) else {},
@@ -213,6 +219,11 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "notes": str(payload.get("notes") or ""),
         "walls": payload.get("walls") if isinstance(payload.get("walls"), dict) else {},
+        "object_blockers": (
+            payload.get("object_blockers")
+            if isinstance(payload.get("object_blockers"), dict)
+            else {}
+        ),
         "world": payload.get("world") if isinstance(payload.get("world"), dict) else {},
         "warps": payload.get("warps") if isinstance(payload.get("warps"), dict) else {},
         "tiles": payload.get("tiles") if isinstance(payload.get("tiles"), dict) else {},
