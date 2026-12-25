@@ -166,9 +166,9 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   dialogue (`tests/test_gym_agent.py`) but not yet confirmed on a live Oak's-lab run.
 - `GymAgent._world` (structured world memory), stood-on tiles (`_tiles`), failed
   goto records (`_failed_gotos`), the last interrupted goto (`_pending_goto`),
-  and the `note()` scratchpad ride in `serialize_history()`; anything you add
-  there must be added to `restore_history()` too or it silently won't rewind
-  with checkpoints. A pending goto is cleared when the player stands on or
+  recent factual events (`_recent_events`, `_wild_battles`), and the `note()`
+  scratchpad ride in `serialize_history()`; anything you add there must be
+  added to `restore_history()` too or it silently won't rewind with checkpoints. A pending goto is cleared when the player stands on or
   walks across that tile, issues a different overworld `goto`, the same target
   later returns `no_path` (the stored result becomes `no_path`), or the live
   map is no longer the map where the goto was issued. It is never auto-resumed.

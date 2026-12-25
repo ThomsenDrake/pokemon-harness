@@ -92,6 +92,8 @@ MAX_WALLS_PER_MAP = 200
 MAX_UNEXPLORED_EDGES = 8
 MAX_FAILED_GOTOS = 32
 MAX_FAILED_GOTO_LINES = 6
+MAX_RECENT_EVENTS = 8
+MAX_RECENT_EVENT_CHARS = 160
 CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
 # After a map-id change, fade/walk-out can still hold the pre-warp tile.
 WARP_SETTLE_POLL_FRAMES = 8
@@ -632,6 +634,12 @@ class GymAgent(PokemonAgent):
         # Last goto that stopped short of its tile because of a battle or
         # another observed interrupt. Factual only; never auto-resumed.
         self._pending_goto: dict[str, Any] | None = None
+        # Bounded factual RAM-transition log shown as RECENT EVENTS.
+        self._recent_events: list[str] = []
+        self._wild_battles: dict[str, int] = {"won": 0, "fled": 0}
+        self._event_prev: dict[str, Any] | None = None
+        # Set while a battle tool sees the whole party at 0 HP.
+        self._battle_wipe_seen = False
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -702,6 +710,8 @@ class GymAgent(PokemonAgent):
                 "tiles": self._encode_tiles(self._tiles),
                 "failed_gotos": self._encode_failed_gotos(self._failed_gotos),
                 "pending_goto": dict(self._pending_goto) if self._pending_goto else None,
+                "recent_events": list(self._recent_events),
+                "wild_battles": dict(self._wild_battles),
                 "meta": self._meta.serialize(),
             }
 
@@ -736,6 +746,9 @@ class GymAgent(PokemonAgent):
             self._tiles = self._parse_tiles(data.get("tiles"))
             self._failed_gotos = self._parse_failed_gotos(data.get("failed_gotos"))
             self._pending_goto = self._parse_pending_goto(data.get("pending_goto"))
+            self._recent_events = self._parse_recent_events(data.get("recent_events"))
+            self._wild_battles = self._parse_wild_battles(data.get("wild_battles"))
+            self._event_prev = None
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
             if isinstance(data.get("history"), list):
@@ -862,6 +875,9 @@ class GymAgent(PokemonAgent):
             self._tiles = {}
             self._failed_gotos = []
             self._pending_goto = None
+            self._recent_events = []
+            self._wild_battles = {"won": 0, "fled": 0}
+            self._event_prev = None
         self._meta.restore({})
 
     def _prepare_durable_memory(self) -> None:
@@ -1058,6 +1074,7 @@ class GymAgent(PokemonAgent):
         pokemon = state.get("pokemon") or {}
         map_id = status.get("map_id")
         x, y = pokemon.get("x"), pokemon.get("y")
+        self._record_recent_events(status, x, y)
         lines = [
             f"LOCATION: {status.get('map_name') or f'map {map_id}'} (map {map_id}), position ({x},{y})",
         ]
@@ -1141,10 +1158,386 @@ class GymAgent(PokemonAgent):
                 )
             else:
                 self._loop_streak = 0
+        event_lines = self._format_recent_events()
+        if event_lines:
+            lines.append("RECENT EVENTS:")
+            lines.extend(event_lines)
         if self._notes:
             lines.append(f"NOTES: {self._notes}")
         lines.append(f"GOAL: {self._meta.goal(status)}")
         return "\n".join(lines)
+
+    def _format_recent_events(self) -> list[str]:
+        lines = list(self._recent_events[-MAX_RECENT_EVENTS:])
+        won = int(self._wild_battles.get("won") or 0)
+        fled = int(self._wild_battles.get("fled") or 0)
+        if won or fled:
+            lines.append(f"Wild battles: {won} won, {fled} fled.")
+        return lines
+
+    @staticmethod
+    def _parse_recent_events(raw: Any) -> list[str]:
+        if not isinstance(raw, list):
+            return []
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip()[:MAX_RECENT_EVENT_CHARS])
+        return out[-MAX_RECENT_EVENTS:]
+
+    @staticmethod
+    def _parse_wild_battles(raw: Any) -> dict[str, int]:
+        won = fled = 0
+        if isinstance(raw, dict):
+            if isinstance(raw.get("won"), int) and raw["won"] >= 0:
+                won = raw["won"]
+            if isinstance(raw.get("fled"), int) and raw["fled"] >= 0:
+                fled = raw["fled"]
+        return {"won": won, "fled": fled}
+
+    @staticmethod
+    def _real_party(status: dict[str, Any] | None) -> list[dict[str, Any]]:
+        party = (status or {}).get("party") or []
+        return [mon for mon in party if isinstance(mon, dict) and (mon.get("level") or 0) >= 1]
+
+    @classmethod
+    def _party_all_fainted(cls, status: dict[str, Any] | None) -> bool:
+        party = cls._real_party(status)
+        return bool(party) and all((mon.get("hp") or 0) == 0 for mon in party)
+
+    @classmethod
+    def _party_has_living(cls, status: dict[str, Any] | None) -> bool:
+        return any((mon.get("hp") or 0) > 0 for mon in cls._real_party(status))
+
+    @staticmethod
+    def _party_fully_healed(party: list[dict[str, Any]]) -> bool:
+        if not party:
+            return False
+        return all(
+            isinstance(mon.get("hp"), int)
+            and isinstance(mon.get("max_hp"), int)
+            and mon["max_hp"] > 0
+            and mon["hp"] == mon["max_hp"]
+            for mon in party
+        )
+
+    def _note_battle_wipe(self, status: dict[str, Any] | None) -> None:
+        if self._party_all_fainted(status):
+            self._battle_wipe_seen = True
+
+    @staticmethod
+    def _money_halved(before: Any, after: Any) -> bool:
+        return (
+            isinstance(before, int)
+            and isinstance(after, int)
+            and before > 0
+            and after == before // 2
+        )
+
+    def _blackout_after_battle(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
+        if (
+            self._battle_wipe_seen
+            or self._party_all_fainted(before)
+            or self._party_all_fainted(after)
+        ):
+            return True
+        money_halved = self._money_halved(before.get("money"), after.get("money"))
+        map_changed = (
+            before.get("map_id") != after.get("map_id") and after.get("map_id") is not None
+        )
+        after_party = self._real_party(after)
+        before_party = self._real_party(before)
+        if money_halved and (map_changed or self._party_fully_healed(after_party)):
+            return True
+        before_money, after_money = before.get("money"), after.get("money")
+        if (
+            map_changed
+            and self._party_fully_healed(after_party)
+            and not self._party_fully_healed(before_party)
+            and isinstance(before_money, int)
+            and isinstance(after_money, int)
+            and after_money < before_money
+        ):
+            return True
+        return False
+
+    def _battle_end_outcome(
+        self,
+        before: dict[str, Any],
+        after: dict[str, Any],
+        *,
+        via_run: bool,
+    ) -> str:
+        if after.get("battle"):
+            return "ended"
+        if self._blackout_after_battle(before, after):
+            return "blackout"
+        alive = self._party_has_living(after) or (
+            not self._real_party(after) and self._party_has_living(before)
+        )
+        if via_run and alive:
+            return "escaped"
+        if alive:
+            return "won"
+        return "ended"
+
+    def _event_snapshot(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> dict[str, Any]:
+        battle = status.get("battle") if isinstance(status.get("battle"), dict) else None
+        party = []
+        for mon in self._real_party(status):
+            party.append(
+                {
+                    "nickname": mon.get("nickname") or mon.get("species") or "?",
+                    "species": mon.get("species"),
+                    "level": mon.get("level"),
+                    "hp": mon.get("hp"),
+                    "max_hp": mon.get("max_hp"),
+                    "moves": [
+                        {"name": move.get("name"), "pp": move.get("pp"), "slot": move.get("slot")}
+                        for move in (mon.get("moves") or [])
+                        if isinstance(move, dict)
+                    ],
+                }
+            )
+        return {
+            "map_id": status.get("map_id"),
+            "map_name": status.get("map_name"),
+            "x": x,
+            "y": y,
+            "money": status.get("money"),
+            "badges": [str(name) for name in (status.get("badges") or [])],
+            "battle_kind": battle.get("kind") if battle else None,
+            "enemy_hp": battle.get("enemy_hp") if battle else None,
+            "enemy_species": battle.get("enemy_species") if battle else None,
+            "party": party,
+        }
+
+    @staticmethod
+    def _event_place(snapshot: dict[str, Any]) -> str:
+        map_id = snapshot.get("map_id")
+        x, y = snapshot.get("x"), snapshot.get("y")
+        if isinstance(x, int) and isinstance(y, int):
+            return f"map {map_id} ({x},{y})"
+        return f"map {map_id}"
+
+    def _append_recent_event(self, text: str) -> None:
+        clock = time.strftime("%H:%M")
+        body = text.strip()[: MAX_RECENT_EVENT_CHARS - 6]
+        line = f"{clock} {body}"
+        if self._recent_events and self._recent_events[-1].split(" ", 1)[-1] == body:
+            return
+        self._recent_events.append(line)
+        self._recent_events = self._recent_events[-MAX_RECENT_EVENTS:]
+        self._durable_memory_dirty = True
+
+    def _record_recent_events(self, status: dict[str, Any], x: Any, y: Any) -> None:
+        current = self._event_snapshot(status, x, y)
+        previous = self._event_prev
+        self._event_prev = current
+        if previous is None:
+            return
+        events, wild_changed = self._events_from_transition(previous, current)
+        if not events and not wild_changed:
+            return
+        with self._lock:
+            for text in events:
+                self._append_recent_event(text)
+            if wild_changed:
+                self._durable_memory_dirty = True
+
+    def _events_from_transition(
+        self, prev: dict[str, Any], curr: dict[str, Any]
+    ) -> tuple[list[str], bool]:
+        events: list[str] = []
+        wild_changed = False
+        fainted = self._newly_fainted_names(prev, curr)
+        blackout = self._transition_blackout(prev, curr)
+        prev_kind = prev.get("battle_kind")
+        curr_kind = curr.get("battle_kind")
+
+        if prev_kind != "trainer" and curr_kind == "trainer":
+            enemy = curr.get("enemy_species")
+            vs = f" vs {enemy}" if enemy else ""
+            events.append(f"Trainer battle started at {self._event_place(curr)}{vs}.")
+
+        if prev_kind and not curr_kind:
+            if blackout:
+                events.append(self._blackout_event_text(prev, curr, fainted))
+            elif prev_kind == "trainer":
+                events.append(f"Won trainer battle at {self._event_place(prev)}.")
+            elif prev_kind == "wild":
+                if prev.get("enemy_hp") == 0:
+                    self._wild_battles["won"] = int(self._wild_battles.get("won") or 0) + 1
+                else:
+                    self._wild_battles["fled"] = int(self._wild_battles.get("fled") or 0) + 1
+                wild_changed = True
+        elif blackout:
+            events.append(self._blackout_event_text(prev, curr, fainted))
+
+        if not blackout:
+            place = self._event_place(curr)
+            for name in fainted:
+                events.append(f"{name} fainted at {place}.")
+            heal = self._heal_event_text(prev, curr)
+            if heal:
+                events.append(heal)
+
+        events.extend(self._party_change_events(prev, curr))
+        prev_badges = set(prev.get("badges") or [])
+        for badge in curr.get("badges") or []:
+            if badge not in prev_badges:
+                events.append(f"Obtained {badge} badge.")
+        return events, wild_changed
+
+    @staticmethod
+    def _newly_fainted_names(prev: dict[str, Any], curr: dict[str, Any]) -> list[str]:
+        names: list[str] = []
+        prev_party = prev.get("party") or []
+        curr_party = curr.get("party") or []
+        for index, mon in enumerate(curr_party):
+            before = prev_party[index] if index < len(prev_party) else None
+            before_hp = (before or {}).get("hp")
+            hp = mon.get("hp")
+            if isinstance(before_hp, int) and before_hp > 0 and hp == 0:
+                names.append(str(mon.get("nickname") or mon.get("species") or "?"))
+        if not names and curr_party and all((mon.get("hp") or 0) == 0 for mon in curr_party):
+            names = [
+                str(mon.get("nickname") or mon.get("species") or "?")
+                for mon in curr_party
+                if (mon.get("hp") or 0) == 0
+            ]
+            prev_alive = any((mon.get("hp") or 0) > 0 for mon in prev_party)
+            if not prev_alive:
+                names = []
+        return names
+
+    def _transition_blackout(self, prev: dict[str, Any], curr: dict[str, Any]) -> bool:
+        if curr.get("battle_kind"):
+            return False
+        prev_party = prev.get("party") or []
+        curr_party = curr.get("party") or []
+        if not curr_party:
+            return False
+        prev_wiped = bool(prev_party) and all((mon.get("hp") or 0) == 0 for mon in prev_party)
+        curr_alive = any((mon.get("hp") or 0) > 0 for mon in curr_party)
+        money_halved = self._money_halved(prev.get("money"), curr.get("money"))
+        map_changed = prev.get("map_id") != curr.get("map_id")
+        if prev_wiped and curr_alive:
+            return True
+        if money_halved and (map_changed or prev.get("battle_kind") or prev_wiped):
+            return True
+        before_money, after_money = prev.get("money"), curr.get("money")
+        if (
+            prev.get("battle_kind")
+            and map_changed
+            and curr_alive
+            and self._party_fully_healed(curr_party)
+            and not self._party_fully_healed(prev_party)
+            and isinstance(before_money, int)
+            and isinstance(after_money, int)
+            and after_money < before_money
+        ):
+            return True
+        return False
+
+    def _blackout_event_text(
+        self, prev: dict[str, Any], curr: dict[str, Any], fainted: list[str]
+    ) -> str:
+        bits: list[str] = []
+        place = self._event_place(prev)
+        if prev.get("battle_kind") == "trainer":
+            bits.append(f"Lost trainer battle at {place}")
+        elif prev.get("battle_kind") == "wild":
+            bits.append(f"Lost wild battle at {place}")
+        else:
+            bits.append(f"Party wiped at {place}")
+        wiped_names = fainted or [
+            str(mon.get("nickname") or mon.get("species") or "?")
+            for mon in (prev.get("party") or [])
+            if (mon.get("hp") or 0) == 0
+        ]
+        if wiped_names:
+            bits.append(", ".join(f"{name} fainted" for name in wiped_names))
+        returned = curr.get("map_name") or f"map {curr.get('map_id')}"
+        bits.append(f"blacked out, returned to {returned}")
+        if (
+            isinstance(prev.get("money"), int)
+            and isinstance(curr.get("money"), int)
+            and prev.get("money") != curr.get("money")
+        ):
+            bits.append(f"money {prev['money']}->{curr['money']}")
+        return "; ".join(bits) + "."
+
+    def _heal_event_text(self, prev: dict[str, Any], curr: dict[str, Any]) -> str | None:
+        prev_party = prev.get("party") or []
+        curr_party = curr.get("party") or []
+        if not self._party_fully_healed(curr_party):
+            return None
+        hp_up = False
+        pp_up = False
+        for index, mon in enumerate(curr_party):
+            before = prev_party[index] if index < len(prev_party) else None
+            if before is None:
+                continue
+            if isinstance(before.get("hp"), int) and isinstance(mon.get("hp"), int):
+                if mon["hp"] > before["hp"]:
+                    hp_up = True
+            prev_moves = {
+                (move.get("slot"), move.get("name")): move.get("pp")
+                for move in (before.get("moves") or [])
+            }
+            for move in mon.get("moves") or []:
+                old_pp = prev_moves.get((move.get("slot"), move.get("name")))
+                if isinstance(old_pp, int) and isinstance(move.get("pp"), int) and move["pp"] > old_pp:
+                    pp_up = True
+        if not hp_up and not pp_up:
+            return None
+        where = curr.get("map_name") or f"map {curr.get('map_id')}"
+        map_id = curr.get("map_id")
+        if pp_up:
+            return f"Party HP and PP fully restored at {where} (map {map_id})."
+        return f"Party HP fully restored at {where} (map {map_id})."
+
+    def _party_change_events(
+        self, prev: dict[str, Any], curr: dict[str, Any]
+    ) -> list[str]:
+        events: list[str] = []
+        prev_party = prev.get("party") or []
+        curr_party = curr.get("party") or []
+        for index, mon in enumerate(curr_party):
+            if index >= len(prev_party):
+                continue
+            before = prev_party[index]
+            name = str(mon.get("nickname") or mon.get("species") or "?")
+            before_species = before.get("species")
+            species = mon.get("species")
+            if (
+                isinstance(before_species, str)
+                and isinstance(species, str)
+                and before_species
+                and species
+                and before_species != species
+            ):
+                events.append(f"{before_species} evolved into {species}.")
+            before_level, level = before.get("level"), mon.get("level")
+            if (
+                isinstance(before_level, int)
+                and isinstance(level, int)
+                and level > before_level
+            ):
+                events.append(f"{name} grew to Lv{level}.")
+            prev_moves = {
+                (move.get("slot"), move.get("name")): move.get("pp")
+                for move in (before.get("moves") or [])
+            }
+            for move in mon.get("moves") or []:
+                old_pp = prev_moves.get((move.get("slot"), move.get("name")))
+                if isinstance(old_pp, int) and old_pp > 0 and move.get("pp") == 0:
+                    move_name = move.get("name") or "move"
+                    events.append(f"{name}'s {move_name} PP reached 0.")
+        return events
 
     def _loop_count_paused(self, status: dict[str, Any]) -> bool:
         """Battle, dialogue, and menus are not overworld movement turns."""
@@ -2637,6 +3030,8 @@ class GymAgent(PokemonAgent):
         battle = status.get("battle") or {}
         before_enemy = battle.get("enemy_hp")
         before_mine = (battle.get("my") or {}).get("hp")
+        self._battle_wipe_seen = False
+        self._note_battle_wipe(status)
         for button in ("B", "UP", "LEFT"):
             self.press(button)
             self.sequence([{"type": "wait", "frames": 20}])
@@ -2655,11 +3050,13 @@ class GymAgent(PokemonAgent):
         self.press("A")
         self.sequence([{"type": "wait", "frames": 120}])
         after = self._status()
+        self._note_battle_wipe(after)
         if not after.get("battle"):
             for _ in range(3):
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": 60}])
             after = self._status()
+            self._note_battle_wipe(after)
         after_battle = after.get("battle") or {}
         result = {
             "used_slot": slot,
@@ -2670,6 +3067,9 @@ class GymAgent(PokemonAgent):
             "my_hp_before": before_mine,
         }
         if result["battle_over"]:
+            result["outcome"] = self._battle_end_outcome(
+                status, after, via_run=False
+            )
             result["hint"] = "battle ended — press A a few times to clear messages, then continue"
         return result
 
@@ -2701,12 +3101,14 @@ class GymAgent(PokemonAgent):
             self.sequence([{"type": "wait", "frames": 120}])
             after_state = self.state()
         after = after_state.get("status") or {}
+        self._note_battle_wipe(after)
         if not after.get("battle"):
             for _ in range(3):
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": 60}])
             after_state = self.state()
             after = after_state.get("status") or {}
+            self._note_battle_wipe(after)
         return after_state, after
 
     def _battle_move_result(
@@ -2719,6 +3121,7 @@ class GymAgent(PokemonAgent):
         after_state: dict[str, Any],
         after: dict[str, Any],
         struggle: bool = False,
+        before_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         after_battle = after.get("battle") or {}
         move_id, selected_slot, selected_name = self._read_selected_battle_move(
@@ -2746,6 +3149,11 @@ class GymAgent(PokemonAgent):
         ):
             result["mismatch"] = True
         if result["battle_over"]:
+            result["outcome"] = self._battle_end_outcome(
+                before_status or {},
+                after,
+                via_run=False,
+            )
             result["hint"] = "battle ended — press A a few times to clear messages, then continue"
         return result
 
@@ -2757,6 +3165,8 @@ class GymAgent(PokemonAgent):
             return {"error": "not in battle"}
         before_enemy = battle.get("enemy_hp")
         before_mine = (battle.get("my") or {}).get("hp")
+        self._battle_wipe_seen = False
+        self._note_battle_wipe(status)
 
         state = self.state()
         pokemon = state.get("pokemon") or {}
@@ -2841,6 +3251,7 @@ class GymAgent(PokemonAgent):
             after_state=after_state,
             after=after,
             struggle=committed_struggle,
+            before_status=status,
         )
 
     def _tool_run_away(self) -> dict[str, Any]:
@@ -2850,6 +3261,9 @@ class GymAgent(PokemonAgent):
             return {"error": "not in battle"}
         if battle.get("kind") == "trainer":
             return {"error": "cannot run from a trainer battle — fight with battle_move"}
+        before = status
+        self._battle_wipe_seen = False
+        self._note_battle_wipe(status)
         attempts = 0
         while attempts < 3 and self._status().get("battle"):
             attempts += 1
@@ -2860,13 +3274,23 @@ class GymAgent(PokemonAgent):
                 self.press(button)
                 self.sequence([{"type": "wait", "frames": 30}])
             self.sequence([{"type": "wait", "frames": 180}])
+            self._note_battle_wipe(self._status())
         after = self._status()
+        self._note_battle_wipe(after)
         if not after.get("battle"):
             for _ in range(2):
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": 45}])
             after = self._status()
-        return {"attempts": attempts, "escaped": not after.get("battle")}
+            self._note_battle_wipe(after)
+        if after.get("battle"):
+            return {"attempts": attempts, "escaped": False}
+        outcome = self._battle_end_outcome(before, after, via_run=True)
+        return {
+            "attempts": attempts,
+            "escaped": outcome == "escaped",
+            "outcome": outcome,
+        }
 
     def _tool_note(self, text: str) -> dict[str, Any]:
         with self._lock:
@@ -4042,6 +4466,15 @@ class GymAgent(PokemonAgent):
                 bits.append("map changed")
             if result.get("moved") is False:
                 bits.append("blocked")
+            outcome = result.get("outcome")
+            if isinstance(outcome, str) and outcome:
+                bits.append(outcome)
+            elif action.get("tool") == "run_away" and result.get("escaped") is True:
+                bits.append("escaped")
+            elif action.get("tool") == "run_away" and result.get("escaped") is False:
+                bits.append("not escaped")
+            elif result.get("battle_over"):
+                bits.append("battle over")
             parts.append(f"{call} -> {', '.join(bits)}" if bits else call)
         return "; ".join(parts) or "(no action)"
 

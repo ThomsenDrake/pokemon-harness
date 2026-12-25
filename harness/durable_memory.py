@@ -2,9 +2,9 @@
 
 The live game resumes from the battery save; this file keeps notes, walls,
 visited maps, stood-on tiles, failed goto targets, the last interrupted goto,
-learned warp transitions, and milestone progress beside that save instead of
-under a run_id. The payload is game memory only — conversation history and
-process environment never go on disk.
+recent factual events, learned warp transitions, and milestone progress beside
+that save instead of under a run_id. The payload is game memory only —
+conversation history and process environment never go on disk.
 """
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ DURABLE_KEYS = (
     "tiles",
     "failed_gotos",
     "pending_goto",
+    "recent_events",
+    "wild_battles",
     "meta",
     "goal",
 )
@@ -187,6 +189,12 @@ def durable_payload(
         "pending_goto": (
             history.get("pending_goto") if isinstance(history.get("pending_goto"), dict) else None
         ),
+        "recent_events": (
+            history.get("recent_events") if isinstance(history.get("recent_events"), list) else []
+        ),
+        "wild_battles": (
+            history.get("wild_battles") if isinstance(history.get("wild_battles"), dict) else {}
+        ),
         "meta": history.get("meta") if isinstance(history.get("meta"), dict) else {},
         "goal": goal or "",
     }
@@ -206,6 +214,12 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         "pending_goto": (
             payload.get("pending_goto") if isinstance(payload.get("pending_goto"), dict) else None
+        ),
+        "recent_events": (
+            payload.get("recent_events") if isinstance(payload.get("recent_events"), list) else []
+        ),
+        "wild_battles": (
+            payload.get("wild_battles") if isinstance(payload.get("wild_battles"), dict) else {}
         ),
         "meta": payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
     }

@@ -3,8 +3,13 @@
 ## 2026-12-25
 
 ### Added
+- `harness/examples/gym_agent.py`, `harness/durable_memory.py` — the Gym Agent records a bounded list of factual RAM-transition events (heal, faint, blackout, evolution, level-up, PP reaching 0, trainer battle start/win/loss, badge) and keeps wild-battle won/fled counts. The observation shows up to 8 `RECENT EVENTS:` lines. Events persist in checkpoint sidecars and the save-keyed memory file; old files without `recent_events` still load.
+- `tests/test_recent_events.py` — heal/faint/blackout/evolution/PP/badge detection, wild-battle aggregation, the 8-event cap, durable round-trip, old-file load, `_clear_durable_fields`, `run_away`/`battle_move` outcomes, and compact-history labels.
 - `harness/examples/gym_agent.py`, `harness/durable_memory.py` — when `goto` stops short of its tile because of a battle, trainer-sight script, dialogue, or other observed movement lock, the Gym Agent stores that target, the interrupt cause from the tool result, and the last position. The observation adds one `PREVIOUS NAVIGATION:` line while that record is set. The record is cleared when the player stands on or walks across the tile, issues a different overworld `goto`, or leaves the map; a later `no_path` on the same target replaces the stored result. Compact history now labels `goto` outcomes as `arrived`, `interrupted(...)`, `no_path`, or `entered new map`. Old memory files without `pending_goto` still load. The stored destination is never auto-resumed.
 - `tests/test_interrupted_goto.py` — wild/trainer/dialogue interrupts, refused in-battle `goto`, same-target retry, reach/map-change/replace/no_path clearing, crossing the target in one `move`, history labels, durable round-trip, old-file load, and `_clear_durable_fields`.
+
+### Fixed
+- `harness/examples/gym_agent.py` — `run_away` and `battle_move` report `escaped` only when the battle ends with a living party after a run. A wipe is `outcome: blackout` with `escaped: false`, including the case where blackout text has already restored HP and halved money. Compact history now keeps that outcome (`run_away() -> blackout`).
 
 ## 2026-12-24
 
