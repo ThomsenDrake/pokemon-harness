@@ -557,6 +557,7 @@ def read_game_status(
         out["bag"] = []
         out["bag_readable"] = False
         out["objects"] = []
+        out["bg_objects"] = []
         out.pop("pc_item_count", None)
     return out
 
