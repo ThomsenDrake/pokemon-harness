@@ -915,10 +915,21 @@ class MetaHarness:
 
     def objective(self, status: Status, visited: set[int]) -> Objective | None:
         # Keep custom journeys and Fire Red on their own map/flag vocabulary.
+        guidance = self.guidance
+        guidance.error = None
         if self.milestones is not MILESTONES or status.get("game_started") is False:
             return None
-        current = self.current_milestone(status)
-        return select(status, current.key if current else "complete", visited)
+        # A failed state read can arrive as an empty status. Never interpret
+        # missing progress as a new game or replace the last good decision.
+        if not status or status.get("objective_read_error"):
+            guidance.error = status.get("objective_read_error") or "missing_status"
+            return guidance.last_objective
+        try:
+            current = self.current_milestone(status)
+            guidance.last_objective = select(status, current.key if current else "complete", visited)
+        except Exception as exc:
+            guidance.error = type(exc).__name__
+        return guidance.last_objective
 
     def goal(self, status: Status | None = None) -> str:
         milestone = self.current_milestone(status)

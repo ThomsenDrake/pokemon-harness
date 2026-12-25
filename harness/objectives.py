@@ -198,6 +198,8 @@ class Objective:
     chapter: str
     completed: tuple[str, ...]
     progress: tuple[str, ...] = ()
+    # Use the same validated snapshot for selection and exploration tracking.
+    bits: int = field(default=0, repr=False, compare=False)
 
     @property
     def step(self) -> Step:
@@ -241,13 +243,14 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
         return bool(events & (1 << index))
 
     def goal(key: str, **advances: bool) -> Objective:
-        return Objective(key, chapter, tuple(done), tuple(k for k, value in advances.items() if value))
+        progress = tuple(k for k, value in advances.items() if value)
+        return Objective(key, chapter, tuple(done), progress, bits=events)
 
     def gym(key: str, room: int) -> Objective:
         return goal(milestone if room in maps else key)
 
     if milestone == "complete" or status.get("champion"):
-        return Objective("complete", "League complete", ("Champion",))
+        return Objective("complete", "League complete", ("Champion",), bits=events)
     if milestone == "cascade-badge":
         if maps & {3, 62, 63, 64, 65, 66, 67, 35, 36, 88} or flag(EVENT_BEAT_CERULEAN_RIVAL):
             done.append("Cerulean")
@@ -379,6 +382,8 @@ class Guidance:
     exploration_turns: int = 0
     objective_turns: int = 0
     tier: int = 0
+    last_objective: Objective | None = None
+    error: str | None = None
     _epoch: int = -1
     _seen_bits: int = 0
     _advances: set[str] = field(default_factory=set)

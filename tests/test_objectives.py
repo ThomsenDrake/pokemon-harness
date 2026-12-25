@@ -8,7 +8,7 @@ from env.symbols import SymbolMap
 from harness.meta import BADGE_ORDER, FRLG_MILESTONES
 from harness.objectives import Guidance, Objective, STEPS, event_bits
 from test_gamestate import _STORY_LABELS, _build_memory, _set_event
-from test_gym_agent import make_agent
+from test_gym_agent import _goto_response, _play_turn_stack, make_agent
 from test_meta import make_meta
 
 
@@ -24,9 +24,79 @@ def cerulean():
     return memory
 
 
+SYMBOLS = SymbolMap(labels={
+    **_STORY_LABELS, "wToggleableObjectFlags": 0xD5A6,
+    "wTownVisitedFlag": 0xD70B, "wStatusFlags1": 0xD728,
+})
+
+
 def snapshot(memory):
-    symbols = SymbolMap(labels={**_STORY_LABELS, "wToggleableObjectFlags": 0xD5A6})
-    return read_game_status(symbols, lambda addr: memory.get(addr, 0))
+    return read_game_status(SYMBOLS, lambda addr: memory.get(addr, 0))
+
+
+def test_towns_and_saffron_gate_without_history(cerulean):
+    cerulean.update({0xD356: 0x1F, 0xD70B: 1 << 3, 0xD728: 1 << 5})
+    status = snapshot(cerulean)
+    assert status["towns_visited"] == [3] and not status["saffron_open"]
+    meta, *_ = make_meta()
+    assert meta.objective(status, set()).progress == ()
+    cerulean[0xD728] |= 1 << 6
+    status = snapshot(cerulean)
+    assert status["saffron_open"]
+    assert meta.objective(status, set()).progress == ("gate",)
+    cerulean[0xD70C] = 1 << 2  # Town 10, Saffron, in the second byte.
+    status = snapshot(cerulean)
+    assert status["towns_visited"] == [3, 10]
+    assert make_meta()[0].objective(status, set()).key == "silph"
+
+
+def test_optional_ram_failure_keeps_status_and_previous_objective(cerulean):
+    def bad_read(addr):
+        if addr == 0xD728:
+            raise OSError("unreadable")
+        return cerulean.get(addr, 0)
+
+    meta, *_ = make_meta()
+    previous = meta.objective(snapshot(cerulean), set())
+    _set_event(cerulean, 1372)
+    partial = read_game_status(SYMBOLS, bad_read)
+    assert partial["map_id"] == 3 and partial["badges"] == ["Boulder", "Cascade"]
+    assert meta.objective(partial, set()) == previous
+    assert meta.objective({}, set()) == previous
+    assert meta.objective(snapshot(cerulean), set()).key == "house"
+
+
+def test_bad_flags_keep_hint_and_allow_action_then_recover(cerulean):
+    agent = make_agent()
+    status = snapshot(cerulean)
+    labels = {"x": 20, "y": 27}
+    live = {"status": {**status, "event_bits": "invalid"}, "pokemon": labels}
+    with _play_turn_stack(agent, live, lambda *_args, **_kwargs: _goto_response()):
+        for _ in range(25):
+            agent._tick_objective(status, labels)
+        assert agent._play_one_turn()
+        agent._tool_goto.assert_called_once()
+        text = next(call.args[1]["text"] for call in agent.emit.call_args_list
+                    if call.args[0] == "observation")
+        assert STEPS["bridge"].title in text and STEPS["bridge"].landmark in text
+        assert agent._overlay_goal(live["status"]) == STEPS["bridge"].title
+        assert agent._meta.guidance.objective_turns == 24
+        assert any(c.args[0] == "objective_error" for c in agent.emit.call_args_list)
+        agent._tick_objective({**status, "map_id": 35}, labels)
+        assert agent._meta.guidance.key == "route25" and agent._meta.guidance.tier == 0
+
+
+def test_failed_selection_at_start_and_after_restore(cerulean):
+    agent = make_agent()
+    status = snapshot(cerulean)
+    agent._meta.objective(status, set())
+    agent._meta.restore({})
+    with patch("harness.meta.select", side_effect=RuntimeError("bad snapshot")), \
+            patch.object(agent, "state", return_value={"status": status}), patch.object(agent, "emit"):
+        agent._tick_objective(status, {})
+        assert STEPS["bridge"].title not in agent._observation_text(status)
+        assert agent._overlay_goal(status) == "Beat the Champion"
+    assert agent._overlay_goal(status) == STEPS["bridge"].title
 
 
 def test_cerulean_save_and_pret_bits(cerulean):

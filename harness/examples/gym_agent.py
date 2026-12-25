@@ -68,7 +68,6 @@ from harness.meta import (
     MetaHarness,
     default_escalation_model,
 )
-from harness.objectives import event_bits
 
 load_dotenv()
 
@@ -1361,10 +1360,11 @@ class GymAgent(PokemonAgent):
         if self._notes:
             lines.append(f"NOTES: {self._notes}")
         objective = self._meta.objective(status, set(self._world))
+        guidance = self._meta.guidance
         if objective is None:
-            lines.append(f"GOAL: {self._meta.goal(status)}")
+            goal = "Beat the Champion" if guidance.error else self._meta.goal(status)
+            lines.append(f"GOAL: {goal}")
         else:
-            guidance = self._meta.guidance
             lines.append(objective.render(guidance.tier if guidance.key == objective.key else 0))
         return "\n".join(lines)
 
@@ -5776,15 +5776,21 @@ class GymAgent(PokemonAgent):
 
     def _tick_objective(self, status: dict[str, Any], pokemon: dict[str, Any]) -> None:
         objective = self._meta.objective(status, set(self._world))
+        guidance = self._meta.guidance
+        if guidance.error:
+            self.emit("objective_error", {
+                "error": guidance.error, "objective": objective.key if objective else None,
+                "tier": guidance.tier, "objective_turns": guidance.objective_turns,
+                "exploration_turns": guidance.exploration_turns,
+            })
+            return
         if objective is not None:
             # Battle wipes and the healing animation can precede other input locks.
             paused = (
                 self._loop_count_paused(status, pokemon) or self._warp_in_progress(pokemon)
                 or pokemon.get("sprites_enabled") == 0xFF
             )
-            self.emit("objective", self._meta.guidance.tick(
-                objective, event_bits(status), self._route_epoch, paused,
-            ))
+            self.emit("objective", guidance.tick(objective, objective.bits, self._route_epoch, paused))
 
     def _play_one_turn(self) -> bool:
         """Run one agent turn. False when an LLM failure skipped the decision (not gameplay)."""
@@ -6025,6 +6031,8 @@ class GymAgent(PokemonAgent):
         objective = self._meta.objective(status, set(self._world))
         if objective is not None:
             return objective.step.title
+        if self._meta.guidance.error:
+            return "Beat the Champion"
         milestone = self._meta.current_milestone(status)
         if milestone is None:
             return "Champion"

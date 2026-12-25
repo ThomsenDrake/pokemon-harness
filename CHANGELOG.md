@@ -2,6 +2,9 @@
 
 ## 2026-12-25
 
+### Fixed
+- `env/gamestate.py` preserves the main game snapshot when an optional campaign read fails. `harness/meta.py` and the Gym Agent keep the last valid objective, pause hint counters and log `objective_error` until evaluation succeeds. Tests cover recovery during play, town visits and the Saffron gate.
+
 ### Added
 - Red/Blue campaign objectives through the Champion in `harness/objectives.py` and `harness/meta.py`. The Gym Agent presents one immediate goal and logs its progress and hint tier. The status reader supplies native event, town, guard and gate state so Continue can resume without a new save format.
 
