@@ -765,6 +765,7 @@ class GymAgent(PokemonAgent):
         self._route_tick = 0
         self._last_settled_pose: tuple[int, int, int] | None = None
         self._pending_warp_transition: dict[str, int] | None = None
+        self._route_crossed = False
         self._run_cost = 0.0
         # Optional hard turn cap for benchmarking (scripts/bench.py). 0/unset = no cap.
         self._max_turns = int(os.environ.get("POKEMON_MAX_TURNS", "0")) or None
@@ -891,6 +892,7 @@ class GymAgent(PokemonAgent):
             self._last_tool = None
             self._last_settled_pose = None
             self._pending_warp_transition = None
+            self._route_crossed = False
             self._recent_events = self._parse_recent_events(data.get("recent_events"))
             self._wild_battles = self._parse_wild_battles(data.get("wild_battles"))
             self._event_prev = None
@@ -1031,6 +1033,7 @@ class GymAgent(PokemonAgent):
             self._route_tick = 0
             self._last_settled_pose = None
             self._pending_warp_transition = None
+            self._route_crossed = False
             self._recent_events = []
             self._wild_battles = {"won": 0, "fled": 0}
             self._event_prev = None
@@ -1902,30 +1905,23 @@ class GymAgent(PokemonAgent):
         note = raw.get("note") if "note" in raw else raw
         self._route_loop_note = self._parse_route_loop_note(note)
 
-    def _record_settled_transition(self, map_id: int, x: int, y: int) -> None:
-        prev = self._last_settled_pose
-        self._last_settled_pose = (map_id, x, y)
-        pending = self._pending_warp_transition
-        self._pending_warp_transition = None
-        if prev is None or prev[0] == map_id:
+    def _append_map_transition(
+        self,
+        from_map: int,
+        from_x: int,
+        from_y: int,
+        to_map: int,
+        to_x: int,
+        to_y: int,
+    ) -> None:
+        if from_map == to_map:
             return
-        from_map, from_x, from_y = prev
-        to_x, to_y = x, y
-        if (
-            isinstance(pending, dict)
-            and pending.get("from_map") == from_map
-            and pending.get("to_map") == map_id
-        ):
-            from_x = int(pending["from_x"])
-            from_y = int(pending["from_y"])
-            to_x = int(pending["to_x"])
-            to_y = int(pending["to_y"])
         self._map_transitions.append(
             {
                 "from_map": from_map,
                 "from_x": from_x,
                 "from_y": from_y,
-                "to_map": map_id,
+                "to_map": to_map,
                 "to_x": to_x,
                 "to_y": to_y,
                 "turn": int(self._turn_counter or 0),
@@ -1934,13 +1930,18 @@ class GymAgent(PokemonAgent):
             }
         )
         self._map_transitions = self._map_transitions[-ROUTE_LOOP_HISTORY:]
+        self._route_crossed = True
         self._durable_memory_dirty = True
 
-    def _transition_recent(self, item: dict[str, Any]) -> bool:
-        tick = item.get("tick")
-        if not isinstance(tick, int):
-            return True
-        return (self._route_tick - tick) < ROUTE_LOOP_IDLE_TURNS
+    def _record_settled_transition(self, map_id: int, x: int, y: int) -> None:
+        prev = self._last_settled_pose
+        self._last_settled_pose = (map_id, x, y)
+        self._pending_warp_transition = None
+        if prev is None or prev[0] == map_id:
+            return
+        # Warp crossings are recorded when they settle. This catches outdoor
+        # connections and any other map change the warp recorder did not see.
+        self._append_map_transition(prev[0], prev[1], prev[2], map_id, x, y)
 
     def _segment_clean(self, segment: list[dict[str, Any]]) -> bool:
         if not segment:
@@ -1970,15 +1971,18 @@ class GymAgent(PokemonAgent):
             trips = min(len(forward), len(back))
             if trips < ROUTE_LOOP_PINGPONG_TRIPS:
                 continue
-            if not self._segment_clean(items) or not self._transition_recent(items[-1]):
+            if not self._segment_clean(items):
                 continue
-            via = (
-                f"({forward[-1]['from_x']},{forward[-1]['from_y']})/"
-                f"({back[-1]['from_x']},{back[-1]['from_y']})"
-            )
+            forward_tiles = {(item["from_x"], item["from_y"]) for item in forward}
+            back_tiles = {(item["from_x"], item["from_y"]) for item in back}
+            via = ""
+            if len(forward_tiles) == 1 and len(back_tiles) == 1:
+                fx, fy = next(iter(forward_tiles))
+                bx, by = next(iter(back_tiles))
+                via = f" via ({fx},{fy})/({bx},{by})"
             span = self._turn_span(items)
             line = (
-                f"{ROUTE_LOOP_PREFIX} visited maps {lo}<->{hi} via {via} "
+                f"{ROUTE_LOOP_PREFIX} visited maps {lo}<->{hi}{via} "
                 f"{trips} times in last {span} turns; no new tiles or exits "
                 f"found during it."
             )
@@ -2009,9 +2013,7 @@ class GymAgent(PokemonAgent):
                     for index, item in enumerate(tail)
                 ):
                     continue
-                if not self._segment_clean(tail) or not self._transition_recent(
-                    tail[-1]
-                ):
+                if not self._segment_clean(tail):
                     continue
                 maps: list[int] = [pattern[0][0]]
                 for _src, dst in pattern:
@@ -2035,12 +2037,20 @@ class GymAgent(PokemonAgent):
                 }
         return None
 
-    def _detect_route_loop(self) -> dict[str, Any] | None:
+    def _detect_route_loop(self, map_id: int | None = None) -> dict[str, Any] | None:
         window = self._map_transitions[-ROUTE_LOOP_WINDOW:]
         pingpong = self._detect_pingpong(window)
-        if pingpong is not None:
-            return pingpong
-        return self._detect_cycle(window)
+        cycle = self._detect_cycle(window)
+        chosen: dict[str, Any] | None = None
+        for candidate in (pingpong, cycle):
+            if candidate is None:
+                continue
+            maps = candidate.get("maps") or []
+            if isinstance(map_id, int) and map_id not in maps:
+                continue
+            if chosen is None or len(maps) > len(chosen.get("maps") or []):
+                chosen = candidate
+        return chosen
 
     def _sync_route_loop(
         self, status: dict[str, Any], x: Any, y: Any
@@ -2056,13 +2066,14 @@ class GymAgent(PokemonAgent):
             return note
         self._route_tick += 1
         self._record_settled_transition(map_id, x, y)
-        detected = self._detect_route_loop()
-        if detected is not None and map_id not in (detected.get("maps") or []):
-            detected = None
-        if detected is not None:
-            self._route_loop_note = detected
-            self._durable_memory_dirty = True
-            return detected
+        crossed = self._route_crossed
+        self._route_crossed = False
+        if crossed:
+            detected = self._detect_route_loop(map_id)
+            if detected is not None:
+                self._route_loop_note = detected
+                self._durable_memory_dirty = True
+                return detected
         if note is None:
             return None
         maps = note.get("maps") or []
@@ -2810,14 +2821,16 @@ class GymAgent(PokemonAgent):
             "y": dst_y,
             "name": dst_name,
         }
-        self._pending_warp_transition = {
-            "from_map": src_map,
-            "from_x": int(src_tile[0]),
-            "from_y": int(src_tile[1]),
-            "to_map": dst_map,
-            "to_x": int(dst_x),
-            "to_y": int(dst_y),
-        }
+        self._append_map_transition(
+            src_map,
+            int(src_tile[0]),
+            int(src_tile[1]),
+            dst_map,
+            int(dst_x),
+            int(dst_y),
+        )
+        self._last_settled_pose = (dst_map, int(dst_x), int(dst_y))
+        self._pending_warp_transition = None
         self._remember_tile(src_map, src_tile[0], src_tile[1])
         self._durable_memory_dirty = True
 

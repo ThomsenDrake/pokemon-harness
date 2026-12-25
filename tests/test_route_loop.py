@@ -212,13 +212,17 @@ def test_idle_settled_turns_expire_the_line() -> None:
     agent = make_agent()
     text = _pingpong(agent, ROUTE_LOOP_PINGPONG_TRIPS)
     assert _route_line(text) is not None
-    last = text
-    for _ in range(ROUTE_LOOP_IDLE_TURNS * 2):
-        last = _observe(agent, MAP_A, TILE_A[0], TILE_A[1])
-        if _route_line(last) is None:
-            break
+    for i in range(ROUTE_LOOP_IDLE_TURNS - 1):
+        held = _observe(agent, MAP_A, TILE_A[0], TILE_A[1])
+        assert _route_line(held) is not None, i
+        assert agent._route_loop_note is not None
+        assert agent._route_loop_note["idle"] == i + 1
+    last = _observe(agent, MAP_A, TILE_A[0], TILE_A[1])
     assert _route_line(last) is None
     assert agent._route_loop_note is None
+    # Old crossings must not revive the line without a new cycle crossing.
+    revived = _observe(agent, MAP_A, TILE_A[0], TILE_A[1])
+    assert _route_line(revived) is None
 
 
 def test_replay_production_like_bounce_and_commute() -> None:
@@ -251,13 +255,17 @@ def test_replay_production_like_bounce_and_commute() -> None:
     ]
     text = _observe(commute, path[0][0], path[0][1][0], path[0][1][1])
     fired_at = None
+    mid_cycle_missing = 0
     for lap in range(60):
         for map_id, tile in path[1:]:
             text = _cross(commute, map_id, tile)
-        if fired_at is None and _route_line(text) is not None:
-            fired_at = lap + 1
+            if fired_at is None and _route_line(text) is not None:
+                fired_at = lap + 1
+            elif fired_at is not None and _route_line(text) is None:
+                mid_cycle_missing += 1
     assert fired_at is not None
     assert fired_at <= 3
+    assert mid_cycle_missing == 0
     line = _route_line(text)
     assert line is not None
     assert "no new tiles or exits found during it." in line
@@ -338,6 +346,70 @@ def test_route_loop_round_trips_and_old_file_loads(monkeypatch, tmp_path: Path) 
     assert old._route_loop_note is None
     text = _observe(old, MAP_A, TILE_A[0], TILE_A[1])
     assert _route_line(text) is None
+
+
+def _seed_known_warp(
+    agent, src_map: int, src_tile: tuple[int, int], dst_map: int, dst_tile: tuple[int, int]
+) -> None:
+    agent._warps[f"{src_map},{src_tile[0]},{src_tile[1]}"] = {
+        "map_id": dst_map,
+        "x": dst_tile[0],
+        "y": dst_tile[1],
+        "name": f"map {dst_map}",
+    }
+    agent._tiles.setdefault(src_map, set()).add(src_tile)
+    agent._tiles.setdefault(dst_map, set()).add(dst_tile)
+    agent._world.setdefault(
+        src_map, {"name": f"map {src_map}", "first_turn": 1, "visits": 1, "connections": {}}
+    )
+    agent._world.setdefault(
+        dst_map, {"name": f"map {dst_map}", "first_turn": 1, "visits": 1, "connections": {}}
+    )
+
+
+def _settle_warp(
+    agent, src_map: int, src_tile: tuple[int, int], dst_map: int, dst_tile: tuple[int, int]
+) -> None:
+    _seed_known_warp(agent, src_map, src_tile, dst_map, dst_tile)
+    src_status = {"map_id": src_map, "exits": [{"x": src_tile[0], "y": src_tile[1]}]}
+    with patch.object(agent, "_status", return_value={"map_id": dst_map}), patch.object(
+        agent, "_wait_warp_settle", return_value=(dst_map, dst_tile[0], dst_tile[1], f"map {dst_map}")
+    ), patch.object(agent, "_source_warp_tile", return_value=src_tile):
+        agent._record_taken_warp(src_status, src_tile, None)
+
+
+def test_batched_press_round_trip_records_both_crossings() -> None:
+    agent = make_agent()
+    _observe(agent, MAP_A, TILE_A[0], TILE_A[1])
+    text = ""
+    for _ in range(ROUTE_LOOP_PINGPONG_TRIPS):
+        _settle_warp(agent, MAP_A, TILE_A, MAP_B, TILE_B)
+        _settle_warp(agent, MAP_B, TILE_B, MAP_A, TILE_A)
+        # One press batch can leave the player on the original map.
+        text = _observe(agent, MAP_A, TILE_A[0], TILE_A[1])
+    assert len(agent._map_transitions) >= ROUTE_LOOP_PINGPONG_TRIPS * 2
+    line = _route_line(text)
+    assert line is not None
+    assert f"{MAP_A}<->{MAP_B}" in line
+
+
+def test_mixed_stairs_do_not_attribute_the_combined_count_to_one_exit() -> None:
+    agent = make_agent()
+    stair_a = ((16, 11), (25, 9))
+    stair_b = ((5, 5), (7, 7))
+    _observe(agent, MAP_A, stair_a[0][0], stair_a[0][1])
+    text = ""
+    for src, dst in (stair_a, stair_a, stair_b, stair_b):
+        _settle_warp(agent, MAP_A, src, MAP_B, dst)
+        text = _observe(agent, MAP_B, dst[0], dst[1])
+        _settle_warp(agent, MAP_B, dst, MAP_A, src)
+        text = _observe(agent, MAP_A, src[0], src[1])
+    line = _route_line(text)
+    assert line is not None
+    assert f"{MAP_A}<->{MAP_B}" in line
+    assert "via" not in line
+    assert "(16,11)/(25,9)" not in line
+    assert "(5,5)/(7,7)" not in line
 
 
 def test_clear_durable_fields_drops_route_loop() -> None:
