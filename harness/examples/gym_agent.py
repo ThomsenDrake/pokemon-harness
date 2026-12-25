@@ -642,12 +642,16 @@ def _format_moves(moves: list[Any]) -> str:
 
 def _format_bag_line(status: dict[str, Any]) -> str | None:
     """Full bag with quantities; key items marked. None when bag is unlabeled."""
+    pc_count = status.get("pc_item_count")
+    pc_suffix = f"PC items: {pc_count}" if isinstance(pc_count, int) else None
+    if status.get("bag_readable") is False:
+        return pc_suffix
     bag = status.get("bag")
     if not isinstance(bag, list):
         key_items = status.get("key_items") or []
         if key_items:
             return "KEY ITEMS: " + ", ".join(str(name) for name in key_items)
-        return None
+        return pc_suffix
     parts: list[str] = []
     for item in bag:
         if not isinstance(item, dict):
@@ -660,9 +664,8 @@ def _format_bag_line(status: dict[str, Any]) -> str | None:
         else:
             parts.append(f"{name} x{qty}")
     line = "BAG: " + (", ".join(parts) if parts else "empty")
-    pc_count = status.get("pc_item_count")
-    if isinstance(pc_count, int):
-        line += f" | PC items: {pc_count}"
+    if pc_suffix:
+        line += f" | {pc_suffix}"
     return line
 
 

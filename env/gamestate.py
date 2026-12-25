@@ -283,6 +283,14 @@ def _item_display_name(item_id: int) -> str:
     return ITEM_NAMES.get(item_id) or KEY_ITEM_NAMES.get(item_id) or f"#{item_id:02X}"
 
 
+def bag_labels_present(symbols: SymbolMap) -> bool:
+    """True when both Gen 1 bag labels exist, so an empty list means an empty bag."""
+    return (
+        symbols.address("wNumBagItems") is not None
+        and symbols.address("wBagItems") is not None
+    )
+
+
 def read_bag_items(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, Any]]:
     """Decode wNumBagItems / wBagItems into id, quantity, and a display name.
 
@@ -494,6 +502,13 @@ def read_game_status(
     else:
         out["play_time"] = None
 
+    # Bag labels are independent of wEventFlags. A missing story label must
+    # not hide Potions or other items the player is actually carrying.
+    readable = bag_labels_present(symbols)
+    bag = read_bag_items(symbols, read_byte) if readable else []
+    out["bag_readable"] = readable
+    out["bag"] = bag
+    out["key_items"] = [item["name"] for item in bag if item["key_item"]]
     story = read_story_progress(symbols, read_byte)
     if story is not None:
         out["story"] = {
@@ -502,12 +517,8 @@ def read_game_status(
             "got_pokedex": story["got_pokedex"],
             "gyms_beaten": story["gyms_beaten"],
         }
-        out["key_items"] = story["key_items"]
-        out["bag"] = story["bag"]
     else:
         out["story"] = None
-        out["key_items"] = []
-        out["bag"] = []
     pc_count = read_pc_item_count(symbols, read_byte)
     if pc_count is not None:
         out["pc_item_count"] = pc_count
@@ -533,6 +544,7 @@ def read_game_status(
         out["story"] = None
         out["key_items"] = []
         out["bag"] = []
+        out["bag_readable"] = False
         out.pop("pc_item_count", None)
     return out
 

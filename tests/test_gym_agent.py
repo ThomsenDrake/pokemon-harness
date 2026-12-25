@@ -1850,3 +1850,33 @@ def test_observation_lists_only_occupied_move_slots_with_max_pp() -> None:
     assert "slot 4:" not in text
     assert "moves: slot 1: Tackle 30/35 PP, slot 2: Tail Whip 0/30 PP" in text
 
+
+def test_observation_empty_bag_differs_from_unreadable_bag() -> None:
+    agent = make_agent()
+    empty = {
+        "map_id": 1,
+        "map_name": "Viridian City",
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "bag": [],
+        "bag_readable": True,
+    }
+    missing = {
+        "map_id": 1,
+        "map_name": "Viridian City",
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "bag": [],
+        "bag_readable": False,
+        "pc_item_count": 2,
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 29, "y": 19}}):
+        empty_text = agent._observation_text(empty)
+        missing_text = agent._observation_text(missing)
+    assert "BAG: empty" in empty_text
+    assert "BAG: empty" not in missing_text
+    assert "BAG:" not in missing_text
+    assert "PC items: 2" in missing_text
+

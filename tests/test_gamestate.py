@@ -270,6 +270,7 @@ def test_event_flags_and_bag_decode_from_recorded_ram() -> None:
         "gyms_beaten": [],
     }
     assert status["key_items"] == ["Oak's Parcel"]
+    assert status["bag_readable"] is True
     assert status["bag"] == [
         {"id": 0x14, "quantity": 3, "name": "Potion", "key_item": False},
         {"id": 0x46, "quantity": 1, "name": "Oak's Parcel", "key_item": True},
@@ -534,3 +535,39 @@ def test_pc_item_count_from_box_label() -> None:
     symbols = SymbolMap(labels=labels)
     status = read_game_status(symbols, lambda address: memory.get(address, 0))
     assert status["pc_item_count"] == 4
+
+
+def test_empty_bag_is_readable_when_labels_exist() -> None:
+    memory = _build_memory()
+    memory[0xD31D] = 0
+    memory[0xD31E] = 0xFF
+    symbols = SymbolMap(labels=dict(_STORY_LABELS))
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["bag_readable"] is True
+    assert status["bag"] == []
+
+
+def test_bag_decodes_without_event_flags_label() -> None:
+    """Missing wEventFlags must not hide a readable bag."""
+    memory = _build_memory()
+    memory[0xD31D] = 1
+    memory[0xD31E] = 0x14  # POTION
+    memory[0xD31F] = 3
+    memory[0xD320] = 0xFF
+    labels = dict(_STORY_LABELS)
+    del labels["wEventFlags"]
+    symbols = SymbolMap(labels=labels)
+    status = read_game_status(symbols, lambda address: memory.get(address, 0))
+    assert status["story"] is None
+    assert status["bag_readable"] is True
+    assert status["bag"] == [
+        {"id": 0x14, "quantity": 3, "name": "Potion", "key_item": False},
+    ]
+
+
+def test_missing_bag_labels_are_not_an_empty_bag() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+    status = read_game_status(symbols, lambda address: _build_memory().get(address, 0))
+    assert status["game_started"] is True
+    assert status["bag_readable"] is False
+    assert status["bag"] == []
