@@ -849,6 +849,11 @@ class GymAgent(PokemonAgent):
                 data.get("circuit_breaker")
             )
             self._migrate_legacy_breaker_notes()
+            # Loop streak, recent tiles, and last tool are process-local. A
+            # rewind must not reuse the discarded branch to re-fire the breaker.
+            self._recent_positions = []
+            self._loop_streak = 0
+            self._last_tool = None
             self._recent_events = self._parse_recent_events(data.get("recent_events"))
             self._wild_battles = self._parse_wild_battles(data.get("wild_battles"))
             self._event_prev = None
@@ -980,6 +985,8 @@ class GymAgent(PokemonAgent):
             self._pending_goto = None
             self._circuit_breaker_note = None
             self._last_tool = None
+            self._recent_positions = []
+            self._loop_streak = 0
             self._recent_events = []
             self._wild_battles = {"won": 0, "fled": 0}
             self._event_prev = None
@@ -2213,6 +2220,10 @@ class GymAgent(PokemonAgent):
         # A multi-step move can cross the pending tile and stop past it.
         # Reconcile on every settled visit, not only the final observation.
         self._sync_pending_goto(status, x, y)
+        if self._circuit_breaker_note is not None:
+            # A goto/press route can leave the stall neighborhood and return
+            # in one tool call. Expire from the settled intermediate tile.
+            self._sync_circuit_breaker(status, x, y, count_idle=False)
         self._remember_tile(map_id, x, y)
 
     def _remember_tile(self, map_id: int, x: int, y: int) -> None:
@@ -3840,11 +3851,13 @@ class GymAgent(PokemonAgent):
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         result = self._dispatch_tool(name, args)
-        self._last_tool = {
-            "name": name,
-            "args": dict(args) if isinstance(args, dict) else {},
-            "result": result,
-        }
+        if name != "note":
+            # Scratchpad writes are not the stall action.
+            self._last_tool = {
+                "name": name,
+                "args": dict(args) if isinstance(args, dict) else {},
+                "result": result,
+            }
         self._sync_breaker_after_action(result)
         return result
 
@@ -4635,6 +4648,11 @@ class GymAgent(PokemonAgent):
             raw_x, raw_y = args.get("x"), args.get("y")
             if isinstance(raw_x, int) and isinstance(raw_y, int):
                 tx, ty = raw_x, raw_y
+        if name == "note":
+            return "repeated overworld actions", None, None
+        if result.get("moved") is True or result.get("arrived") is True:
+            # A successful step is not the stall. Keep the target if this was goto.
+            return "repeated overworld actions", tx, ty
         return (summary or name or "repeated overworld actions"), tx, ty
 
     def _sync_circuit_breaker(
@@ -4706,7 +4724,7 @@ class GymAgent(PokemonAgent):
             line += f" target ({breaker['tx']},{breaker['ty']})"
         action = breaker.get("action") or "repeated overworld actions"
         count = int(breaker.get("count") or 1)
-        return f"{line} | action: {action} | failed {count}x"
+        return f"{line} | action: {action} | count: {count}"
 
     def _sync_breaker_after_action(self, result: dict[str, Any]) -> None:
         if self._circuit_breaker_note is None:
@@ -4739,6 +4757,9 @@ class GymAgent(PokemonAgent):
                 existing, status.get("map_id"), status.get("map_name")
             )
             and self._breaker_in_neighborhood(existing, x, y)
+            and existing.get("action") == action
+            and existing.get("tx") == tx
+            and existing.get("ty") == ty
         ):
             count = int(existing.get("count") or 0) + streak
         record = {

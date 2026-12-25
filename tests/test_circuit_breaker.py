@@ -140,7 +140,7 @@ def test_breaker_still_fires_on_an_overworld_loop() -> None:
     text = _observe(agent, overworld)
     line = _breaker_line(text)
     assert f"map {MAP_ID} (2,2)" in line
-    assert "failed " in line
+    assert "count:" in line
     assert "physically move" not in text
     assert "forbidden" not in line
     assert agent._loop_streak == 1
@@ -573,3 +573,55 @@ def test_clear_durable_fields_drops_breaker() -> None:
     agent._clear_durable_fields()
     assert agent._circuit_breaker_note is None
     assert agent._last_tool is None
+
+
+def test_note_is_not_recorded_as_the_stall_action() -> None:
+    agent = make_agent()
+    walls = {(3, 4), (5, 4), (4, 3), (4, 5)}
+    game = GridGame(8, 8, start=(2, 2), blocked=walls)
+    with patch.object(agent, "state", side_effect=game.state), patch.object(
+        agent, "press", side_effect=game.press
+    ), patch.object(agent, "sequence", side_effect=game.sequence):
+        agent._execute_tool("goto", {"x": 4, "y": 4})
+        agent._execute_tool("note", {"text": "remember the north exit"})
+    _fire(agent, game.state())
+    note = agent._circuit_breaker_note
+    assert note is not None
+    assert "note" not in note["action"]
+    assert "remember the north exit" not in note["action"]
+    assert "goto" in note["action"]
+    text = _observe(agent, game.state())
+    assert "remember the north exit" not in _breaker_line(text)
+    assert "failed " not in _breaker_line(text)
+
+
+def test_detour_that_leaves_the_neighborhood_clears_the_note() -> None:
+    agent = make_agent()
+    game = GridGame(8, 8, start=(2, 2))
+    _fire(agent, game.state())
+    game.x, game.y = 5, 2  # Manhattan distance 3, outside the stall radius
+    with patch.object(agent, "state", return_value=game.state()):
+        agent._record_tile_visit(game.state()["status"])
+    assert agent._circuit_breaker_note is None
+    game.x, game.y = 2, 3  # back inside the old radius
+    assert CIRCUIT_BREAKER_PREFIX not in _observe(agent, game.state())
+
+
+def test_checkpoint_restore_resets_loop_transients() -> None:
+    agent = make_agent()
+    game = GridGame(5, 5, start=(2, 2))
+    snapshot = agent.serialize_history()
+    agent._loop_streak = 9
+    agent._recent_positions = [(MAP_ID, 2, 2)] * 8
+    agent._last_tool = {"name": "move", "args": {"direction": "UP"}, "result": {"moved": False}}
+    agent.restore_history(snapshot)
+    assert agent._loop_streak == 0
+    assert agent._recent_positions == []
+    assert agent._last_tool is None
+    text = _observe(agent, game.state())
+    # One restored observation cannot inherit the discarded streak and fire.
+    assert agent._loop_streak < 10
+    assert CIRCUIT_BREAKER_PREFIX not in text
+    with patch.object(agent, "state", return_value=game.state()), patch.object(agent, "emit") as emit:
+        assert agent._circuit_breaker(game.state()["status"]) is False
+    emit.assert_not_called()
