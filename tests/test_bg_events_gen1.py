@@ -24,6 +24,7 @@ PALLET_TOWN = 0
 ROUTE_1 = 12
 ROUTE_21 = 32
 VIRIDIAN_CITY = 1
+CELADON_HOTEL = 140
 
 # pret WRAM / ROM labels used by the synthetic reader tests.
 _LABELS = {
@@ -351,6 +352,8 @@ def test_bills_house_lists_pc_coords() -> None:
 def test_pokecenter_lists_pc_coords() -> None:
     items, _collision = _read_map(VIRIDIAN_POKECENTER, 13, 4)
     assert {"x": 13, "y": 3, "kind": "PC/computer"} in items
+    hotel, _ = _read_map(CELADON_HOTEL, 13, 4)
+    assert (13, 3) not in {(item["x"], item["y"]) for item in hotel}
     agent = make_agent()
     status = {
         "map_id": VIRIDIAN_POKECENTER,
@@ -424,6 +427,34 @@ def test_hidden_items_are_not_listed() -> None:
     not ROM_PATH.exists() or not SYM_PATH.exists(),
     reason="roms/pokered.gbc is generated locally",
 )
+def test_goto_pokecenter_pc_from_the_west_routes_south() -> None:
+    items, collision = _read_map(VIRIDIAN_POKECENTER, 12, 3)
+    assert {"x": 13, "y": 3, "kind": "PC/computer"} in items
+    assert collision is not None
+    blocked = {tuple(tile) for tile in collision["impassable"]}
+    game = GridGame(
+        collision["width"], collision["height"], start=(12, 3), blocked=blocked
+    )
+    game.facing = 0x0C
+    original_state = game.state
+
+    def state() -> dict[str, Any]:
+        payload = original_state()
+        payload["status"]["bg_objects"] = items
+        return payload
+
+    game.state = state  # type: ignore[method-assign]
+    result = _run_goto(make_agent(), game, 13, 3)
+    assert result.get("arrived_adjacent") is True
+    assert result.get("facing_target") is True
+    assert (game.x, game.y) == (13, 4)
+    assert _facing_name(game) == "UP"
+
+
+@pytest.mark.skipif(
+    not ROM_PATH.exists() or not SYM_PATH.exists(),
+    reason="roms/pokered.gbc is generated locally",
+)
 def test_goto_bills_house_pc_on_rom_collision() -> None:
     items, collision = _read_map(BILLS_HOUSE, 1, 6)
     assert {"x": 1, "y": 4, "kind": "PC/computer"} in items
@@ -433,6 +464,14 @@ def test_goto_bills_house_pc_on_rom_collision() -> None:
         collision["width"], collision["height"], start=(1, 6), blocked=blocked
     )
     game.facing = 0x00
+    original_state = game.state
+
+    def state() -> dict[str, Any]:
+        payload = original_state()
+        payload["status"]["bg_objects"] = items
+        return payload
+
+    game.state = state  # type: ignore[method-assign]
     result = _run_goto(make_agent(), game, 1, 4)
     assert result.get("arrived_adjacent") is True
     assert result.get("facing_target") is True

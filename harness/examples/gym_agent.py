@@ -3200,6 +3200,18 @@ class GymAgent(PokemonAgent):
         self._update_pending_goto(before_map, tx, ty, ax, ay, result)
         return result
 
+    @staticmethod
+    def _bg_pc_tile(status: dict[str, Any], tx: int, ty: int) -> bool:
+        raw = status.get("bg_objects")
+        if not isinstance(raw, list):
+            return False
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            if item.get("x") == tx and item.get("y") == ty and item.get("kind") == "PC/computer":
+                return True
+        return False
+
     def _solid_goto_tile(self, status: dict[str, Any], tx: int, ty: int) -> bool:
         """True when (tx, ty) is a sprite, object, or impassable background tile."""
         occupied = self._occupied_object_tiles(status)
@@ -3237,8 +3249,12 @@ class GymAgent(PokemonAgent):
             extra_points=((tx, ty),),
         )
         candidates: list[tuple[int, int, int, int, int]] = []
+        pc_target = self._bg_pc_tile(status, tx, ty)
         for dx, dy in _DELTA.values():
             nx, ny = tx + dx, ty + dy
+            # PC handlers open only when the player faces up, so stand south.
+            if pc_target and (nx, ny) != (tx, ty + 1):
+                continue
             if (nx, ny) not in reachable or self._solid_goto_tile(status, nx, ny):
                 continue
             # A warp is a legal goto destination, but standing on one to face a

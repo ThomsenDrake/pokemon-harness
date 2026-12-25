@@ -111,6 +111,7 @@ def read_bg_interactables(
         ):
             if (x, y) not in found:
                 found[(x, y)] = kind
+        _drop_undrawn_pcs(symbols, read_byte, rom_byte, bounds, found)
 
     items = [{"x": x, "y": y, "kind": kind} for (x, y), kind in found.items()]
     items.sort(key=lambda item: _sort_key(item, player_x, player_y))
@@ -328,6 +329,63 @@ def _bookshelf_text_ids(
         except Exception:
             continue
     return ids
+
+
+def _drop_undrawn_pcs(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    rom_byte: Callable[[int, int], int],
+    bounds: tuple[int, int] | None,
+    found: dict[tuple[int, int], str],
+) -> None:
+    """Drop PC hidden events whose tile is walkable floor, not a drawn fixture.
+
+    Celadon Hotel keeps a leftover OpenPokemonCenterPC event on ordinary floor.
+    Real PCs sit on an impassable computer tile.
+    """
+    if bounds is None:
+        return
+    grid = _live_tile_ids(symbols, read_byte, rom_byte, bounds)
+    passable = _passable_tile_ids(symbols, read_byte, rom_byte)
+    if grid is None or passable is None:
+        return
+    for (x, y), kind in list(found.items()):
+        if kind != "PC/computer":
+            continue
+        if y >= len(grid) or x >= len(grid[0]):
+            continue
+        if grid[y][x] in passable:
+            del found[(x, y)]
+
+
+def _passable_tile_ids(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    rom_byte: Callable[[int, int], int],
+) -> set[int] | None:
+    coll_ptr_addr = symbols.address("wTilesetCollisionPtr")
+    bank_addr = symbols.address("wTilesetBank")
+    if coll_ptr_addr is None or bank_addr is None:
+        return None
+    try:
+        tileset_bank = int(read_byte(bank_addr))
+        coll_ptr = int(read_byte(coll_ptr_addr)) | (
+            int(read_byte(coll_ptr_addr + 1)) << 8
+        )
+    except Exception:
+        return None
+    tiles: set[int] = set()
+    try:
+        for offset in range(256):
+            address = coll_ptr + offset
+            bank = 0 if address < 0x4000 else tileset_bank
+            value = rom_byte(bank, address)
+            if value == 0xFF:
+                return tiles
+            tiles.add(value)
+    except Exception:
+        return None
+    return None
 
 
 def _live_tile_ids(
