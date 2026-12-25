@@ -48,6 +48,8 @@ EVENT_BEAT_KOGA = 0x259
 EVENT_BEAT_SABRINA = 0x361
 EVENT_BEAT_BLAINE = 0x299
 EVENT_BEAT_VIRIDIAN_GYM_GIOVANNI = 0x51
+EVENT_BEAT_CHAMPION_RIVAL = 2305
+TOGGLE_CERULEAN_GUARD_2 = 9
 
 GYM_BEAT_EVENTS: tuple[tuple[int, str], ...] = (
     (EVENT_BEAT_BROCK, "Brock"),
@@ -534,6 +536,12 @@ def read_game_status(
 
     started = _game_session_started(symbols, read_byte)
     out["game_started"] = started
+    if started is not False:
+        # A failed optional read must not discard the party, map or battle.
+        try:
+            out.update(_objective_flags(symbols, read_byte))
+        except Exception as exc:
+            out["objective_read_error"] = type(exc).__name__
     if started is False:
         # Keep the raw map_id for debugging; hide HUD fields that are not
         # meaningful until a session is actually running.
@@ -550,6 +558,31 @@ def read_game_status(
         out["bag_readable"] = False
         out["objects"] = []
         out.pop("pc_item_count", None)
+    return out
+
+
+def _objective_flags(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
+    """Publish the extra campaign reads together or discard them together."""
+    out: dict[str, Any] = {}
+    # pret/pokered ram/wram.asm. Keep the bitset compact and JSON-safe.
+    # This lets exploration notice even events outside the authored journey.
+    events = symbols.address("wEventFlags")
+    if events is not None:
+        bits = bytes(read_byte(events + i) for i in range(320))
+        out["event_bits"] = bits.rstrip(b"\0").hex()
+        # ChampionsRoom sets this before the Hall of Fame resets League events.
+        if bits[EVENT_BEAT_CHAMPION_RIVAL // 8] & (1 << (EVENT_BEAT_CHAMPION_RIVAL % 8)):
+            out["champion"] = True
+    toggles = symbols.address("wToggleableObjectFlags", "wMissableObjectFlags")
+    if toggles is not None:
+        # TOGGLE_CERULEAN_GUARD_2, set means hidden (toggle_constants.asm).
+        out["cerulean_guard_gone"] = event_flag_set(read_byte, toggles, TOGGLE_CERULEAN_GUARD_2)
+    flags1 = symbols.address("wStatusFlags1")
+    if flags1 is not None:
+        out["saffron_open"] = bool(read_byte(flags1) & (1 << 6))
+    towns = symbols.address("wTownVisitedFlag")
+    if towns is not None:
+        out["towns_visited"] = [i for i in range(11) if event_flag_set(read_byte, towns, i)]
     return out
 
 

@@ -215,7 +215,7 @@ def test_observation_lists_visible_objects_without_identities() -> None:
     assert "- object at (12,6), stationary" in text
     lowered = text.lower()
     for banned in ("fossil", "item ball", "trainer", "npc", "boulder"):
-        assert banned not in lowered.split("visible objects:", 1)[1].split("goal:", 1)[0]
+        assert banned not in lowered.split("visible objects:", 1)[1].split("campaign:", 1)[0]
 
 
 def test_observation_omits_section_when_no_objects() -> None:
