@@ -67,6 +67,7 @@ class FakeGen1BattleMenu:
         wipe_on_use: bool = False,
         leftover_move_cursor: bool = False,
         next_prompt_after_use: str | None = None,
+        anim_stuck: bool = False,
     ) -> None:
         self.ram: dict[int, int] = {}
         self.moves = list(moves) + [0, 0]
@@ -95,6 +96,8 @@ class FakeGen1BattleMenu:
         self.party_confirms = 0
         self.learn_confirms = 0
         self.safari_throws = 0
+        self.yes_no_choice: int | None = None
+        self.anim_stuck = anim_stuck
         self.text_box_id = TEXT_BOX_BATTLE_MENU
         self._linger_menu = 0
         self.struggle_menu_return_polls = struggle_menu_return_polls
@@ -126,6 +129,14 @@ class FakeGen1BattleMenu:
         elif start == "safari":
             self.my_loaded = False
             self._open_safari_menu()
+        elif start == "resolving":
+            self.phase = "anim"
+            self.anim_stuck = True
+            self.text_box_id = TEXT_BOX_MESSAGE
+            self.ram[W_TOP_MENU_ITEM_Y] = 0
+            self.ram[W_TOP_MENU_ITEM_X] = 0
+            self.ram[W_CURRENT_MENU_ITEM] = 0
+            self.ram[W_MAX_MENU_ITEM] = 0
         else:
             self._open_action_menu(cursor=0, column="left")
         if leftover_move_cursor and start not in {"moves_unloaded", "intro", "intro_stuck", "text"}:
@@ -183,13 +194,29 @@ class FakeGen1BattleMenu:
         self.ram[W_CURRENT_MENU_ITEM] = 0
         self.ram[W_MAX_MENU_ITEM] = 2
 
-    def _open_yes_no(self) -> None:
+    def _open_yes_no(
+        self,
+        *,
+        top_y: int = 0x08,
+        top_x: int = 0x01,
+        fainted: bool = False,
+    ) -> None:
         self.phase = "yes_no"
         self.text_box_id = TEXT_BOX_TWO_OPTION
-        self.ram[W_TOP_MENU_ITEM_Y] = 0x08
-        self.ram[W_TOP_MENU_ITEM_X] = 0x01
+        if fainted:
+            self.my_hp = 0
+        self.ram[W_TOP_MENU_ITEM_Y] = top_y
+        self.ram[W_TOP_MENU_ITEM_X] = top_x
         self.ram[W_CURRENT_MENU_ITEM] = 0
         self.ram[W_MAX_MENU_ITEM] = 1
+
+    def _close_yes_no(self) -> None:
+        self.phase = "text"
+        self.text_box_id = TEXT_BOX_MESSAGE
+        self.ram[W_TOP_MENU_ITEM_Y] = 0
+        self.ram[W_TOP_MENU_ITEM_X] = 0
+        self.ram[W_CURRENT_MENU_ITEM] = 0
+        self.ram[W_MAX_MENU_ITEM] = 0
 
     def _open_safari_menu(self) -> None:
         # pret Safari DisplayBattleMenu: Y=$0e, left X=1, BALL is cursor 0.
@@ -271,15 +298,22 @@ class FakeGen1BattleMenu:
             "max_menu_item": self.ram.get(W_MAX_MENU_ITEM, 0),
             "top_menu_x": self.ram.get(W_TOP_MENU_ITEM_X, 0),
             "top_menu_y": self.ram.get(W_TOP_MENU_ITEM_Y, 0),
+            # pret DisplayTwoOptionMenu watches A|B while HandleMenuInput waits.
+            "menu_watched_keys": 0x03 if self.phase == "yes_no" else 0,
             "player_move_list_index": self.ram.get(W_PLAYER_MOVE_LIST_INDEX, 0),
             "player_selected_move": self.ram.get(W_PLAYER_SELECTED_MOVE, 0),
             "player_move_num": self.ram.get(W_PLAYER_MOVE_NUM, 0),
             "move_menu_type": self.ram.get(W_MOVE_MENU_TYPE, 0),
             "num_moves_minus_one": self.ram.get(W_NUM_MOVES_MINUS_ONE, 0),
             "in_battle": self.ram.get(W_IS_IN_BATTLE, 0),
-            "font_loaded": 1 if self.ram.get(W_IS_IN_BATTLE, 0) else 0,
+            "font_loaded": 0 if self.anim_stuck else (1 if self.ram.get(W_IS_IN_BATTLE, 0) else 0),
             # pret battle start writes hWY=0 and leaves the window up until the fight ends.
-            "window_y": WINDOW_BATTLE_Y if self.ram.get(W_IS_IN_BATTLE, 0) else 0x90,
+            # A stuck attack animation in these tests uses the cleared-menu resolving snapshot.
+            "window_y": (
+                0x90
+                if self.anim_stuck
+                else (WINDOW_BATTLE_Y if self.ram.get(W_IS_IN_BATTLE, 0) else 0x90)
+            ),
             "text_state": (
                 TEXT_BOX_MESSAGE
                 if self._stale_menu > 0 and self.text_during_stale
@@ -351,7 +385,21 @@ class FakeGen1BattleMenu:
                 # Live Safari menu: A on BALL throws. A failed catch reopens it.
                 self.safari_throws += 1
             return
-        if self.phase in {"party", "item", "yes_no", "learn_move"}:
+        if self.phase == "yes_no":
+            if button == "UP":
+                self.ram[W_CURRENT_MENU_ITEM] = 0
+            elif button == "DOWN":
+                self.ram[W_CURRENT_MENU_ITEM] = 1
+            elif button == "A":
+                self.yes_no_choice = self.ram[W_CURRENT_MENU_ITEM]
+                self._close_yes_no()
+            elif button == "B":
+                # pret DisplayTwoOptionMenu: B chooses the second item.
+                self.yes_no_choice = 1
+                self.ram[W_CURRENT_MENU_ITEM] = 1
+                self._close_yes_no()
+            return
+        if self.phase in {"party", "item", "learn_move"}:
             if button == "A":
                 if self.phase == "party":
                     self.party_confirms += 1
@@ -374,6 +422,8 @@ class FakeGen1BattleMenu:
             self.text_box_id = TEXT_BOX_MESSAGE
             return
         if self.phase in {"anim", "struggle_anim", "wipe"} and button == "A":
+            if self.anim_stuck:
+                return
             if self.phase == "wipe" or self.wipe_on_use:
                 self.my_hp = 0
                 self.phase = "done"
@@ -388,6 +438,12 @@ class FakeGen1BattleMenu:
                 return
             if self.next_prompt_after_use == "learn_move":
                 self._open_learn_menu()
+                return
+            if self.next_prompt_after_use == "yes_no":
+                self._open_yes_no()
+                return
+            if self.next_prompt_after_use == "use_next_mon":
+                self._open_yes_no(top_y=0x0A, top_x=0x0E, fainted=True)
                 return
             self.phase = "done"
             self.ram[W_IS_IN_BATTLE] = 0
@@ -697,6 +753,7 @@ def _phase_state(
     move_menu_type: int = 0,
     battle: bool = True,
     text_state: int | None = None,
+    menu_watched_keys: int | None = None,
 ) -> dict:
     battle_obj = None
     if battle:
@@ -720,6 +777,11 @@ def _phase_state(
             "window_y": window_y,
             "move_menu_type": move_menu_type,
             **({"text_state": text_state} if text_state is not None else {}),
+            **(
+                {"menu_watched_keys": menu_watched_keys}
+                if menu_watched_keys is not None
+                else {}
+            ),
         },
         "status": {
             "battle": battle_obj,
@@ -810,6 +872,46 @@ def test_battle_phase_detects_intro_menus_and_endings() -> None:
     fainted = {**loaded, "hp": 0}
     assert agent._battle_phase(_phase_state(my=fainted, top_y=1, top_x=0, party_hp=0)) == "faint_switch"
     assert agent._battle_phase(_phase_state(my=loaded, top_y=8, top_x=1, max_item=1)) == "yes_no"
+    fainted_next = {**loaded, "hp": 0}
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=fainted_next,
+                top_y=0x0A,
+                top_x=0x0E,
+                max_item=1,
+                party_hp=0,
+                text_state=TEXT_BOX_TWO_OPTION,
+                menu_watched_keys=0x03,
+            )
+        )
+        == "yes_no"
+    )
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=loaded,
+                top_y=8,
+                top_x=15,
+                max_item=1,
+                text_state=TEXT_BOX_TWO_OPTION,
+                menu_watched_keys=0x03,
+            )
+        )
+        == "yes_no"
+    )
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=loaded,
+                top_y=8,
+                top_x=1,
+                max_item=1,
+                text_state=TEXT_BOX_MESSAGE,
+            )
+        )
+        != "yes_no"
+    )
     assert (
         agent._battle_phase(
             _phase_state(my=loaded, top_y=8, top_x=5, cursor=0, max_item=3)
@@ -1056,3 +1158,136 @@ def test_history_summary_shows_battle_transition() -> None:
         ]
     )
     assert summary == 'battle_move("slot":1) -> in_transition(intro)'
+
+
+def _run_press(agent: GymAgent, game: FakeGen1BattleMenu, buttons: list[str]) -> dict:
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence):
+        return agent._tool_press(buttons)
+
+
+def _run_run_away(agent: GymAgent, game: FakeGen1BattleMenu) -> dict:
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence):
+        return agent._tool_run_away()
+
+
+def test_yes_no_box_is_actionable_not_in_transition() -> None:
+    """A live YES/NO prompt must not look like a battle animation stall."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="yes_no")
+    assert agent._battle_phase(game.state()) == "yes_no"
+    with patch.object(agent, "state", side_effect=game.state):
+        observation = agent._observation_text(game.state()["status"])
+    assert "MENU: yes_no" in observation
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "yes_no"
+    assert result.get("phase") == "yes_no"
+    assert result.get("status") != "in_transition"
+    assert "error" not in result
+    assert game.presses == []
+    assert game.yes_no_choice is None
+    assert game.phase == "yes_no"
+    again = _run_battle_move(agent, game, 1)
+    assert again.get("status") == "yes_no"
+    assert game.presses == []
+
+
+def test_use_next_mon_yes_no_after_faint_is_actionable() -> None:
+    """Wild 'Use next POKéMON?' uses pret (Y=10, X=14) while the active mon is fainted."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="yes_no")
+    game._open_yes_no(top_y=0x0A, top_x=0x0E, fainted=True)
+    state = game.state()
+    assert state["pokemon"]["text_state"] == TEXT_BOX_TWO_OPTION
+    assert state["status"]["battle"]["my"]["hp"] == 0
+    assert agent._battle_phase(state) == "yes_no"
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "yes_no"
+    assert game.presses == []
+    assert game.yes_no_choice is None
+
+
+def test_press_can_answer_live_yes_no_box() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="yes_no")
+    moved = _run_press(agent, game, ["DOWN"])
+    assert moved.get("pressed") == ["DOWN"]
+    assert game.state()["pokemon"]["menu_state"] == 1
+    confirmed = _run_press(agent, game, ["A"])
+    assert confirmed.get("pressed") == ["A"]
+    assert confirmed.get("in_battle") is True
+    assert game.yes_no_choice == 1
+    assert game.phase != "yes_no"
+
+    game_b = FakeGen1BattleMenu(start="yes_no")
+    cancelled = _run_press(agent, game_b, ["B"])
+    assert cancelled.get("pressed") == ["B"]
+    assert game_b.yes_no_choice == 1
+    assert game_b.phase != "yes_no"
+
+
+def test_battle_move_stops_at_yes_no_without_answering() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", next_prompt_after_use="yes_no")
+    result = _run_battle_move(agent, game, 1)
+    assert game.pp[0] == 34
+    assert "error" not in result
+    assert game.phase == "yes_no"
+    assert game.yes_no_choice is None
+    follow = _run_battle_move(agent, game, 1)
+    assert follow.get("status") == "yes_no"
+    assert game.yes_no_choice is None
+
+
+def test_post_battle_nickname_yes_no_stays_visible_and_unanswered() -> None:
+    """Catch nickname YES/NO can remain after the battle flag clears."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="yes_no")
+    game._open_yes_no(top_y=0x08, top_x=0x0F)
+    game.ram[W_IS_IN_BATTLE] = 0
+    state = game.state()
+    assert state["status"]["battle"] is None
+    assert agent._two_option_menu_ready(state["pokemon"]) is True
+    with patch.object(agent, "state", side_effect=game.state):
+        text = agent._observation_text(state["status"])
+    assert "MENU: yes_no" in text
+    assert "IN WILD BATTLE" not in text
+    pressed = _run_press(agent, game, ["A"])
+    assert pressed.get("pressed") == ["A"]
+    assert game.yes_no_choice == 0
+
+
+def test_resolving_animation_still_reports_in_transition() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="resolving")
+    assert agent._battle_phase(game.state()) == "resolving"
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "in_transition"
+    assert result.get("phase") == "resolving"
+    assert game.move_confirms == 0
+
+
+def test_run_away_does_not_answer_yes_no() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="yes_no")
+    result = _run_run_away(agent, game)
+    assert result.get("status") == "yes_no"
+    assert game.presses == []
+    assert game.yes_no_choice is None
+
+
+def test_history_summary_shows_yes_no() -> None:
+    agent = make_agent()
+    summary = agent._history_action_summary(
+        [
+            {
+                "tool": "battle_move",
+                "args": {"slot": 1},
+                "result": {"status": "yes_no", "phase": "yes_no"},
+            }
+        ]
+    )
+    assert summary == 'battle_move("slot":1) -> yes_no'
