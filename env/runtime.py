@@ -22,6 +22,7 @@ from env.emulator import (
     png_sha256,
     rom_title,
 )
+from env.bg_events_gen1 import read_bg_interactables
 from env.collision_gen1 import read_collision_gen1
 from env.gamestate import load_move_base_pp_from_rom, read_game_status
 from env.gamestate_gen3 import read_game_status_gen3
@@ -270,6 +271,22 @@ class Session:
                 collision = None
             if collision is not None:
                 status["collision"] = collision
+            try:
+                labels = read_pokemon_labels(
+                    self.symbols, self.emulator.read_memory_byte
+                )
+                player_x = labels.get("x")
+                player_y = labels.get("y")
+                status["bg_objects"] = read_bg_interactables(
+                    self.symbols,
+                    self.emulator.read_memory_byte,
+                    getattr(self.emulator, "read_rom_byte", None),
+                    player_x=player_x if isinstance(player_x, int) else None,
+                    player_y=player_y if isinstance(player_y, int) else None,
+                )
+            except Exception:
+                logger.exception("background interactable read failed run_id=%s", self.run_id)
+                status["bg_objects"] = []
         if self.is_gba:
             position = (status or {}).get("position") or {}
             pokemon = {

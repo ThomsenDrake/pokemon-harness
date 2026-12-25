@@ -277,7 +277,7 @@ How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
 - EXITS lists this map's door/stair/mat tiles and where they lead — walk ONTO an exit \
 tile to use it. Use goto(x,y) to reach any exact tile: exits, pokeballs, NPCs, doors.
-- VISIBLE OBJECTS lists sprites on this map and their tiles.
+- VISIBLE OBJECTS lists sprites and background interactables on this map and their tiles.
 - CONNECTIONS lists neighbouring outdoor maps — walk past the map edge in that \
 direction to cross (goto a tile on that edge, then move once more in that direction).
 - Buildings are entered through their door at the bottom-front.
@@ -1373,16 +1373,16 @@ class GymAgent(PokemonAgent):
     def _format_visible_objects(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> list[str]:
+        lines: list[str] = []
         raw = status.get("objects")
-        if not isinstance(raw, list) or not raw:
-            return []
         objects: list[dict[str, Any]] = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            ox, oy = item.get("x"), item.get("y")
-            if isinstance(ox, int) and isinstance(oy, int):
-                objects.append(item)
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                ox, oy = item.get("x"), item.get("y")
+                if isinstance(ox, int) and isinstance(oy, int):
+                    objects.append(item)
         if isinstance(x, int) and isinstance(y, int):
             objects.sort(
                 key=lambda obj: (
@@ -1393,10 +1393,37 @@ class GymAgent(PokemonAgent):
             )
         else:
             objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
-        lines: list[str] = []
         for obj in objects[:MAX_VISIBLE_OBJECTS]:
             motion = "stationary" if obj.get("stationary") else "moving"
             line = f"- object at ({obj['x']},{obj['y']}), {motion}"
+            direction = adjacent_direction(x, y, int(obj["x"]), int(obj["y"]))
+            if direction:
+                line += f", adjacent {direction}"
+            lines.append(line)
+        raw_bg = status.get("bg_objects")
+        bg_objects: list[dict[str, Any]] = []
+        if isinstance(raw_bg, list):
+            for item in raw_bg:
+                if not isinstance(item, dict):
+                    continue
+                bx, by = item.get("x"), item.get("y")
+                if isinstance(bx, int) and isinstance(by, int):
+                    bg_objects.append(item)
+        if isinstance(x, int) and isinstance(y, int):
+            bg_objects.sort(
+                key=lambda obj: (
+                    abs(int(obj["x"]) - x) + abs(int(obj["y"]) - y),
+                    int(obj["y"]),
+                    int(obj["x"]),
+                )
+            )
+        else:
+            bg_objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
+        for obj in bg_objects[:MAX_VISIBLE_OBJECTS]:
+            kind = obj.get("kind")
+            if kind not in {"sign", "PC/computer", "bookshelf", "interactable"}:
+                kind = "interactable"
+            line = f"- {kind} at ({obj['x']},{obj['y']})"
             direction = adjacent_direction(x, y, int(obj["x"]), int(obj["y"]))
             if direction:
                 line += f", adjacent {direction}"

@@ -2,6 +2,10 @@
 
 ## 2026-12-25
 
+### Added
+- `env/bg_events_gen1.py`, `env/runtime.py`, `env/gamestate.py`, `harness/examples/gym_agent.py` — Gen 1 VISIBLE OBJECTS now lists background interactables derived from the current map: signs from map bg events (`wNumSigns` / object data), tileset interactions from `BookshelfTileIDs`, and visible hidden events keyed by map (PCs/computers, bookcases, other fixtures). Hidden items and coins are omitted. Each line is a generic kind plus tile (`sign`, `PC/computer`, `bookshelf`, or `interactable`) and the same `adjacent DIR` hint sprites use. The list is nearest-first and capped at 8. Fire Red is unchanged.
+- `tests/test_bg_events_gen1.py` — Bill's house and a Pokecenter list the PC at the ROM coords, an outdoor sign is listed, a map with none adds nothing, hidden items stay hidden, and `goto` to a listed PC tile returns `arrived_adjacent` / `facing_target`.
+
 ### Fixed
 - `harness/examples/gym_agent.py` — FAILED GOTOS entries are re-checked against the current `goto` planner when the observation is built. A record whose target is now reachable, including a solid object/sprite/impassable tile with a reachable adjacent approach, is dropped from the observation and from persisted memory. Entries that still have no path stay. `arrived_adjacent` / `facing_target` still clear the matching record and do not record a failure. Old memory files with the same `failed_gotos` tuples still load.
 - `harness/examples/gym_agent.py` — `goto` to a non-walkable object, sprite, or impassable background tile now paths to the nearest reachable adjacent tile and faces the target instead of returning `no_path`. The result tells the model it arrived adjacent and should press A; A is not pressed automatically. If no adjacent tile is reachable, `goto` still returns `no_path`. Facing uses a turn-length press so a ledge takeoff does not hop, and approach tiles skip warps unless the player is already standing on one. The `goto` tool description notes this in one line.
