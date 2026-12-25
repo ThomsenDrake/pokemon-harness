@@ -166,10 +166,16 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   dialogue (`tests/test_gym_agent.py`) but not yet confirmed on a live Oak's-lab run.
 - `GymAgent._world` (structured world memory), stood-on tiles (`_tiles`), failed
   goto records (`_failed_gotos`), the last interrupted goto (`_pending_goto`),
-  the scoped circuit-breaker observation (`_circuit_breaker_note`), recent
-  factual events (`_recent_events`, `_wild_battles`), and the `note()`
-  scratchpad ride in `serialize_history()`; anything you add there must be
-  added to `restore_history()` too or it silently won't rewind with checkpoints.
+  the scoped circuit-breaker observation (`_circuit_breaker_note`), the rolling
+  map-transition history (`_map_transitions`) and latched `ROUTE LOOP` fact
+  (`_route_loop_note`), recent factual events (`_recent_events`, `_wild_battles`),
+  and the `note()` scratchpad ride in `serialize_history()`; anything you add
+  there must be added to `restore_history()` too or it silently won't rewind
+  with checkpoints. The route-loop line is a fact about repeated map crossings
+  with no new tile, warp, or map; it clears on that discovery, when the player
+  leaves the cycle maps, or after a bounded stretch of settled overworld turns
+  without another cycle crossing. Battle, dialogue, menus, cutscenes, and warps
+  hold it rather than counting as idle.
   The breaker line is a fact (map, tile, action, failure count), not advice.
   It stays while the player is still in that map neighborhood and the hover
   loop is active; it clears on map change, leaving that neighborhood, or after

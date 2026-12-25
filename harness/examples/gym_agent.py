@@ -104,6 +104,18 @@ CIRCUIT_BREAKER_NEIGHBORHOOD = 2
 # loop. Longer than the 8-position loop window so a load can re-detect a live
 # stall before the note expires. Battle/menu/dialogue/warp turns do not count.
 CIRCUIT_BREAKER_IDLE_TURNS = 24
+ROUTE_LOOP_PREFIX = "ROUTE LOOP:"
+# Rolling map-transition window used to spot cross-map cycles.
+ROUTE_LOOP_HISTORY = 40
+ROUTE_LOOP_WINDOW = 30
+# Same two maps crossed both ways this many times inside the window.
+ROUTE_LOOP_PINGPONG_TRIPS = 4
+ROUTE_LOOP_CYCLE_MIN = 2
+ROUTE_LOOP_CYCLE_MAX = 6
+ROUTE_LOOP_CYCLE_REPEATS = 3
+# Settled overworld observations with no new cycle crossing. Battle/menu/
+# dialogue/warp turns hold the line so it does not flap between crossings.
+ROUTE_LOOP_IDLE_TURNS = 24
 _LEGACY_BREAKER_AT = re.compile(
     r"at \((\d+),(\d+)\)(?: on (.+?) for many turns)?"
 )
@@ -746,6 +758,13 @@ class GymAgent(PokemonAgent):
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
+        # Cross-map warp/connection history and the latched ROUTE LOOP fact.
+        self._map_transitions: list[dict[str, Any]] = []
+        self._route_loop_note: dict[str, Any] | None = None
+        self._route_epoch = 0
+        self._route_tick = 0
+        self._last_settled_pose: tuple[int, int, int] | None = None
+        self._pending_warp_transition: dict[str, int] | None = None
         self._run_cost = 0.0
         # Optional hard turn cap for benchmarking (scripts/bench.py). 0/unset = no cap.
         self._max_turns = int(os.environ.get("POKEMON_MAX_TURNS", "0")) or None
@@ -817,6 +836,8 @@ class GymAgent(PokemonAgent):
                 "circuit_breaker": (
                     dict(self._circuit_breaker_note) if self._circuit_breaker_note else None
                 ),
+                "map_transitions": [dict(item) for item in self._map_transitions],
+                "route_loop": self._encode_route_loop(),
                 "recent_events": list(self._recent_events),
                 "wild_battles": dict(self._wild_battles),
                 "meta": self._meta.serialize(),
@@ -858,11 +879,18 @@ class GymAgent(PokemonAgent):
                 data.get("circuit_breaker")
             )
             self._migrate_legacy_breaker_notes()
-            # Loop streak, recent tiles, and last tool are process-local. A
-            # rewind must not reuse the discarded branch to re-fire the breaker.
+            self._map_transitions = self._parse_map_transitions(
+                data.get("map_transitions")
+            )
+            self._restore_route_loop(data.get("route_loop"))
+            # Loop streak, recent tiles, last pose, and last tool are
+            # process-local. A rewind must not invent a transition from the
+            # discarded branch or reuse it to re-fire the breaker.
             self._recent_positions = []
             self._loop_streak = 0
             self._last_tool = None
+            self._last_settled_pose = None
+            self._pending_warp_transition = None
             self._recent_events = self._parse_recent_events(data.get("recent_events"))
             self._wild_battles = self._parse_wild_battles(data.get("wild_battles"))
             self._event_prev = None
@@ -997,6 +1025,12 @@ class GymAgent(PokemonAgent):
             self._last_tool = None
             self._recent_positions = []
             self._loop_streak = 0
+            self._map_transitions = []
+            self._route_loop_note = None
+            self._route_epoch = 0
+            self._route_tick = 0
+            self._last_settled_pose = None
+            self._pending_warp_transition = None
             self._recent_events = []
             self._wild_battles = {"won": 0, "fled": 0}
             self._event_prev = None
@@ -1299,6 +1333,9 @@ class GymAgent(PokemonAgent):
         breaker_line = self._format_circuit_breaker(status, x, y)
         if breaker_line:
             lines.append(breaker_line)
+        route_loop_line = self._format_route_loop(status, x, y)
+        if route_loop_line:
+            lines.append(route_loop_line)
         event_lines = self._format_recent_events()
         if event_lines:
             lines.append("RECENT EVENTS:")
@@ -1779,6 +1816,275 @@ class GymAgent(PokemonAgent):
             for m, px, py in recent
         )
 
+    def _mark_route_discovery(self) -> None:
+        """A new tile, warp, or map ends the current no-progress cycle."""
+        self._route_epoch += 1
+        self._clear_route_loop()
+
+    def _clear_route_loop(self) -> None:
+        if self._route_loop_note is None:
+            return
+        self._route_loop_note = None
+        self._durable_memory_dirty = True
+
+    def _encode_route_loop(self) -> dict[str, Any]:
+        return {
+            "epoch": int(self._route_epoch),
+            "tick": int(self._route_tick),
+            "note": dict(self._route_loop_note) if self._route_loop_note else None,
+        }
+
+    def _parse_map_transitions(self, raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        parsed: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            keys = ("from_map", "from_x", "from_y", "to_map", "to_x", "to_y")
+            if not all(isinstance(item.get(key), int) for key in keys):
+                continue
+            turn = item.get("turn")
+            tick = item.get("tick")
+            epoch = item.get("epoch")
+            parsed.append(
+                {
+                    "from_map": item["from_map"],
+                    "from_x": item["from_x"],
+                    "from_y": item["from_y"],
+                    "to_map": item["to_map"],
+                    "to_x": item["to_x"],
+                    "to_y": item["to_y"],
+                    "turn": turn if isinstance(turn, int) and turn >= 0 else 0,
+                    "tick": tick if isinstance(tick, int) and tick >= 0 else 0,
+                    "epoch": epoch if isinstance(epoch, int) and epoch >= 0 else 0,
+                }
+            )
+        return parsed[-ROUTE_LOOP_HISTORY:]
+
+    def _parse_route_loop_note(self, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        line = raw.get("line")
+        maps = raw.get("maps")
+        if not isinstance(line, str) or not line.startswith(ROUTE_LOOP_PREFIX):
+            return None
+        if not isinstance(maps, list) or not maps:
+            return None
+        parsed_maps = [m for m in maps if isinstance(m, int)]
+        if not parsed_maps:
+            return None
+        idle = raw.get("idle")
+        count = raw.get("count")
+        return {
+            "line": line[:240],
+            "maps": parsed_maps,
+            "count": count if isinstance(count, int) and count > 0 else 1,
+            "idle": idle if isinstance(idle, int) and idle >= 0 else 0,
+        }
+
+    def _restore_route_loop(self, raw: Any) -> None:
+        self._route_loop_note = None
+        self._route_epoch = 0
+        self._route_tick = 0
+        if self._map_transitions:
+            last = self._map_transitions[-1]
+            self._route_epoch = int(last.get("epoch") or 0)
+            self._route_tick = int(last.get("tick") or 0)
+        if not isinstance(raw, dict):
+            return
+        epoch = raw.get("epoch")
+        tick = raw.get("tick")
+        if isinstance(epoch, int) and epoch >= 0:
+            self._route_epoch = epoch
+        if isinstance(tick, int) and tick >= 0:
+            self._route_tick = tick
+        note = raw.get("note") if "note" in raw else raw
+        self._route_loop_note = self._parse_route_loop_note(note)
+
+    def _record_settled_transition(self, map_id: int, x: int, y: int) -> None:
+        prev = self._last_settled_pose
+        self._last_settled_pose = (map_id, x, y)
+        pending = self._pending_warp_transition
+        self._pending_warp_transition = None
+        if prev is None or prev[0] == map_id:
+            return
+        from_map, from_x, from_y = prev
+        to_x, to_y = x, y
+        if (
+            isinstance(pending, dict)
+            and pending.get("from_map") == from_map
+            and pending.get("to_map") == map_id
+        ):
+            from_x = int(pending["from_x"])
+            from_y = int(pending["from_y"])
+            to_x = int(pending["to_x"])
+            to_y = int(pending["to_y"])
+        self._map_transitions.append(
+            {
+                "from_map": from_map,
+                "from_x": from_x,
+                "from_y": from_y,
+                "to_map": map_id,
+                "to_x": to_x,
+                "to_y": to_y,
+                "turn": int(self._turn_counter or 0),
+                "tick": int(self._route_tick),
+                "epoch": int(self._route_epoch),
+            }
+        )
+        self._map_transitions = self._map_transitions[-ROUTE_LOOP_HISTORY:]
+        self._durable_memory_dirty = True
+
+    def _transition_recent(self, item: dict[str, Any]) -> bool:
+        tick = item.get("tick")
+        if not isinstance(tick, int):
+            return True
+        return (self._route_tick - tick) < ROUTE_LOOP_IDLE_TURNS
+
+    def _segment_clean(self, segment: list[dict[str, Any]]) -> bool:
+        if not segment:
+            return False
+        return all(item.get("epoch") == self._route_epoch for item in segment)
+
+    def _turn_span(self, segment: list[dict[str, Any]]) -> int:
+        first = int(segment[0].get("turn") or 0)
+        last = int(segment[-1].get("turn") or 0)
+        span = last - first
+        return span if span > 0 else len(segment)
+
+    def _detect_pingpong(
+        self, window: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for item in window:
+            a, b = item["from_map"], item["to_map"]
+            if a == b:
+                continue
+            key = (a, b) if a < b else (b, a)
+            groups.setdefault(key, []).append(item)
+        best: dict[str, Any] | None = None
+        for (lo, hi), items in groups.items():
+            forward = [item for item in items if item["from_map"] == lo]
+            back = [item for item in items if item["from_map"] == hi]
+            trips = min(len(forward), len(back))
+            if trips < ROUTE_LOOP_PINGPONG_TRIPS:
+                continue
+            if not self._segment_clean(items) or not self._transition_recent(items[-1]):
+                continue
+            via = (
+                f"({forward[-1]['from_x']},{forward[-1]['from_y']})/"
+                f"({back[-1]['from_x']},{back[-1]['from_y']})"
+            )
+            span = self._turn_span(items)
+            line = (
+                f"{ROUTE_LOOP_PREFIX} visited maps {lo}<->{hi} via {via} "
+                f"{trips} times in last {span} turns; no new tiles or exits "
+                f"found during it."
+            )
+            candidate = {
+                "line": line,
+                "maps": [lo, hi],
+                "count": trips,
+                "idle": 0,
+            }
+            if best is None or trips > int(best["count"]):
+                best = candidate
+        return best
+
+    def _detect_cycle(self, window: list[dict[str, Any]]) -> dict[str, Any] | None:
+        for period in range(ROUTE_LOOP_CYCLE_MIN, ROUTE_LOOP_CYCLE_MAX + 1):
+            max_repeats = len(window) // period
+            if max_repeats < ROUTE_LOOP_CYCLE_REPEATS:
+                continue
+            for repeats in range(max_repeats, ROUTE_LOOP_CYCLE_REPEATS - 1, -1):
+                tail = window[-(period * repeats) :]
+                pattern = [
+                    (item["from_map"], item["to_map"]) for item in tail[:period]
+                ]
+                if len(set(pattern)) < 2:
+                    continue
+                if any(
+                    (item["from_map"], item["to_map"]) != pattern[index % period]
+                    for index, item in enumerate(tail)
+                ):
+                    continue
+                if not self._segment_clean(tail) or not self._transition_recent(
+                    tail[-1]
+                ):
+                    continue
+                maps: list[int] = [pattern[0][0]]
+                for _src, dst in pattern:
+                    maps.append(dst)
+                seq = ">".join(str(map_id) for map_id in maps)
+                span = self._turn_span(tail)
+                unique_maps: list[int] = []
+                for map_id in maps:
+                    if map_id not in unique_maps:
+                        unique_maps.append(map_id)
+                line = (
+                    f"{ROUTE_LOOP_PREFIX} visited maps {seq} repeated {repeats} "
+                    f"times in last {span} turns; no new tiles or exits found "
+                    f"during it."
+                )
+                return {
+                    "line": line,
+                    "maps": unique_maps,
+                    "count": repeats,
+                    "idle": 0,
+                }
+        return None
+
+    def _detect_route_loop(self) -> dict[str, Any] | None:
+        window = self._map_transitions[-ROUTE_LOOP_WINDOW:]
+        pingpong = self._detect_pingpong(window)
+        if pingpong is not None:
+            return pingpong
+        return self._detect_cycle(window)
+
+    def _sync_route_loop(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> dict[str, Any] | None:
+        """Latch a cross-map cycle fact; hold it through pauses so it cannot flap."""
+        note = self._route_loop_note
+        if status.get("battle") or self._loop_count_paused(status) or self._warp_in_progress():
+            return note
+        if status.get("game_started") is False:
+            return note
+        map_id = status.get("map_id")
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return note
+        self._route_tick += 1
+        self._record_settled_transition(map_id, x, y)
+        detected = self._detect_route_loop()
+        if detected is not None and map_id not in (detected.get("maps") or []):
+            detected = None
+        if detected is not None:
+            self._route_loop_note = detected
+            self._durable_memory_dirty = True
+            return detected
+        if note is None:
+            return None
+        maps = note.get("maps") or []
+        if map_id not in maps:
+            self._clear_route_loop()
+            return None
+        idle = int(note.get("idle") or 0) + 1
+        note["idle"] = idle
+        self._durable_memory_dirty = True
+        if idle >= ROUTE_LOOP_IDLE_TURNS:
+            self._clear_route_loop()
+            return None
+        return note
+
+    def _format_route_loop(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> str:
+        note = self._sync_route_loop(status, x, y)
+        if note is None:
+            return ""
+        return str(note.get("line") or "")
+
     def _nearby_walls(
         self, status: dict[str, Any], map_id: Any, x: Any, y: Any
     ) -> list[str]:
@@ -1824,6 +2130,7 @@ class GymAgent(PokemonAgent):
                 "connections": {},
             }
             self._world[map_id] = entry
+            self._mark_route_discovery()
             self.emit(
                 "world_update",
                 {
@@ -2287,6 +2594,7 @@ class GymAgent(PokemonAgent):
             return
         tiles.add((x, y))
         self._durable_memory_dirty = True
+        self._mark_route_discovery()
 
     def _used_warp_sources(self, map_id: int) -> set[tuple[int, int]]:
         sources: set[tuple[int, int]] = set()
@@ -2494,11 +2802,21 @@ class GymAgent(PokemonAgent):
             return
         dst_map, dst_x, dst_y, dst_name = settled
         key = f"{src_map},{src_tile[0]},{src_tile[1]}"
+        if key not in self._warps:
+            self._mark_route_discovery()
         self._warps[key] = {
             "map_id": dst_map,
             "x": dst_x,
             "y": dst_y,
             "name": dst_name,
+        }
+        self._pending_warp_transition = {
+            "from_map": src_map,
+            "from_x": int(src_tile[0]),
+            "from_y": int(src_tile[1]),
+            "to_map": dst_map,
+            "to_x": int(dst_x),
+            "to_y": int(dst_y),
         }
         self._remember_tile(src_map, src_tile[0], src_tile[1])
         self._durable_memory_dirty = True

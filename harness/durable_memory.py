@@ -3,9 +3,9 @@
 The live game resumes from the battery save; this file keeps notes, walls,
 visited maps, stood-on tiles, failed goto targets, the last interrupted goto,
 the scoped circuit-breaker observation, recent factual events, learned warp
-transitions, and milestone progress beside that save instead of under a
-run_id. The payload is game memory only — conversation history and process
-environment never go on disk.
+transitions, the rolling map-transition history, and milestone progress beside
+that save instead of under a run_id. The payload is game memory only —
+conversation history and process environment never go on disk.
 """
 from __future__ import annotations
 
@@ -35,6 +35,8 @@ DURABLE_KEYS = (
     "failed_gotos",
     "pending_goto",
     "circuit_breaker",
+    "map_transitions",
+    "route_loop",
     "recent_events",
     "wild_battles",
     "meta",
@@ -202,6 +204,14 @@ def durable_payload(
             if isinstance(history.get("circuit_breaker"), dict)
             else None
         ),
+        "map_transitions": (
+            history.get("map_transitions")
+            if isinstance(history.get("map_transitions"), list)
+            else []
+        ),
+        "route_loop": (
+            history.get("route_loop") if isinstance(history.get("route_loop"), dict) else None
+        ),
         "recent_events": (
             history.get("recent_events") if isinstance(history.get("recent_events"), list) else []
         ),
@@ -237,6 +247,14 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("circuit_breaker")
             if isinstance(payload.get("circuit_breaker"), dict)
             else None
+        ),
+        "map_transitions": (
+            payload.get("map_transitions")
+            if isinstance(payload.get("map_transitions"), list)
+            else []
+        ),
+        "route_loop": (
+            payload.get("route_loop") if isinstance(payload.get("route_loop"), dict) else None
         ),
         "recent_events": (
             payload.get("recent_events") if isinstance(payload.get("recent_events"), list) else []
