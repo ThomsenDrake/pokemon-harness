@@ -623,6 +623,52 @@ def _story_progress_line(status: dict[str, Any]) -> str | None:
     )
 
 
+def _format_moves(moves: list[Any]) -> str:
+    """Occupied slots only: `slot N: NAME cur/max PP`."""
+    parts: list[str] = []
+    for move in moves:
+        if not isinstance(move, dict):
+            continue
+        slot = move.get("slot")
+        name = move.get("name")
+        pp = move.get("pp")
+        max_pp = move.get("max_pp")
+        if isinstance(max_pp, int):
+            parts.append(f"slot {slot}: {name} {pp}/{max_pp} PP")
+        else:
+            parts.append(f"slot {slot}: {name} {pp} PP")
+    return ", ".join(parts)
+
+
+def _format_bag_line(status: dict[str, Any]) -> str | None:
+    """Full bag with quantities; key items marked. None when bag is unlabeled."""
+    pc_count = status.get("pc_item_count")
+    pc_suffix = f"PC items: {pc_count}" if isinstance(pc_count, int) else None
+    if status.get("bag_readable") is False:
+        return pc_suffix
+    bag = status.get("bag")
+    if not isinstance(bag, list):
+        key_items = status.get("key_items") or []
+        if key_items:
+            return "KEY ITEMS: " + ", ".join(str(name) for name in key_items)
+        return pc_suffix
+    parts: list[str] = []
+    for item in bag:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "?")
+        quantity = item.get("quantity")
+        qty = quantity if isinstance(quantity, int) else 1
+        if item.get("key_item"):
+            parts.append(f"{name} (key)" if qty == 1 else f"{name} x{qty} (key)")
+        else:
+            parts.append(f"{name} x{qty}")
+    line = "BAG: " + (", ".join(parts) if parts else "empty")
+    if pc_suffix:
+        line += f" | {pc_suffix}"
+    return line
+
+
 def _replay_assistant_content(content: Any) -> Any:
     """Keep Mistral thinking chunks replayable; coerce SDK objects to plain data."""
     if content is None or isinstance(content, str):
@@ -1124,7 +1170,7 @@ class GymAgent(PokemonAgent):
         party = status.get("party") or []
         if party:
             for mon in party:
-                moves = ", ".join(f"{m['slot']}:{m['name']}({m['pp']}pp)" for m in mon.get("moves", []))
+                moves = _format_moves(mon.get("moves") or [])
                 flag = f" [{mon['status']}]" if mon.get("status") else ""
                 lines.append(
                     f"PARTY {mon['slot']}: {mon['nickname']} Lv{mon['level']} "
@@ -1138,9 +1184,9 @@ class GymAgent(PokemonAgent):
         story_line = _story_progress_line(status)
         if story_line:
             lines.append(story_line)
-        key_items = status.get("key_items") or []
-        if key_items:
-            lines.append("KEY ITEMS: " + ", ".join(str(name) for name in key_items))
+        bag_line = _format_bag_line(status)
+        if bag_line:
+            lines.append(bag_line)
         if self._battery_save_for_run(state):
             lines.append(SAVE_MENU_HINT)
             if (
@@ -1160,7 +1206,7 @@ class GymAgent(PokemonAgent):
                 f"{battle.get('enemy_hp')}/{battle.get('enemy_max_hp')}HP"
             )
             mine = battle.get("my") or {}
-            my_moves = ", ".join(f"{m['slot']}:{m['name']}({m['pp']}pp)" for m in mine.get("moves", []))
+            my_moves = _format_moves(mine.get("moves") or [])
             lines.append(
                 f"** IN {battle.get('kind', 'wild').upper()} BATTLE ** enemy {enemy} | "
                 f"your {mine.get('species')} {mine.get('hp')}/{mine.get('max_hp')}HP — moves: {my_moves}"

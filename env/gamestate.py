@@ -6,6 +6,7 @@ hardcoded addresses.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 from env.pokered_names import MAP_CONNECTIONS, MAP_NAMES, MAP_WARPS, MOVE_NAMES, SPECIES_NAMES
@@ -18,6 +19,19 @@ NAME_LENGTH = 11
 # pret ram/wram.asm: wBagItems holds BAG_ITEM_CAPACITY (item, qty) pairs + $FF.
 BAG_ITEM_CAPACITY = 20
 BAG_TERMINATOR = 0xFF
+# pret constants/menu_constants.asm / ram: PC item storage holds 50 pairs.
+PC_ITEM_CAPACITY = 50
+# pret pokered/pokeblue: Moves at 0e:4000, MOVE_LENGTH=6, PP is the last byte.
+MOVES_BANK = 0x0E
+MOVES_ADDRESS = 0x4000
+MOVE_LENGTH = 6
+MOVE_PP_OFFSET = 5
+NUM_ATTACKS = 165
+PP_MASK = 0x3F
+PP_UP_SHIFT = 6
+MAX_PP_UPS = 3
+# pret AddBonusPP: each PP Up adds base/5, capped at 7.
+PP_UP_BONUS_CAP = 7
 
 # pret constants/event_constants.asm bit indexes into wEventFlags.
 # pokeblue.sym / pokered.sym: 00:d747 wEventFlags (320-byte flag array).
@@ -80,6 +94,97 @@ KEY_ITEM_NAMES: dict[int, str] = {
 }
 OAKS_PARCEL_ITEM = 0x46
 POKEDEX_ITEM = 0x09
+
+# pret data/items/names.asm. Display names match KEY_ITEM_NAMES where they overlap.
+ITEM_NAMES: dict[int, str] = {
+    0x01: "Master Ball",
+    0x02: "Ultra Ball",
+    0x03: "Great Ball",
+    0x04: "Poke Ball",
+    0x05: "Town Map",
+    0x06: "Bicycle",
+    0x07: "Surfboard",
+    0x08: "Safari Ball",
+    0x09: "Pokedex",
+    0x0A: "Moon Stone",
+    0x0B: "Antidote",
+    0x0C: "Burn Heal",
+    0x0D: "Ice Heal",
+    0x0E: "Awakening",
+    0x0F: "Parlyz Heal",
+    0x10: "Full Restore",
+    0x11: "Max Potion",
+    0x12: "Hyper Potion",
+    0x13: "Super Potion",
+    0x14: "Potion",
+    0x15: "BoulderBadge",
+    0x16: "CascadeBadge",
+    0x17: "ThunderBadge",
+    0x18: "RainbowBadge",
+    0x19: "SoulBadge",
+    0x1A: "MarshBadge",
+    0x1B: "VolcanoBadge",
+    0x1C: "EarthBadge",
+    0x1D: "Escape Rope",
+    0x1E: "Repel",
+    0x1F: "Old Amber",
+    0x20: "Fire Stone",
+    0x21: "Thunder Stone",
+    0x22: "Water Stone",
+    0x23: "HP Up",
+    0x24: "Protein",
+    0x25: "Iron",
+    0x26: "Carbos",
+    0x27: "Calcium",
+    0x28: "Rare Candy",
+    0x29: "Dome Fossil",
+    0x2A: "Helix Fossil",
+    0x2B: "Secret Key",
+    0x2D: "Bike Voucher",
+    0x2E: "X Accuracy",
+    0x2F: "Leaf Stone",
+    0x30: "Card Key",
+    0x31: "Nugget",
+    0x33: "Poke Doll",
+    0x34: "Full Heal",
+    0x35: "Revive",
+    0x36: "Max Revive",
+    0x37: "Guard Spec.",
+    0x38: "Super Repel",
+    0x39: "Max Repel",
+    0x3A: "Dire Hit",
+    0x3B: "Coin",
+    0x3C: "Fresh Water",
+    0x3D: "Soda Pop",
+    0x3E: "Lemonade",
+    0x3F: "S.S. Ticket",
+    0x40: "Gold Teeth",
+    0x41: "X Attack",
+    0x42: "X Defend",
+    0x43: "X Speed",
+    0x44: "X Special",
+    0x45: "Coin Case",
+    0x46: "Oak's Parcel",
+    0x47: "Itemfinder",
+    0x48: "Silph Scope",
+    0x49: "Poke Flute",
+    0x4A: "Lift Key",
+    0x4B: "Exp. All",
+    0x4C: "Old Rod",
+    0x4D: "Good Rod",
+    0x4E: "Super Rod",
+    0x4F: "PP Up",
+    0x50: "Ether",
+    0x51: "Max Ether",
+    0x52: "Elixer",
+    0x53: "Max Elixer",
+    0xC4: "HM01 Cut",
+    0xC5: "HM02 Fly",
+    0xC6: "HM03 Surf",
+    0xC7: "HM04 Strength",
+    0xC8: "HM05 Flash",
+}
+ITEM_NAMES.update({0xC9 + index: f"TM{index + 1:02d}" for index in range(50)})
 
 BADGE_NAMES = (
     "Boulder",
@@ -174,6 +279,18 @@ def event_flag_set(read_byte: ReadByte, flags_addr: int, event_id: int) -> bool:
     return bool(read_byte(flags_addr + (event_id >> 3)) & (1 << (event_id & 7)))
 
 
+def _item_display_name(item_id: int) -> str:
+    return ITEM_NAMES.get(item_id) or KEY_ITEM_NAMES.get(item_id) or f"#{item_id:02X}"
+
+
+def bag_labels_present(symbols: SymbolMap) -> bool:
+    """True when both Gen 1 bag labels exist, so an empty list means an empty bag."""
+    return (
+        symbols.address("wNumBagItems") is not None
+        and symbols.address("wBagItems") is not None
+    )
+
+
 def read_bag_items(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, Any]]:
     """Decode wNumBagItems / wBagItems into id, quantity, and a display name.
 
@@ -194,11 +311,53 @@ def read_bag_items(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, An
             {
                 "id": item_id,
                 "quantity": quantity,
-                "name": KEY_ITEM_NAMES.get(item_id, f"#{item_id:02X}"),
+                "name": _item_display_name(item_id),
                 "key_item": item_id in KEY_ITEM_NAMES,
             }
         )
     return items
+
+
+def read_pc_item_count(symbols: SymbolMap, read_byte: ReadByte) -> int | None:
+    """PC item count from wNumBoxItems. pokeblue.sym: 00:d53a."""
+    count_addr = symbols.address("wNumBoxItems")
+    if count_addr is None:
+        return None
+    return min(read_byte(count_addr), PC_ITEM_CAPACITY)
+
+
+def rom_file_offset(bank: int, address: int) -> int:
+    """Map a banked Game Boy CPU address to a ROM file offset."""
+    if address < 0x4000:
+        return address
+    return bank * 0x4000 + (address - 0x4000)
+
+
+def load_move_base_pp_from_rom(rom_path: Path) -> dict[int, int]:
+    """Read each move's base PP from the loaded ROM's Moves table.
+
+    pret: Moves at bank 0x0E, address 0x4000; 6-byte entries; PP is byte 5.
+    Returns {} when the file is missing or too small (fake test ROMs).
+    """
+    try:
+        data = rom_path.read_bytes()
+    except OSError:
+        return {}
+    start = rom_file_offset(MOVES_BANK, MOVES_ADDRESS)
+    need = start + NUM_ATTACKS * MOVE_LENGTH
+    if len(data) < need:
+        return {}
+    return {
+        move_id: data[start + (move_id - 1) * MOVE_LENGTH + MOVE_PP_OFFSET]
+        for move_id in range(1, NUM_ATTACKS + 1)
+    }
+
+
+def max_pp_with_ups(base_pp: int, pp_ups: int) -> int:
+    """Max PP after 0-3 PP Ups. Each Up adds min(base/5, 7), matching pret AddBonusPP."""
+    ups = min(max(pp_ups, 0), MAX_PP_UPS)
+    bonus = min(base_pp // 5, PP_UP_BONUS_CAP)
+    return base_pp + ups * bonus
 
 
 def read_story_progress(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any] | None:
@@ -247,24 +406,38 @@ def read_story_progress(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, An
     }
 
 
-def _read_moves(read_byte: ReadByte, moves_addr: int, pp_addr: int) -> list[dict[str, Any]]:
-    """Four move slots: id list + PP list (top 2 PP bits are PP-Up count)."""
+def _read_moves(
+    read_byte: ReadByte,
+    moves_addr: int,
+    pp_addr: int,
+    move_base_pp: dict[int, int] | None = None,
+) -> list[dict[str, Any]]:
+    """Occupied move slots: id list + PP list (top 2 PP bits are PP-Up count)."""
     moves: list[dict[str, Any]] = []
     for slot in range(4):
         move_id = read_byte(moves_addr + slot)
         if move_id == 0:
             continue
-        moves.append(
-            {
-                "slot": slot + 1,
-                "name": MOVE_NAMES.get(move_id, f"#{move_id}"),
-                "pp": read_byte(pp_addr + slot) & 0x3F,
-            }
-        )
+        pp_byte = read_byte(pp_addr + slot)
+        entry: dict[str, Any] = {
+            "slot": slot + 1,
+            "name": MOVE_NAMES.get(move_id, f"#{move_id}"),
+            "pp": pp_byte & PP_MASK,
+        }
+        if move_base_pp:
+            base = move_base_pp.get(move_id)
+            if isinstance(base, int):
+                entry["max_pp"] = max_pp_with_ups(base, pp_byte >> PP_UP_SHIFT)
+        moves.append(entry)
     return moves
 
 
-def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
+def read_game_status(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    *,
+    move_base_pp: dict[int, int] | None = None,
+) -> dict[str, Any]:
     """Read a human-oriented status snapshot: trainer, party, badges, battle."""
 
     def addr(*names: str) -> int | None:
@@ -329,6 +502,13 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
     else:
         out["play_time"] = None
 
+    # Bag labels are independent of wEventFlags. A missing story label must
+    # not hide Potions or other items the player is actually carrying.
+    readable = bag_labels_present(symbols)
+    bag = read_bag_items(symbols, read_byte) if readable else []
+    out["bag_readable"] = readable
+    out["bag"] = bag
+    out["key_items"] = [item["name"] for item in bag if item["key_item"]]
     story = read_story_progress(symbols, read_byte)
     if story is not None:
         out["story"] = {
@@ -337,15 +517,14 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
             "got_pokedex": story["got_pokedex"],
             "gyms_beaten": story["gyms_beaten"],
         }
-        out["key_items"] = story["key_items"]
-        out["bag"] = story["bag"]
     else:
         out["story"] = None
-        out["key_items"] = []
-        out["bag"] = []
+    pc_count = read_pc_item_count(symbols, read_byte)
+    if pc_count is not None:
+        out["pc_item_count"] = pc_count
 
-    out["party"] = _read_party(symbols, read_byte)
-    out["battle"] = _read_battle(symbols, read_byte)
+    out["party"] = _read_party(symbols, read_byte, move_base_pp)
+    out["battle"] = _read_battle(symbols, read_byte, move_base_pp)
     # pret: 0 win, 1 lose, 2 draw/ran. Readable after wIsInBattle clears.
     result_addr = symbols.address("wBattleResult")
     out["battle_result"] = read_byte(result_addr) if result_addr is not None else None
@@ -365,6 +544,8 @@ def read_game_status(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
         out["story"] = None
         out["key_items"] = []
         out["bag"] = []
+        out["bag_readable"] = False
+        out.pop("pc_item_count", None)
     return out
 
 
@@ -397,7 +578,11 @@ def _game_session_started(symbols: SymbolMap, read_byte: ReadByte) -> bool | Non
     return True
 
 
-def _read_party(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, Any]]:
+def _read_party(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    move_base_pp: dict[int, int] | None = None,
+) -> list[dict[str, Any]]:
     count_addr = symbols.address("wPartyCount")
     base_addr = symbols.address("wPartyMon1")
     if count_addr is None or base_addr is None:
@@ -427,13 +612,17 @@ def _read_party(symbols: SymbolMap, read_byte: ReadByte) -> list[dict[str, Any]]
                 "hp": hp,
                 "max_hp": max_hp,
                 "status": _status_condition(status_byte),
-                "moves": _read_moves(read_byte, mon + 8, mon + 29),
+                "moves": _read_moves(read_byte, mon + 8, mon + 29, move_base_pp),
             }
         )
     return party
 
 
-def _read_battle(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any] | None:
+def _read_battle(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    move_base_pp: dict[int, int] | None = None,
+) -> dict[str, Any] | None:
     in_battle_addr = symbols.address("wIsInBattle")
     if in_battle_addr is None:
         return None
@@ -468,7 +657,7 @@ def _read_battle(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any] | No
             "hp": u16_at("wBattleMonHP"),
             "max_hp": u16_at("wBattleMonMaxHP"),
             "moves": (
-                _read_moves(read_byte, moves_addr, pp_addr)
+                _read_moves(read_byte, moves_addr, pp_addr, move_base_pp)
                 if moves_addr is not None and pp_addr is not None
                 else []
             ),

@@ -23,7 +23,7 @@ from env.emulator import (
     rom_title,
 )
 from env.collision_gen1 import read_collision_gen1
-from env.gamestate import read_game_status
+from env.gamestate import load_move_base_pp_from_rom, read_game_status
 from env.gamestate_gen3 import read_game_status_gen3
 from env.models import (
     HarnessEventRequest,
@@ -159,6 +159,11 @@ class Session:
             "sym_path": str(self.sym_path) if self.sym_path else None,
             "symbols_loaded": bool(self.symbols.labels),
         }
+        self.move_base_pp = (
+            {}
+            if self.rom_path.suffix.lower() == ".gba"
+            else load_move_base_pp_from_rom(self.rom_path)
+        )
 
     async def emit_env(
         self,
@@ -244,7 +249,11 @@ class Session:
             status = (
                 read_game_status_gen3(self.symbols, self.emulator.read_memory_byte)
                 if self.is_gba
-                else read_game_status(self.symbols, self.emulator.read_memory_byte)
+                else read_game_status(
+                    self.symbols,
+                    self.emulator.read_memory_byte,
+                    move_base_pp=self.move_base_pp,
+                )
             )
         except Exception:
             logger.exception("game status read failed run_id=%s", self.run_id)
