@@ -179,6 +179,9 @@ BATTLE_ITEM_MENU_Y = 0x04
 BATTLE_ITEM_MENU_X = 0x05
 BATTLE_LEARN_MENU_Y = 0x07
 BATTLE_LEARN_MENU_X = 0x05
+# pret TryingToLearn forget list: Y=8, X=5, 0-based cursor, max=wNumMovesMinusOne.
+BATTLE_FORGET_MENU_Y = 0x08
+BATTLE_FORGET_MENU_X = 0x05
 BATTLE_MENU_SETTLE_FRAMES = 20
 MAX_BATTLE_MENU_POLLS = 48
 MAX_BATTLE_MOVE_CURSOR_STEPS = 8
@@ -3027,8 +3030,8 @@ class GymAgent(PokemonAgent):
         my_loaded = self._active_battle_mon_loaded(state)
 
         if (
-            top_y == BATTLE_LEARN_MENU_Y
-            and top_x == BATTLE_LEARN_MENU_X
+            top_x == BATTLE_LEARN_MENU_X
+            and top_y in {BATTLE_LEARN_MENU_Y, BATTLE_FORGET_MENU_Y}
             and isinstance(max_item, int)
             and max_item >= 2
         ):
@@ -3054,8 +3057,6 @@ class GymAgent(PokemonAgent):
                 return "faint_switch"
             return "yes_no"
 
-        if self._party_all_fainted(status):
-            return "blackout"
         if not my_loaded:
             return "intro"
         if my_hp == 0:
@@ -3330,23 +3331,51 @@ class GymAgent(PokemonAgent):
         }
         return result
 
+    def _note_live_enemy_hp(self, status: dict[str, Any] | None) -> None:
+        battle = (status or {}).get("battle") or {}
+        enemy_hp = battle.get("enemy_hp")
+        if isinstance(enemy_hp, int):
+            self._last_enemy_hp = enemy_hp
+
     def _flush_battle_turn(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Wait out the committed turn from live phase, without a second FIGHT."""
         after_state = self.state()
+        left_stale_menu = False
         for _ in range(MAX_BATTLE_RESOLVE_POLLS):
             if self.should_stop():
                 break
             after_state = self.state()
-            phase = self._battle_phase(after_state)
+            after = after_state.get("status") or {}
             pokemon = after_state.get("pokemon") or {}
-            if phase in {"ended", "blackout", "action_menu", "move_select"}:
+            self._note_battle_wipe(after)
+            self._note_live_enemy_hp(after)
+            phase = self._battle_phase(after_state)
+            text_up = self._battle_text_box_up(pokemon)
+            party_wiped = self._party_all_fainted(after)
+            leftover_menu = phase in {"action_menu", "move_select"}
+            if text_up or party_wiped or not leftover_menu:
+                left_stale_menu = True
+            if phase == "ended" or (phase == "blackout" and not after.get("battle")):
                 break
-            if phase in BATTLE_CHOICE_PHASES:
+            # Shared menu bytes linger after FIGHT/move confirm, including
+            # while "used MOVE" text is on screen. A live prompt is only
+            # trustworthy after that leftover window and with the text box down.
+            if left_stale_menu and not text_up and leftover_menu:
+                break
+            if left_stale_menu and not text_up and phase in BATTLE_CHOICE_PHASES:
                 # Leave faint/switch, learn-move, and YES/NO prompts for the model.
                 break
-            if phase in {"text", "resolving", "intro"} or (
-                not self._battle_action_menu_open(pokemon)
-                and not self._battle_move_menu_open(pokemon)
+            if not left_stale_menu and leftover_menu and not text_up:
+                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
+                continue
+            if (
+                text_up
+                or party_wiped
+                or phase in {"text", "resolving", "intro"}
+                or (
+                    not self._battle_action_menu_open(pokemon)
+                    and not self._battle_move_menu_open(pokemon)
+                )
             ):
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
@@ -3354,9 +3383,7 @@ class GymAgent(PokemonAgent):
             self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
         after = after_state.get("status") or {}
         self._note_battle_wipe(after)
-        battle_now = after.get("battle") or {}
-        if battle_now:
-            self._last_enemy_hp = battle_now.get("enemy_hp", self._last_enemy_hp)
+        self._note_live_enemy_hp(after)
         if not after.get("battle"):
             for _ in range(3):
                 self.press("A")
@@ -3364,6 +3391,7 @@ class GymAgent(PokemonAgent):
             after_state = self.state()
             after = after_state.get("status") or {}
             self._note_battle_wipe(after)
+            self._note_live_enemy_hp(after)
         return after_state, after
 
     def _battle_move_result(
@@ -3434,8 +3462,6 @@ class GymAgent(PokemonAgent):
 
         phase = self._battle_phase(state)
         if phase in BATTLE_CHOICE_PHASES:
-            return self._battle_transition_result(slot, phase)
-        if phase == "blackout":
             return self._battle_transition_result(slot, phase)
 
         last_error = "fight menu did not open"
@@ -3527,11 +3553,21 @@ class GymAgent(PokemonAgent):
             committed = True
             for _settle in range(MAX_BATTLE_MOVE_CURSOR_STEPS):
                 pokemon = self.state().get("pokemon") or {}
-                if not self._battle_move_menu_open(pokemon) or _already_used():
+                cursor = self._label_int(pokemon, "menu_state")
+                if _already_used() or not self._battle_move_menu_open(pokemon):
+                    break
+                # pret SelectMenuItem decrements to a 0-based index on confirm.
+                # A live FIGHT list stays 1-based on the requested slot.
+                if cursor != slot:
                     break
                 self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
             pokemon = self.state().get("pokemon") or {}
-            if self._battle_move_menu_open(pokemon) and not _already_used():
+            cursor = self._label_int(pokemon, "menu_state")
+            if (
+                self._battle_move_menu_open(pokemon)
+                and cursor == slot
+                and not _already_used()
+            ):
                 # SelectMenuItem saved the slot, then rejected 0 PP / disabled
                 # and reopened MoveSelectionMenu. Do not report the move as used.
                 committed = False
