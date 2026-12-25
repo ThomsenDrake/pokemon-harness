@@ -95,6 +95,15 @@ MAX_FAILED_GOTO_LINES = 6
 MAX_RECENT_EVENTS = 8
 MAX_RECENT_EVENT_CHARS = 160
 CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
+# Same Manhattan radius `_is_looping` uses for "still at this spot".
+CIRCUIT_BREAKER_NEIGHBORHOOD = 2
+# Settled overworld observations near the recorded tile without a local hover
+# loop. Longer than the 8-position loop window so a load can re-detect a live
+# stall before the note expires. Battle/menu/dialogue/warp turns do not count.
+CIRCUIT_BREAKER_IDLE_TURNS = 24
+_LEGACY_BREAKER_AT = re.compile(
+    r"at \((\d+),(\d+)\)(?: on (.+?) for many turns)?"
+)
 # After a map-id change, fade/walk-out can still hold the pre-warp tile.
 WARP_SETTLE_POLL_FRAMES = 8
 MAX_WARP_SETTLE_POLLS = 24
@@ -716,6 +725,9 @@ class GymAgent(PokemonAgent):
         # Last goto that stopped short of its tile because of a battle or
         # another observed interrupt. Factual only; never auto-resumed.
         self._pending_goto: dict[str, Any] | None = None
+        # Scoped same-spot stall observation. Factual; expires from live state.
+        self._circuit_breaker_note: dict[str, Any] | None = None
+        self._last_tool: dict[str, Any] | None = None
         # Bounded factual RAM-transition log shown as RECENT EVENTS.
         self._recent_events: list[str] = []
         self._wild_battles: dict[str, int] = {"won": 0, "fled": 0}
@@ -794,6 +806,9 @@ class GymAgent(PokemonAgent):
                 "tiles": self._encode_tiles(self._tiles),
                 "failed_gotos": self._encode_failed_gotos(self._failed_gotos),
                 "pending_goto": dict(self._pending_goto) if self._pending_goto else None,
+                "circuit_breaker": (
+                    dict(self._circuit_breaker_note) if self._circuit_breaker_note else None
+                ),
                 "recent_events": list(self._recent_events),
                 "wild_battles": dict(self._wild_battles),
                 "meta": self._meta.serialize(),
@@ -830,6 +845,10 @@ class GymAgent(PokemonAgent):
             self._tiles = self._parse_tiles(data.get("tiles"))
             self._failed_gotos = self._parse_failed_gotos(data.get("failed_gotos"))
             self._pending_goto = self._parse_pending_goto(data.get("pending_goto"))
+            self._circuit_breaker_note = self._parse_circuit_breaker(
+                data.get("circuit_breaker")
+            )
+            self._migrate_legacy_breaker_notes()
             self._recent_events = self._parse_recent_events(data.get("recent_events"))
             self._wild_battles = self._parse_wild_battles(data.get("wild_battles"))
             self._event_prev = None
@@ -959,6 +978,8 @@ class GymAgent(PokemonAgent):
             self._tiles = {}
             self._failed_gotos = []
             self._pending_goto = None
+            self._circuit_breaker_note = None
+            self._last_tool = None
             self._recent_events = []
             self._wild_battles = {"won": 0, "fled": 0}
             self._event_prev = None
@@ -1037,9 +1058,19 @@ class GymAgent(PokemonAgent):
             )
             return
         self.restore_history(history_from_payload(pending))
+        pokemon = state.get("pokemon") or {}
+        self._sync_circuit_breaker(
+            status, pokemon.get("x"), pokemon.get("y"), count_idle=False
+        )
         self._durable_memory_pending = None
         self._durable_memory_applied = True
-        self._durable_memory_dirty = False
+        loaded_notes = str(pending.get("notes") or "")
+        loaded_breaker = pending.get("circuit_breaker")
+        had_breaker = isinstance(loaded_breaker, dict) or CIRCUIT_BREAKER_PREFIX in loaded_notes
+        cleaned = CIRCUIT_BREAKER_PREFIX in loaded_notes or (
+            had_breaker and self._circuit_breaker_note is None
+        )
+        self._durable_memory_dirty = cleaned
         self._set_durable_anchor(status)
         self._remember_durable_owner(status, rom)
         # Disk memory can claim deliver-parcel after a lab visit that never
@@ -1242,6 +1273,9 @@ class GymAgent(PokemonAgent):
                 )
             else:
                 self._loop_streak = 0
+        breaker_line = self._format_circuit_breaker(status, x, y)
+        if breaker_line:
+            lines.append(breaker_line)
         event_lines = self._format_recent_events()
         if event_lines:
             lines.append("RECENT EVENTS:")
@@ -3805,6 +3839,16 @@ class GymAgent(PokemonAgent):
         return {"saved": True}
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        result = self._dispatch_tool(name, args)
+        self._last_tool = {
+            "name": name,
+            "args": dict(args) if isinstance(args, dict) else {},
+            "result": result,
+        }
+        self._sync_breaker_after_action(result)
+        return result
+
+    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "move":
             return self._tool_move(args.get("direction", "UP"), args.get("steps", 1))
         if name == "goto":
@@ -4476,33 +4520,248 @@ class GymAgent(PokemonAgent):
             self.emit("lifecycle", {"status": "cutscene_autoplay", "rounds": rounds})
         return rounds
 
+    def _parse_circuit_breaker(self, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        x, y = raw.get("x"), raw.get("y")
+        if not (isinstance(x, int) and isinstance(y, int) and x >= 0 and y >= 0):
+            return None
+        map_id = raw.get("map_id")
+        if map_id is not None and not isinstance(map_id, int):
+            return None
+        tx, ty = raw.get("tx"), raw.get("ty")
+        if tx is not None and not isinstance(tx, int):
+            tx = None
+        if ty is not None and not isinstance(ty, int):
+            ty = None
+        action = raw.get("action")
+        if not isinstance(action, str) or not action.strip():
+            action = "repeated overworld actions"
+        count = raw.get("count")
+        if not isinstance(count, int) or count < 1:
+            count = 1
+        idle = raw.get("idle")
+        if not isinstance(idle, int) or idle < 0:
+            idle = 0
+        map_name = raw.get("map_name")
+        return {
+            "map_id": map_id if isinstance(map_id, int) else None,
+            "map_name": map_name if isinstance(map_name, str) and map_name else None,
+            "x": x,
+            "y": y,
+            "tx": tx if isinstance(tx, int) and tx >= 0 else None,
+            "ty": ty if isinstance(ty, int) and ty >= 0 else None,
+            "action": action.strip()[:160],
+            "count": count,
+            "idle": idle,
+        }
+
+    def _parse_legacy_breaker_line(self, line: str) -> dict[str, Any] | None:
+        match = _LEGACY_BREAKER_AT.search(line)
+        if match is None:
+            return None
+        map_name = match.group(3).strip() if match.group(3) else None
+        return {
+            "map_id": None,
+            "map_name": map_name,
+            "x": int(match.group(1)),
+            "y": int(match.group(2)),
+            "tx": None,
+            "ty": None,
+            "action": "repeated overworld actions",
+            "count": 10,
+            "idle": 0,
+        }
+
+    def _migrate_legacy_breaker_notes(self) -> None:
+        kept: list[str] = []
+        found: list[str] = []
+        for line in self._notes.splitlines():
+            if line.startswith(CIRCUIT_BREAKER_PREFIX):
+                found.append(line)
+            else:
+                kept.append(line)
+        if not found:
+            return
+        self._notes = "\n".join(kept).strip()
+        self._durable_memory_dirty = True
+        if self._circuit_breaker_note is not None:
+            return
+        for line in reversed(found):
+            parsed = self._parse_legacy_breaker_line(line)
+            if parsed is not None:
+                self._circuit_breaker_note = parsed
+                return
+
+    def _clear_circuit_breaker(self) -> None:
+        if self._circuit_breaker_note is None:
+            return
+        self._circuit_breaker_note = None
+        self._durable_memory_dirty = True
+
+    def _breaker_map_matches(
+        self, breaker: dict[str, Any], map_id: Any, map_name: Any
+    ) -> bool:
+        recorded_id = breaker.get("map_id")
+        if isinstance(recorded_id, int) and isinstance(map_id, int):
+            return recorded_id == map_id
+        recorded_name = breaker.get("map_name")
+        if isinstance(recorded_name, str) and recorded_name and isinstance(map_name, str):
+            return recorded_name == map_name
+        return True
+
+    def _breaker_in_neighborhood(
+        self, breaker: dict[str, Any], x: Any, y: Any
+    ) -> bool:
+        if not (isinstance(x, int) and isinstance(y, int)):
+            return True
+        return (
+            abs(x - int(breaker["x"])) + abs(y - int(breaker["y"]))
+            <= CIRCUIT_BREAKER_NEIGHBORHOOD
+        )
+
+    def _last_breaker_action(self) -> tuple[str, int | None, int | None]:
+        last = self._last_tool
+        if not last:
+            return "repeated overworld actions", None, None
+        name = str(last.get("name") or "")
+        args = last.get("args") if isinstance(last.get("args"), dict) else {}
+        result = last.get("result") if isinstance(last.get("result"), dict) else {}
+        summary = self._history_action_summary(
+            [{"tool": name, "args": args, "result": result}]
+        )
+        tx = ty = None
+        if name == "goto":
+            raw_x, raw_y = args.get("x"), args.get("y")
+            if isinstance(raw_x, int) and isinstance(raw_y, int):
+                tx, ty = raw_x, raw_y
+        return (summary or name or "repeated overworld actions"), tx, ty
+
+    def _sync_circuit_breaker(
+        self,
+        status: dict[str, Any],
+        x: Any,
+        y: Any,
+        *,
+        count_idle: bool = True,
+    ) -> dict[str, Any] | None:
+        """Drop a breaker observation that live game state has made obsolete.
+
+        Hold through battle, dialogue, menus, cutscenes, and warps so the note
+        cannot flap off and on while the same stall is still in progress. Clear
+        when the player leaves the recorded map, walks outside the loop
+        neighborhood, or spends CIRCUIT_BREAKER_IDLE_TURNS settled overworld
+        observations nearby without that hover loop still being active.
+        """
+        self._migrate_legacy_breaker_notes()
+        breaker = self._circuit_breaker_note
+        if breaker is None:
+            return None
+        map_id = status.get("map_id")
+        map_name = status.get("map_name")
+        if not self._breaker_map_matches(breaker, map_id, map_name):
+            self._clear_circuit_breaker()
+            return None
+        warping = self._warp_in_progress()
+        if (
+            not warping
+            and isinstance(x, int)
+            and isinstance(y, int)
+            and not self._breaker_in_neighborhood(breaker, x, y)
+        ):
+            self._clear_circuit_breaker()
+            return None
+        if warping or status.get("battle") or self._loop_count_paused(status):
+            return breaker
+        if self._loop_streak > 0 and self._breaker_in_neighborhood(breaker, x, y):
+            if breaker.get("idle"):
+                breaker["idle"] = 0
+                self._durable_memory_dirty = True
+            return breaker
+        if not count_idle:
+            return breaker
+        idle = int(breaker.get("idle") or 0) + 1
+        breaker["idle"] = idle
+        self._durable_memory_dirty = True
+        if idle >= CIRCUIT_BREAKER_IDLE_TURNS:
+            self._clear_circuit_breaker()
+            return None
+        return breaker
+
+    def _format_circuit_breaker(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> str:
+        breaker = self._sync_circuit_breaker(status, x, y)
+        if breaker is None:
+            return ""
+        place = (
+            f"map {breaker['map_id']}"
+            if isinstance(breaker.get("map_id"), int)
+            else (breaker.get("map_name") or "unknown map")
+        )
+        line = (
+            f"{CIRCUIT_BREAKER_PREFIX} {place} ({breaker['x']},{breaker['y']})"
+        )
+        if isinstance(breaker.get("tx"), int) and isinstance(breaker.get("ty"), int):
+            line += f" target ({breaker['tx']},{breaker['ty']})"
+        action = breaker.get("action") or "repeated overworld actions"
+        count = int(breaker.get("count") or 1)
+        return f"{line} | action: {action} | failed {count}x"
+
+    def _sync_breaker_after_action(self, result: dict[str, Any]) -> None:
+        if self._circuit_breaker_note is None:
+            return
+        if result.get("entered_new_map"):
+            self._clear_circuit_breaker()
+            return
+        status = self._status()
+        x, y = self._position(status)
+        self._sync_circuit_breaker(status, x, y, count_idle=False)
+
     def _circuit_breaker(self, status: dict[str, Any]) -> bool:
-        """When the agent has looped for a long stretch, its own context is the
-        problem: repetitive history invites parroting and stale notes can carry
-        bad advice ('just press A'). Wipe both and state plainly what failed."""
+        """When the agent has looped for a long stretch, wipe parroting history
+        and record a scoped factual observation of what stalled and where."""
         if self._loop_streak < 10:
             return False
         if status.get("battle") or self._loop_count_paused(status):
             return False
         state = self.state()
         pokemon = state.get("pokemon") or {}
-        position = f"({pokemon.get('x')},{pokemon.get('y')}) on {status.get('map_name')}"
-        breaker_line = (
-            f"{CIRCUIT_BREAKER_PREFIX} I repeated the same actions at {position} for many "
-            "turns and they did NOT work. That approach is forbidden now. I must "
-            "physically move to a different coordinate that matches the GOAL text."
-        )
+        x, y = pokemon.get("x"), pokemon.get("y")
+        position = f"({x},{y}) on {status.get('map_name')}"
+        action, tx, ty = self._last_breaker_action()
+        streak = max(int(self._loop_streak), 1)
+        existing = self._circuit_breaker_note
+        count = streak
+        if (
+            existing is not None
+            and self._breaker_map_matches(
+                existing, status.get("map_id"), status.get("map_name")
+            )
+            and self._breaker_in_neighborhood(existing, x, y)
+        ):
+            count = int(existing.get("count") or 0) + streak
+        record = {
+            "map_id": status.get("map_id") if isinstance(status.get("map_id"), int) else None,
+            "map_name": status.get("map_name")
+            if isinstance(status.get("map_name"), str)
+            else None,
+            "x": x if isinstance(x, int) else 0,
+            "y": y if isinstance(y, int) else 0,
+            "tx": tx,
+            "ty": ty,
+            "action": action,
+            "count": count,
+            "idle": 0,
+        }
+        if not (isinstance(x, int) and isinstance(y, int)):
+            record = None
         with self._lock:
             self._history = [self._history[0]] if self._history else []
-            kept = [
-                line
-                for line in self._notes.splitlines()
-                if not line.startswith(CIRCUIT_BREAKER_PREFIX)
-            ]
-            kept.append(breaker_line)
-            # Keep every unrelated note. The breaker line is extra, not a reason
-            # to drop older scratchpad or human-steer text.
-            self._notes = "\n".join(kept).strip()
+            self._migrate_legacy_breaker_notes()
+            # Keep every unrelated note. The breaker observation is separate
+            # from the scratchpad so note() cannot truncate or revive it.
+            self._circuit_breaker_note = record
             self._durable_memory_dirty = True
         self._loop_streak = 0
         self.emit("lifecycle", {"status": "circuit_breaker", "position": position})
