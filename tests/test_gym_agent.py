@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import copy
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from env.symbols import parse_sym_file, read_pokemon_labels
+from harness.durable_memory import history_from_payload
 from harness.examples.gym_agent import (
     AUTO_SAVE_HINT,
     BIT_STANDING_ON_DOOR,
     DEFAULT_INGAME_SAVE_INTERVAL_SEC,
+    MAX_HISTORY_TURNS,
     SAVE_MENU_HINT,
     START_MENU_MAX_DEX,
     START_MENU_MAX_NO_DEX,
@@ -1879,4 +1883,223 @@ def test_observation_empty_bag_differs_from_unreadable_bag() -> None:
     assert "BAG: empty" not in missing_text
     assert "BAG:" not in missing_text
     assert "PC items: 2" in missing_text
+
+
+def _assistant_content_present(content: object) -> bool:
+    if content is None:
+        return False
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        return any(_assistant_content_present(chunk) if not isinstance(chunk, dict) else (
+            _assistant_content_present(chunk.get("text"))
+            or _assistant_content_present(chunk.get("thinking"))
+            or (chunk.get("type") not in {None, "text", "thinking"} and bool(chunk))
+        ) for chunk in content)
+    return bool(str(content).strip())
+
+
+def _assert_request_messages_are_sendable(messages: list[dict]) -> None:
+    pending_tool_ids: set[str] = set()
+    for message in messages:
+        role = message.get("role")
+        if role == "assistant":
+            tool_calls = message.get("tool_calls") or []
+            assert tool_calls or _assistant_content_present(message.get("content")), message
+            pending_tool_ids = {
+                str(tc["id"] if isinstance(tc, dict) else tc.id)
+                for tc in tool_calls
+            }
+            continue
+        if role == "tool":
+            tool_call_id = message.get("tool_call_id")
+            assert tool_call_id is not None and str(tool_call_id) in pending_tool_ids, message
+            pending_tool_ids.discard(str(tool_call_id))
+            continue
+        pending_tool_ids = set()
+    assert not pending_tool_ids
+
+
+def _empty_assistant_response(content: str | None) -> LLMResponse:
+    raw = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content, tool_calls=None))]
+    )
+    return LLMResponse(
+        provider="fake",
+        model="fake-model",
+        content="" if content is None else content,
+        reasoning=None,
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        latency_ms=1,
+        attempts=1,
+        raw_response=raw,
+    )
+
+
+def _play_turn_stack(agent: GymAgent, live: dict, chat) -> ExitStack:
+    stack = ExitStack()
+    for target, kwargs in (
+        ("_recover_lab_softlock", {"return_value": False}),
+        ("_step_off_frlg_pallet_door", {"return_value": False}),
+        ("_advance_frlg_oak_scene", {"return_value": False}),
+        ("_finish_frlg_lab_departure", {"return_value": False}),
+        ("_enter_frlg_route1_from_pallet", {"return_value": False}),
+        ("_autoplay_continue_save", {"return_value": 0}),
+        ("_maybe_restore_durable_memory", {}),
+        ("_maybe_commit_boot_snapshot", {}),
+        ("_autoplay_cutscene", {"return_value": 0}),
+        ("_autoplay_ingame_save", {"return_value": False}),
+        ("sequence", {}),
+        ("take_steering", {"return_value": []}),
+        ("screenshot_bytes", {"return_value": b"png"}),
+        ("emit", {}),
+        ("_write_overlay_status", {}),
+        ("should_stop", {"return_value": False}),
+        ("state", {"side_effect": lambda: live}),
+        ("_status", {"side_effect": lambda: live["status"]}),
+        ("_tool_goto", {"return_value": {
+            "arrived": True,
+            "position": {"x": 3, "y": 7, "map": 38, "map_name": "Red's House 2F"},
+        }}),
+    ):
+        stack.enter_context(patch.object(agent, target, **kwargs))
+    stack.enter_context(patch.object(agent._llm, "chat", side_effect=chat))
+    return stack
+
+
+def test_empty_assistant_reply_is_not_resent_on_reprompt() -> None:
+    """Mistral rejects assistant messages that have neither content nor tool_calls."""
+    agent = make_agent()
+    agent._continue_boot_done = True
+    agent._history = [_cached("sys")]
+    live = _live_state(38, "Red's House 2F", 3, 6)
+    calls: list[list[dict]] = []
+
+    def chat(messages: list[dict], **_: object) -> LLMResponse:
+        calls.append(copy.deepcopy(messages))
+        if len(calls) == 1:
+            return _empty_assistant_response("")
+        return _goto_response()
+
+    with _play_turn_stack(agent, live, chat):
+        assert agent._play_one_turn() is True
+
+    assert len(calls) == 2
+    _assert_request_messages_are_sendable(calls[1])
+    assert all(
+        not (
+            message.get("role") == "assistant"
+            and not (message.get("tool_calls") or [])
+            and not _assistant_content_present(message.get("content"))
+        )
+        for message in calls[1]
+    )
+
+
+def test_none_content_assistant_reply_is_not_resent_on_reprompt() -> None:
+    agent = make_agent()
+    agent._continue_boot_done = True
+    agent._history = [_cached("sys")]
+    live = _live_state(38, "Red's House 2F", 3, 6)
+    calls: list[list[dict]] = []
+
+    def chat(messages: list[dict], **_: object) -> LLMResponse:
+        calls.append(copy.deepcopy(messages))
+        if len(calls) == 1:
+            return _empty_assistant_response(None)
+        return _goto_response()
+
+    with _play_turn_stack(agent, live, chat):
+        assert agent._play_one_turn() is True
+
+    assert len(calls) == 2
+    _assert_request_messages_are_sendable(calls[1])
+
+
+def test_restore_history_drops_empty_assistant_and_orphaned_tool_results() -> None:
+    agent = make_agent()
+    agent.restore_history({
+        "history": [
+            _cached("sys"),
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "tool_call_id": "orphan", "content": "{}"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call-goto",
+                    "type": "function",
+                    "function": {"name": "goto", "arguments": "{}"},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "call-goto", "content": "{\"arrived\":true}"},
+            {"role": "assistant", "content": None},
+        ],
+        "notes": "",
+        "walls": {},
+        "meta": {},
+    })
+    _assert_request_messages_are_sendable(agent._history)
+    roles = [message["role"] for message in agent._history]
+    assert roles == ["system", "user", "assistant", "tool"]
+    assert agent._history[2]["tool_calls"][0]["id"] == "call-goto"
+    assert agent._history[3]["tool_call_id"] == "call-goto"
+
+
+def test_request_sanitizes_empty_assistant_left_in_history_after_trim() -> None:
+    agent = make_agent()
+    agent._continue_boot_done = True
+    history = [_cached("sys")]
+    for i in range(MAX_HISTORY_TURNS + 2):
+        history.append({"role": "user", "content": f"earlier-{i}"})
+        history.append({"role": "assistant", "content": f"goto({i})"})
+    history[-1] = {"role": "assistant", "content": ""}
+    agent._history = history
+    live = _live_state(38, "Red's House 2F", 3, 6)
+    calls: list[list[dict]] = []
+
+    def chat(messages: list[dict], **_: object) -> LLMResponse:
+        calls.append(copy.deepcopy(messages))
+        return _goto_response()
+
+    with _play_turn_stack(agent, live, chat):
+        assert agent._play_one_turn() is True
+
+    assert calls
+    _assert_request_messages_are_sendable(calls[0])
+    _assert_request_messages_are_sendable(agent._history)
+    assert len(agent._history) <= 1 + MAX_HISTORY_TURNS * 2
+
+
+def test_durable_restore_then_request_drops_empty_assistant_left_in_history() -> None:
+    agent = make_agent()
+    agent._continue_boot_done = True
+    agent._history = [
+        _cached("sys"),
+        {"role": "user", "content": "earlier"},
+        {"role": "assistant", "content": None},
+        {"role": "tool", "tool_call_id": "orphan", "content": "{}"},
+    ]
+    agent.restore_history(history_from_payload({
+        "notes": "keep notes",
+        "walls": {},
+        "world": {},
+        "meta": {},
+        "history": [{"role": "assistant", "content": ""}],
+    }))
+    live = _live_state(38, "Red's House 2F", 3, 6)
+    calls: list[list[dict]] = []
+
+    def chat(messages: list[dict], **_: object) -> LLMResponse:
+        calls.append(copy.deepcopy(messages))
+        return _goto_response()
+
+    with _play_turn_stack(agent, live, chat):
+        assert agent._play_one_turn() is True
+
+    assert agent._notes == "keep notes"
+    assert calls
+    _assert_request_messages_are_sendable(calls[0])
+    assert all(message.get("role") != "tool" for message in calls[0])
 

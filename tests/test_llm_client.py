@@ -285,3 +285,47 @@ def test_mistral_default_budget_covers_multi_day_stream(monkeypatch: pytest.Monk
     monkeypatch.setenv("POKEMON_LLM_PROVIDER", "mistral")
     monkeypatch.delenv("POKEMON_BUDGET_USD", raising=False)
     assert budget_usd_for_model("mistral-5-flash") == 100.0
+
+
+def test_llm_client_drops_empty_assistant_messages_before_send() -> None:
+    provider = FakeProvider([_response("goto(3,7)")])
+    client = LLMClient(provider, retry_policy=_retry_policy(), sleep_fn=lambda _: None)
+    original = [
+        {"role": "system", "content": "play"},
+        {"role": "user", "content": "observe"},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "Nothing happened — you must call exactly one tool."},
+        {"role": "assistant", "content": None},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "goto", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call-1", "content": "{}"},
+        {"role": "tool", "tool_call_id": "orphan", "content": "{}"},
+    ]
+
+    client.chat(original)
+
+    sent = provider.calls[0]["messages"]
+    assert sent == [
+        {"role": "system", "content": "play"},
+        {"role": "user", "content": "observe"},
+        {"role": "user", "content": "Nothing happened — you must call exactly one tool."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "goto", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call-1", "content": "{}"},
+    ]
+    assert original[2]["content"] == ""
+    assert len(provider.calls) == 1

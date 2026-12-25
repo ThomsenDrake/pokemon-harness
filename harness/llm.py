@@ -287,6 +287,100 @@ def gym_history_assistant_message(text: str) -> dict[str, Any]:
     }
 
 
+def assistant_content_present(content: Any) -> bool:
+    """True when assistant content is non-empty enough for providers such as Mistral."""
+    if content is None:
+        return False
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        return any(_assistant_content_chunk_present(chunk) for chunk in content)
+    if isinstance(content, dict):
+        return _assistant_content_chunk_present(content)
+    text = getattr(content, "text", None)
+    if isinstance(text, str) and text.strip():
+        return True
+    thinking = getattr(content, "thinking", None)
+    if thinking:
+        return assistant_content_present(thinking)
+    dump = getattr(content, "model_dump", None)
+    if callable(dump):
+        return assistant_content_present(dump())
+    return bool(str(content).strip())
+
+
+def _assistant_content_chunk_present(chunk: Any) -> bool:
+    if chunk is None:
+        return False
+    if isinstance(chunk, str):
+        return bool(chunk.strip())
+    if isinstance(chunk, dict):
+        kind = chunk.get("type")
+        if kind == "thinking":
+            return assistant_content_present(chunk.get("thinking"))
+        if "text" in chunk or kind in {None, "text"}:
+            return assistant_content_present(chunk.get("text"))
+        return bool(chunk)
+    return assistant_content_present(chunk)
+
+
+def _tool_call_id(tool_call: Any) -> str | None:
+    if isinstance(tool_call, dict):
+        value = tool_call.get("id")
+    else:
+        value = getattr(tool_call, "id", None)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def assistant_tool_calls(message: dict[str, Any]) -> list[Any]:
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list):
+        return tool_calls
+    return []
+
+
+def assistant_message_is_sendable(message: dict[str, Any]) -> bool:
+    return bool(assistant_tool_calls(message)) or assistant_content_present(message.get("content"))
+
+
+def sanitize_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop assistant turns with neither content nor tool_calls, and orphan tool results.
+
+    Mistral rejects those assistant payloads with HTTP 400. Dropping them must not
+    leave a tool result whose assistant tool_call is gone.
+    """
+    cleaned: list[dict[str, Any]] = []
+    pending_tool_ids: set[str] = set()
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "assistant":
+            pending_tool_ids = set()
+            if not assistant_message_is_sendable(message):
+                continue
+            cleaned.append(message)
+            pending_tool_ids = {
+                tool_id
+                for tool_id in (_tool_call_id(tool_call) for tool_call in assistant_tool_calls(message))
+                if tool_id
+            }
+            continue
+        if role == "tool":
+            tool_call_id = message.get("tool_call_id")
+            if tool_call_id is None or str(tool_call_id) not in pending_tool_ids:
+                continue
+            pending_tool_ids.discard(str(tool_call_id))
+            cleaned.append(message)
+            continue
+        pending_tool_ids = set()
+        cleaned.append(message)
+    return cleaned
+
+
 def _explicit_budget_usd() -> float | None:
     raw = os.environ.get("POKEMON_BUDGET_USD")
     if raw is None or not raw.strip():
@@ -374,6 +468,7 @@ class LLMClient:
         attempts = 0
         started_at = self._monotonic()
         self._wait_out_cooldown()
+        messages = sanitize_chat_messages(messages)
 
         while True:
             self._raise_if_cancelled()

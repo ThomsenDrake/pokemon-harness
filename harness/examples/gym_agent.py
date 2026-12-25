@@ -52,11 +52,13 @@ from harness.llm import (
     LLMClient,
     LLMResponseParseError,
     budget_usd_for_models,
+    assistant_content_present,
     gym_completion_kwargs,
     gym_history_assistant_message,
     gym_system_message,
     provider_from_env,
     resolve_agent_model,
+    sanitize_chat_messages,
 )
 from harness.meta import (
     FRLG_MILESTONES,
@@ -798,7 +800,7 @@ class GymAgent(PokemonAgent):
     def serialize_history(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "history": list(self._history),
+                "history": sanitize_chat_messages(list(self._history)),
                 "notes": self._notes,
                 "walls": {str(k): sorted(v) for k, v in self._walls.items()},
                 "world": {str(k): v for k, v in self._world.items()},
@@ -820,7 +822,7 @@ class GymAgent(PokemonAgent):
         with self._lock:
             history = data.get("history")
             if isinstance(history, list):
-                self._history = list(history)
+                self._history = sanitize_chat_messages(list(history))
             self._notes = str(data.get("notes") or "")
             walls = data.get("walls")
             if isinstance(walls, dict):
@@ -5045,7 +5047,7 @@ class GymAgent(PokemonAgent):
             ],
         }
         with self._lock:
-            messages: list[dict[str, Any]] = self._history + [user_msg]
+            messages: list[dict[str, Any]] = sanitize_chat_messages(self._history + [user_msg])
 
         model = self._meta.model()
         actions: list[dict[str, Any]] = []
@@ -5108,11 +5110,20 @@ class GymAgent(PokemonAgent):
                     break
                 if actions:
                     break
-                messages.append({"role": "assistant", "content": response.content})
+                # Mistral 400s if an assistant message has neither content nor tool_calls.
+                raw_content = getattr(raw_msg, "content", None)
+                if assistant_content_present(raw_content):
+                    messages.append({
+                        "role": "assistant",
+                        "content": _replay_assistant_content(raw_content),
+                    })
+                elif assistant_content_present(response.content):
+                    messages.append({"role": "assistant", "content": response.content})
                 messages.append({
                     "role": "user",
                     "content": "Nothing happened — you must call exactly one tool.",
                 })
+                messages = sanitize_chat_messages(messages)
                 continue
 
             messages.append({
@@ -5165,6 +5176,7 @@ class GymAgent(PokemonAgent):
             max_msgs = 1 + MAX_HISTORY_TURNS * 2
             if len(self._history) > max_msgs:
                 self._history = [self._history[0]] + self._history[-(MAX_HISTORY_TURNS * 2):]
+            self._history = sanitize_chat_messages(self._history)
 
         return not llm_failed
 
