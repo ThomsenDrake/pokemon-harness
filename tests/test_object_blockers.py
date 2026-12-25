@@ -354,6 +354,8 @@ def test_ledge_hop_respects_object_on_landing() -> None:
 
     result = _run_goto(agent, game, 2, 3)
     assert result["arrived"] is False
+    assert result.get("arrived_adjacent") is True
+    assert (game.x, game.y) != (2, 3)
     assert agent._walls.get(_MAP_ID, set()) == set()
     assert _blocker_tiles(agent, _MAP_ID) == {(2, 3)}
 
@@ -366,8 +368,8 @@ def test_ledge_hop_respects_object_on_landing() -> None:
         ledges={(1, 2): "DOWN", (2, 2): "DOWN", (3, 2): "DOWN"},
         objects=[{"x": 2, "y": 3, "stationary": True, "slot": 1}],
     )
-    bumped = _run_goto(bump_agent, bump_game, 2, 3)
-    assert bumped["arrived"] is False
+    bumped = _run_move(bump_agent, bump_game, "DOWN")
+    assert bumped["moved"] is False
     assert bump_agent._walls.get(_MAP_ID, set()) == set()
     assert _blocker_tiles(bump_agent, _MAP_ID) == {(2, 3)}
 
