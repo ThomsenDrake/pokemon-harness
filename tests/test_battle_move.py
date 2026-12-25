@@ -31,6 +31,13 @@ ACTION_MENU_LEFT_X = 0x09
 ACTION_MENU_RIGHT_X = 0x0F
 MOVE_MENU_Y = 0x0C
 MOVE_MENU_X = 0x05
+# pret PrintText / DisplayBattleMenu. Live battles keep hWY=0 the whole fight.
+TEXT_BOX_MESSAGE = 0x01
+TEXT_BOX_BATTLE_MENU = 0x0B
+TEXT_BOX_TWO_OPTION = 0x14
+TEXT_BOX_SAFARI_BATTLE_MENU = 0x1B
+WINDOW_BATTLE_Y = 0
+SAFARI_MENU_LEFT_X = 0x01
 
 
 class FakeGen1BattleMenu:
@@ -50,11 +57,22 @@ class FakeGen1BattleMenu:
         moves: tuple[int, int] = (TACKLE, TAIL_WHIP),
         pp: tuple[int, int] = (35, 30),
         struggle_menu_return_polls: int = 0,
+        intro_stuck: bool = False,
+        scramble_after_use: bool = False,
+        linger_menu_after_use: int = 0,
+        retain_menu_bytes: bool = False,
+        stale_menu_polls: int = 0,
+        text_during_stale: bool = False,
+        enemy_hp: int = 12,
+        wipe_on_use: bool = False,
+        leftover_move_cursor: bool = False,
+        next_prompt_after_use: str | None = None,
     ) -> None:
         self.ram: dict[int, int] = {}
         self.moves = list(moves) + [0, 0]
         self.pp = list(pp) + [0, 0]
-        self.enemy_hp = 12
+        self.enemy_hp = enemy_hp
+        self.enemy_max_hp = enemy_hp
         self.my_hp = 20
         self.phase = start
         self.open_delay_polls = open_delay_polls
@@ -62,7 +80,23 @@ class FakeGen1BattleMenu:
         self.presses: list[str] = []
         self.selected_move_id = 0
         self.fight_confirms = 0
-        self.my_loaded = start != "intro"
+        self.move_confirms = 0
+        self.my_loaded = start not in {"intro", "intro_stuck", "moves_unloaded"}
+        self.intro_stuck = intro_stuck or start == "intro_stuck"
+        self.scramble_after_use = scramble_after_use
+        self.linger_menu_after_use = linger_menu_after_use
+        self.retain_menu_bytes = retain_menu_bytes
+        self.stale_menu_polls = stale_menu_polls
+        self.text_during_stale = text_during_stale
+        self._stale_menu = 0
+        self.wipe_on_use = wipe_on_use
+        self.leftover_move_cursor = leftover_move_cursor or start == "moves_unloaded"
+        self.next_prompt_after_use = next_prompt_after_use
+        self.party_confirms = 0
+        self.learn_confirms = 0
+        self.safari_throws = 0
+        self.text_box_id = TEXT_BOX_BATTLE_MENU
+        self._linger_menu = 0
         self.struggle_menu_return_polls = struggle_menu_return_polls
         self._struggle_return = 0
         self.ram[W_IS_IN_BATTLE] = 1
@@ -74,10 +108,28 @@ class FakeGen1BattleMenu:
             self.ram[W_BATTLE_MON_PP + offset] = self.pp[offset]
         if start == "moves":
             self._open_move_menu()
-        elif start in {"text", "intro"}:
+        elif start in {"text", "intro", "intro_stuck", "moves_unloaded"}:
             self._show_text()
+            if self.leftover_move_cursor:
+                self._write_leftover_move_menu()
+        elif start == "faint_switch":
+            self.my_hp = 0
+            self._open_party_menu()
+        elif start == "party":
+            self._open_party_menu()
+        elif start == "item":
+            self._open_item_menu()
+        elif start == "yes_no":
+            self._open_yes_no()
+        elif start == "learn_move":
+            self._open_learn_menu()
+        elif start == "safari":
+            self.my_loaded = False
+            self._open_safari_menu()
         else:
             self._open_action_menu(cursor=0, column="left")
+        if leftover_move_cursor and start not in {"moves_unloaded", "intro", "intro_stuck", "text"}:
+            self._write_leftover_move_menu()
 
     def _num_moves(self) -> int:
         return sum(1 for move_id in self.moves if move_id)
@@ -92,18 +144,73 @@ class FakeGen1BattleMenu:
 
     def _show_text(self) -> None:
         self.phase = "text"
+        self.text_box_id = TEXT_BOX_MESSAGE
         self.ram[W_TOP_MENU_ITEM_Y] = 0
         self.ram[W_TOP_MENU_ITEM_X] = 0
         self.ram[W_CURRENT_MENU_ITEM] = 0
         self.ram[W_MAX_MENU_ITEM] = 0
 
+    def _write_leftover_move_menu(self) -> None:
+        # Previous battle left FIGHT-list bytes; intro text is what is actually up.
+        remembered = self.ram[W_PLAYER_MOVE_LIST_INDEX]
+        self.ram[W_TOP_MENU_ITEM_Y] = MOVE_MENU_Y
+        self.ram[W_TOP_MENU_ITEM_X] = MOVE_MENU_X
+        self.ram[W_CURRENT_MENU_ITEM] = remembered + 1
+        self.ram[W_MAX_MENU_ITEM] = self._num_moves() + 1
+
     def _open_action_menu(self, *, cursor: int, column: str) -> None:
         self.phase = "action"
+        self.text_box_id = TEXT_BOX_BATTLE_MENU
         self.ram[W_TOP_MENU_ITEM_Y] = ACTION_MENU_Y
         self.ram[W_TOP_MENU_ITEM_X] = ACTION_MENU_LEFT_X if column == "left" else ACTION_MENU_RIGHT_X
         self.ram[W_CURRENT_MENU_ITEM] = cursor
         self.ram[W_MAX_MENU_ITEM] = 1
         self._column = column
+
+    def _open_party_menu(self) -> None:
+        self.phase = "party"
+        self.text_box_id = TEXT_BOX_BATTLE_MENU
+        self.ram[W_TOP_MENU_ITEM_Y] = 0x01
+        self.ram[W_TOP_MENU_ITEM_X] = 0x00
+        self.ram[W_CURRENT_MENU_ITEM] = 0
+        self.ram[W_MAX_MENU_ITEM] = 0
+
+    def _open_item_menu(self) -> None:
+        self.phase = "item"
+        self.text_box_id = TEXT_BOX_BATTLE_MENU
+        self.ram[W_TOP_MENU_ITEM_Y] = 0x04
+        self.ram[W_TOP_MENU_ITEM_X] = 0x05
+        self.ram[W_CURRENT_MENU_ITEM] = 0
+        self.ram[W_MAX_MENU_ITEM] = 2
+
+    def _open_yes_no(self) -> None:
+        self.phase = "yes_no"
+        self.text_box_id = TEXT_BOX_TWO_OPTION
+        self.ram[W_TOP_MENU_ITEM_Y] = 0x08
+        self.ram[W_TOP_MENU_ITEM_X] = 0x01
+        self.ram[W_CURRENT_MENU_ITEM] = 0
+        self.ram[W_MAX_MENU_ITEM] = 1
+
+    def _open_safari_menu(self) -> None:
+        # pret Safari DisplayBattleMenu: Y=$0e, left X=1, BALL is cursor 0.
+        self.phase = "safari"
+        self.text_box_id = TEXT_BOX_SAFARI_BATTLE_MENU
+        self.ram[W_TOP_MENU_ITEM_Y] = ACTION_MENU_Y
+        self.ram[W_TOP_MENU_ITEM_X] = SAFARI_MENU_LEFT_X
+        self.ram[W_CURRENT_MENU_ITEM] = 0
+        self.ram[W_MAX_MENU_ITEM] = 1
+        self.safari_throws = getattr(self, "safari_throws", 0)
+
+    def _open_learn_menu(self) -> None:
+        # pret TryingToLearn: Y=8, X=5, 0-based cursor, max=wNumMovesMinusOne.
+        # WhichMoveToForgetText leaves wTextBoxID at MESSAGE_BOX.
+        self.phase = "learn_move"
+        self.text_box_id = TEXT_BOX_MESSAGE
+        self.ram[W_TOP_MENU_ITEM_Y] = 0x08
+        self.ram[W_TOP_MENU_ITEM_X] = 0x05
+        self.ram[W_CURRENT_MENU_ITEM] = 0
+        self.ram[W_MAX_MENU_ITEM] = 3
+        self.ram[W_MOVE_MENU_TYPE] = 0
 
     def _open_move_menu(self) -> None:
         self.phase = "moves"
@@ -135,11 +242,27 @@ class FakeGen1BattleMenu:
         # Frames pass on wait/state reads, not on the button that started FIGHT.
         if self.phase == "opening":
             self._maybe_finish_open()
+        elif self._stale_menu > 0:
+            self._stale_menu -= 1
+            if self._stale_menu == 0:
+                self.ram[W_TOP_MENU_ITEM_Y] = 0
+                self.ram[W_MAX_MENU_ITEM] = 0
+                self.ram[W_CURRENT_MENU_ITEM] = 0
+                self.text_box_id = TEXT_BOX_MESSAGE
+                if self.phase != "struggle_anim":
+                    self.phase = "anim"
         elif self.phase == "struggle_anim" and self._struggle_return > 0:
             self._struggle_return -= 1
             if self._struggle_return == 0:
                 # Opponent replied; the next action menu is ready.
                 self._open_action_menu(cursor=0, column="left")
+        elif self._linger_menu > 0:
+            self._linger_menu -= 1
+            if self._linger_menu == 0:
+                self.phase = "anim"
+                self.text_box_id = TEXT_BOX_MESSAGE
+                self.ram[W_TOP_MENU_ITEM_Y] = 0
+                self.ram[W_MAX_MENU_ITEM] = 0
 
     def state(self) -> dict:
         self._tick_open_delay()
@@ -154,6 +277,14 @@ class FakeGen1BattleMenu:
             "move_menu_type": self.ram.get(W_MOVE_MENU_TYPE, 0),
             "num_moves_minus_one": self.ram.get(W_NUM_MOVES_MINUS_ONE, 0),
             "in_battle": self.ram.get(W_IS_IN_BATTLE, 0),
+            "font_loaded": 1 if self.ram.get(W_IS_IN_BATTLE, 0) else 0,
+            # pret battle start writes hWY=0 and leaves the window up until the fight ends.
+            "window_y": WINDOW_BATTLE_Y if self.ram.get(W_IS_IN_BATTLE, 0) else 0x90,
+            "text_state": (
+                TEXT_BOX_MESSAGE
+                if self._stale_menu > 0 and self.text_during_stale
+                else self.text_box_id
+            ),
             "x": 4,
             "y": 5,
             "party_count": 1,
@@ -170,7 +301,7 @@ class FakeGen1BattleMenu:
                 "enemy_species": "Rattata",
                 "enemy_level": 3,
                 "enemy_hp": self.enemy_hp,
-                "enemy_max_hp": 12,
+                "enemy_max_hp": self.enemy_max_hp,
             }
             # pret loads wBattleMon after wIsInBattle is already set.
             if self.my_loaded:
@@ -210,8 +341,22 @@ class FakeGen1BattleMenu:
             return
         if self.phase == "text":
             if button in {"A", "B"}:
+                if self.intro_stuck:
+                    return
                 self.my_loaded = True
                 self._open_action_menu(cursor=0, column="left")
+            return
+        if self.phase == "safari":
+            if button == "A" and self.ram[W_CURRENT_MENU_ITEM] == 0:
+                # Live Safari menu: A on BALL throws. A failed catch reopens it.
+                self.safari_throws += 1
+            return
+        if self.phase in {"party", "item", "yes_no", "learn_move"}:
+            if button == "A":
+                if self.phase == "party":
+                    self.party_confirms += 1
+                elif self.phase == "learn_move":
+                    self.learn_confirms += 1
             return
         if self.phase == "action":
             self._press_action(button)
@@ -219,7 +364,31 @@ class FakeGen1BattleMenu:
         if self.phase == "moves":
             self._press_moves(button)
             return
-        if self.phase in {"anim", "struggle_anim"} and button == "A":
+        if self._stale_menu > 0 and button == "A" and self.text_during_stale:
+            self._stale_menu = 0
+            self.ram[W_TOP_MENU_ITEM_Y] = 0
+            self.ram[W_MAX_MENU_ITEM] = 0
+            self.ram[W_CURRENT_MENU_ITEM] = 0
+            if self.phase != "struggle_anim":
+                self.phase = "anim"
+            self.text_box_id = TEXT_BOX_MESSAGE
+            return
+        if self.phase in {"anim", "struggle_anim", "wipe"} and button == "A":
+            if self.phase == "wipe" or self.wipe_on_use:
+                self.my_hp = 0
+                self.phase = "done"
+                self.ram[W_IS_IN_BATTLE] = 0
+                return
+            if self.next_prompt_after_use == "action":
+                self._open_action_menu(cursor=0, column="left")
+                return
+            if self.next_prompt_after_use == "faint_switch":
+                self.my_hp = 0
+                self._open_party_menu()
+                return
+            if self.next_prompt_after_use == "learn_move":
+                self._open_learn_menu()
+                return
             self.phase = "done"
             self.ram[W_IS_IN_BATTLE] = 0
 
@@ -249,8 +418,14 @@ class FakeGen1BattleMenu:
                     self.ram[W_PLAYER_MOVE_NUM] = STRUGGLE
                     self.selected_move_id = STRUGGLE
                     self.enemy_hp = max(0, self.enemy_hp - 2)
-                    self.ram[W_TOP_MENU_ITEM_Y] = 0
-                    self.ram[W_MAX_MENU_ITEM] = 0
+                    if self.retain_menu_bytes or self.stale_menu_polls:
+                        # Live RAM keeps the action-menu coordinates through
+                        # AnyMoveToSelect's pause.
+                        self._stale_menu = self.stale_menu_polls or 3
+                    else:
+                        self.text_box_id = TEXT_BOX_MESSAGE
+                        self.ram[W_TOP_MENU_ITEM_Y] = 0
+                        self.ram[W_MAX_MENU_ITEM] = 0
                     if self.struggle_menu_return_polls:
                         self.phase = "struggle_anim"
                         self._struggle_return = self.struggle_menu_return_polls
@@ -297,6 +472,7 @@ class FakeGen1BattleMenu:
             self.ram[W_PLAYER_SELECTED_MOVE] = move_id
             self.ram[W_PLAYER_MOVE_NUM] = move_id
             self.selected_move_id = move_id
+            self.move_confirms += 1
             if self.pp[index] <= 0:
                 # pret SelectMenuItem .noPP: keep the highlighted id/slot and
                 # reopen MoveSelectionMenu instead of committing the turn.
@@ -306,7 +482,31 @@ class FakeGen1BattleMenu:
             self._write_moves()
             if move_id == TACKLE:
                 self.enemy_hp = max(0, self.enemy_hp - 4)
-            self.phase = "anim"
+            if self.wipe_on_use:
+                self.my_hp = 0
+            if self.scramble_after_use:
+                # Live false-failure: PP already dropped, but leftover menu
+                # bytes no longer look like the FIGHT list or action menu.
+                self.phase = "anim"
+                self.text_box_id = TEXT_BOX_MESSAGE
+                self.ram[W_TOP_MENU_ITEM_Y] = 0x03
+                self.ram[W_TOP_MENU_ITEM_X] = 0x02
+                self.ram[W_CURRENT_MENU_ITEM] = 7
+                self.ram[W_MAX_MENU_ITEM] = 4
+                return
+            if self.linger_menu_after_use:
+                self.phase = "linger_moves"
+                self._linger_menu = self.linger_menu_after_use
+                self._open_move_menu()
+                return
+            self.phase = "wipe" if self.wipe_on_use else "anim"
+            if self.retain_menu_bytes or self.stale_menu_polls:
+                # pret leaves Y/X/max in place and stores the 0-based slot.
+                self._stale_menu = self.stale_menu_polls or 3
+                if self.text_during_stale:
+                    self.text_box_id = TEXT_BOX_MESSAGE
+                return
+            self.text_box_id = TEXT_BOX_MESSAGE
             self.ram[W_TOP_MENU_ITEM_Y] = 0
             self.ram[W_MAX_MENU_ITEM] = 0
 
@@ -480,3 +680,379 @@ def test_battle_move_reports_automatic_struggle() -> None:
     assert "error" not in result
     # One FIGHT confirm: a timeout retry must not start a second Struggle turn.
     assert game.fight_confirms == 1
+
+
+def _phase_state(
+    *,
+    in_battle: int = 1,
+    my: dict | None = None,
+    enemy_hp: int = 12,
+    top_y: int = 0,
+    top_x: int = 0,
+    cursor: int = 0,
+    max_item: int = 0,
+    font_loaded: int = 0,
+    window_y: int = 0x90,
+    party_hp: int = 20,
+    move_menu_type: int = 0,
+    battle: bool = True,
+    text_state: int | None = None,
+) -> dict:
+    battle_obj = None
+    if battle:
+        battle_obj = {
+            "kind": "wild",
+            "enemy_species": "Rattata",
+            "enemy_hp": enemy_hp,
+            "enemy_max_hp": 12,
+        }
+        if my is not None:
+            battle_obj["my"] = my
+    return {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {
+            "in_battle": in_battle,
+            "top_menu_y": top_y,
+            "top_menu_x": top_x,
+            "menu_state": cursor,
+            "max_menu_item": max_item,
+            "font_loaded": font_loaded,
+            "window_y": window_y,
+            "move_menu_type": move_menu_type,
+            **({"text_state": text_state} if text_state is not None else {}),
+        },
+        "status": {
+            "battle": battle_obj,
+            "party": [
+                {
+                    "slot": 1,
+                    "species": "Squirtle",
+                    "nickname": "SQUIRTLE",
+                    "level": 5,
+                    "hp": party_hp,
+                    "max_hp": 20,
+                    "moves": [{"slot": 1, "name": "Tackle", "pp": 35}],
+                }
+            ],
+        },
+    }
+
+
+def test_battle_phase_detects_intro_menus_and_endings() -> None:
+    agent = make_agent()
+    loaded = {
+        "species": "Squirtle",
+        "level": 5,
+        "hp": 20,
+        "max_hp": 20,
+        "moves": [{"slot": 1, "name": "Tackle", "pp": 35}],
+    }
+    assert agent._battle_phase(_phase_state(my=None)) == "intro"
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=None,
+                top_y=MOVE_MENU_Y,
+                top_x=MOVE_MENU_X,
+                cursor=1,
+                max_item=3,
+                window_y=0,
+            )
+        )
+        == "intro"
+    )
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=loaded,
+                top_y=ACTION_MENU_Y,
+                top_x=ACTION_MENU_LEFT_X,
+                max_item=1,
+                window_y=0,
+            )
+        )
+        == "action_menu"
+    )
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=None,
+                top_y=ACTION_MENU_Y,
+                top_x=SAFARI_MENU_LEFT_X,
+                max_item=1,
+                window_y=0,
+                text_state=TEXT_BOX_SAFARI_BATTLE_MENU,
+            )
+        )
+        == "safari_menu"
+    )
+    assert agent._battle_phase(_phase_state(my=loaded, font_loaded=1, window_y=0x60)) == "text"
+    assert (
+        agent._battle_phase(
+            _phase_state(my=loaded, top_y=ACTION_MENU_Y, top_x=ACTION_MENU_LEFT_X, max_item=1)
+        )
+        == "action_menu"
+    )
+    assert (
+        agent._battle_phase(
+            _phase_state(
+                my=loaded,
+                top_y=MOVE_MENU_Y,
+                top_x=MOVE_MENU_X,
+                cursor=1,
+                max_item=3,
+            )
+        )
+        == "move_select"
+    )
+    assert agent._battle_phase(_phase_state(my=loaded, top_y=1, top_x=0, max_item=0)) == "party_menu"
+    assert agent._battle_phase(_phase_state(my=loaded, top_y=4, top_x=5, max_item=2)) == "item_menu"
+    fainted = {**loaded, "hp": 0}
+    assert agent._battle_phase(_phase_state(my=fainted, top_y=1, top_x=0, party_hp=0)) == "faint_switch"
+    assert agent._battle_phase(_phase_state(my=loaded, top_y=8, top_x=1, max_item=1)) == "yes_no"
+    assert (
+        agent._battle_phase(
+            _phase_state(my=loaded, top_y=8, top_x=5, cursor=0, max_item=3)
+        )
+        == "learn_move"
+    )
+    assert agent._battle_phase(_phase_state(my=loaded)) == "resolving"
+    wiped = {**loaded, "hp": 0}
+    assert agent._battle_phase(_phase_state(my=wiped, party_hp=0)) == "text"
+    assert agent._battle_phase(_phase_state(in_battle=0, battle=False, my=None)) == "ended"
+    assert (
+        agent._battle_phase(_phase_state(in_battle=0, battle=False, my=None, party_hp=0))
+        == "blackout"
+    )
+
+
+def test_battle_move_none_active_mon_is_transition_not_slot_error() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="moves_unloaded")
+    assert "my" not in (game.state()["status"]["battle"] or {})
+    result = _run_battle_move(agent, game, 1)
+    assert "error" not in result
+    # Leftover FIGHT bytes must not stall intro or look like a slot error.
+    assert game.my_loaded
+    assert game.selected_name == "Tackle"
+    assert result.get("selected_move") == "Tackle"
+    assert game.move_confirms == 1
+
+
+def test_battle_move_stuck_intro_returns_transition() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="intro_stuck")
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "in_transition"
+    assert result.get("phase") == "intro"
+    assert "error" not in result
+    assert game.selected_move_id == 0
+
+
+def test_battle_move_leftover_intro_cursor_still_advances() -> None:
+    """A leftover FIGHT cursor must not freeze a new encounter before wBattleMon loads."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="intro", leftover_move_cursor=True)
+    assert "my" not in (game.state()["status"]["battle"] or {})
+    assert game.state()["pokemon"]["top_menu_y"] == MOVE_MENU_Y
+    result = _run_battle_move(agent, game, 1)
+    assert "A" in game.presses
+    assert game.my_loaded
+    assert game.selected_name == "Tackle"
+    assert result.get("selected_move") == "Tackle"
+    assert "error" not in result
+
+
+def test_battle_move_stuck_intro_with_leftover_cursor_returns_transition() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="intro_stuck", leftover_move_cursor=True)
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "in_transition"
+    assert result.get("phase") == "intro"
+    assert "error" not in result
+    assert game.move_confirms == 0
+    assert game.selected_move_id == 0
+
+
+def test_battle_move_faint_switch_does_not_choose_or_error() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="faint_switch")
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "in_transition"
+    assert result.get("phase") == "faint_switch"
+    assert "error" not in result
+    assert game.presses == []
+    assert game.move_confirms == 0
+
+
+def test_battle_move_pp_drop_overrides_scrambled_menu_failure() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", scramble_after_use=True)
+    result = _run_battle_move(agent, game, 1)
+    assert game.pp[0] == 34
+    assert game.selected_name == "Tackle"
+    assert "error" not in result
+    assert result.get("selected_move") == "Tackle"
+    assert game.move_confirms == 1
+    assert game.fight_confirms == 1
+
+
+def test_battle_move_does_not_double_execute_after_pp_drop() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", linger_menu_after_use=3)
+    result = _run_battle_move(agent, game, 1)
+    assert game.pp[0] == 34
+    assert game.move_confirms == 1
+    assert game.fight_confirms == 1
+    assert "error" not in result
+    assert result.get("selected_move") == "Tackle"
+
+
+def test_battle_move_safari_menu_does_not_throw_ball() -> None:
+    """Safari never loads wBattleMon; battle_move must not confirm BALL."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="safari")
+    assert "my" not in (game.state()["status"]["battle"] or {})
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "in_transition"
+    assert result.get("phase") == "safari_menu"
+    assert "error" not in result
+    assert game.presses == []
+    assert game.safari_throws == 0
+    again = _run_battle_move(agent, game, 1)
+    assert again.get("phase") == "safari_menu"
+    assert game.safari_throws == 0
+
+
+def test_battle_move_forget_list_sends_no_buttons() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="learn_move")
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("status") == "in_transition"
+    assert result.get("phase") == "learn_move"
+    assert game.presses == []
+    assert game.move_confirms == 0
+
+
+def test_battle_move_slot_2_flushes_despite_stale_move_menu_bytes() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", retain_menu_bytes=True, stale_menu_polls=3)
+    result = _run_battle_move(agent, game, 2)
+    assert game.selected_name == "Tail Whip"
+    assert game.pp[1] == 29
+    assert "error" not in result
+    assert result.get("selected_move") == "Tail Whip"
+    assert game.move_confirms == 1
+    # Flush must leave the leftover FIGHT list and finish the turn.
+    assert game.phase in {"anim", "done"}
+
+
+def test_battle_move_struggle_waits_out_stale_action_menu_bytes() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(
+        start="action",
+        pp=(0, 0),
+        retain_menu_bytes=True,
+        stale_menu_polls=3,
+        struggle_menu_return_polls=2,
+    )
+    result = _run_battle_move(agent, game, 1)
+    assert result.get("struggle") is True
+    assert "error" not in result
+    assert game.fight_confirms == 1
+    # Leftover action-menu bytes must not stop the flush on the no-moves pause.
+    assert game._stale_menu == 0
+    assert game.phase in {"anim", "struggle_anim", "action", "done"}
+
+
+def test_battle_move_advances_text_while_stale_action_menu_bytes_remain() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(
+        start="action",
+        retain_menu_bytes=True,
+        stale_menu_polls=4,
+        text_during_stale=True,
+    )
+    result = _run_battle_move(agent, game, 1)
+    assert game.selected_name == "Tackle"
+    assert game.pp[0] == 34
+    assert "error" not in result
+    assert "A" in game.presses
+    assert game.phase in {"anim", "done"}
+
+
+def test_battle_move_knockout_records_zero_enemy_hp_and_won() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", enemy_hp=4)
+    result = _run_battle_move(agent, game, 1)
+    assert game.enemy_hp == 0
+    assert result.get("battle_over") is True
+    assert result.get("outcome") == "won"
+    assert "error" not in result
+
+
+def test_battle_move_wipe_advances_loss_text_instead_of_stalling() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", wipe_on_use=True)
+    result = _run_battle_move(agent, game, 1)
+    assert game.my_hp == 0
+    assert "A" in game.presses
+    assert result.get("battle_over") is True
+    assert result.get("outcome") == "blackout"
+    # A later call after the flag clears is simply not in battle.
+    again = _run_battle_move(agent, game, 1)
+    assert again.get("error") == "not in battle"
+
+
+def test_battle_move_visible_window_does_not_confirm_next_action_menu() -> None:
+    """Live battles keep hWY=0; cleanup must stop at the next FIGHT menu."""
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", next_prompt_after_use="action")
+    result = _run_battle_move(agent, game, 1)
+    assert game.pp[0] == 34
+    assert game.selected_name == "Tackle"
+    assert "error" not in result
+    assert game.fight_confirms == 1
+    assert game.move_confirms == 1
+    assert game.phase == "action"
+    assert game.state()["pokemon"]["window_y"] == WINDOW_BATTLE_Y
+    assert game.state()["pokemon"]["text_state"] == TEXT_BOX_BATTLE_MENU
+
+
+def test_battle_move_visible_window_does_not_confirm_faint_switch() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", next_prompt_after_use="faint_switch")
+    result = _run_battle_move(agent, game, 1)
+    assert game.pp[0] == 34
+    assert "error" not in result
+    assert game.fight_confirms == 1
+    assert game.move_confirms == 1
+    assert game.party_confirms == 0
+    assert game.phase == "party"
+    assert result.get("my_hp") == 0
+
+
+def test_battle_move_visible_window_does_not_confirm_learn_move() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action", next_prompt_after_use="learn_move")
+    result = _run_battle_move(agent, game, 1)
+    assert game.pp[0] == 34
+    assert "error" not in result
+    assert game.fight_confirms == 1
+    assert game.move_confirms == 1
+    assert game.learn_confirms == 0
+    assert game.phase == "learn_move"
+
+
+def test_history_summary_shows_battle_transition() -> None:
+    agent = make_agent()
+    summary = agent._history_action_summary(
+        [
+            {
+                "tool": "battle_move",
+                "args": {"slot": 1},
+                "result": {"status": "in_transition", "phase": "intro"},
+            }
+        ]
+    )
+    assert summary == 'battle_move("slot":1) -> in_transition(intro)'
