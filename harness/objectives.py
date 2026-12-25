@@ -191,6 +191,72 @@ STEPS = {
     "complete": Step("Champion defeated", "Campaign complete.", "", "", ""),
 }
 
+# Maps where the current objective is carried out. Used to keep unused-exit
+# labels factual while that work is still unfinished on this map.
+OBJECTIVE_MAPS: dict[str, tuple[int, ...]] = {
+    "leave-bedroom": (38,),
+    "exit-house": (37,),
+    "get-starter": (0, 40),
+    "route-1": (12,),
+    "viridian-city": (1,),
+    "deliver-parcel": (40, 42),
+    "route-2": (13,),
+    "viridian-forest": (47, 50, 51),
+    "pewter-city": (2,),
+    "pewter-gym": (54,),
+    "boulder-badge": (54,),
+    "route3": (14,),
+    "moon": (15, 59, 68),
+    "fossil": (59, 60, 61),
+    "cerulean": (3,),
+    "cerulean-gym": (65,),
+    "cascade-badge": (65,),
+    "bridge": (35,),
+    "route25": (36,),
+    "bill": (88,),
+    "house": (62,),
+    "route5": (16,),
+    "route6": (16, 17, 70, 71, 73, 74, 119),
+    "vermilion": (5,),
+    "captain": (5, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104),
+    "vermilion-gym": (92,),
+    "thunder-badge": (92,),
+    "tunnel": (20, 21, 81, 82, 232),
+    "lavender": (4,),
+    "celadon": (6,),
+    "celadon-gym": (134,),
+    "rainbow-badge": (134,),
+    "hideout": (135, 199, 200, 201, 202, 203),
+    "scope": (199, 200, 201, 202, 203),
+    "fuji": (142, 143, 144, 145, 146, 147, 148),
+    "flute": (149,),
+    "snorlax": (23, 27),
+    "fuchsia": (7,),
+    "fuchsia-gym": (157,),
+    "soul-badge": (157,),
+    "saffron": (10,),
+    "silph": (181, 207, 208, 209, 210, 211, 212, 213, 233, 234, 235, 236),
+    "saffron-gym": (178,),
+    "marsh-badge": (178,),
+    "surf-hm": (156, 217, 218, 219, 220, 221, 222, 223, 224, 225),
+    "cinnabar": (8, 32),
+    "secret": (165, 214, 215, 216),
+    "cinnabar-gym": (166,),
+    "volcano-badge": (166,),
+    "viridian": (1,),
+    "viridian-gym": (45,),
+    "earth-badge": (45,),
+    "teeth": (156, 217, 218, 219, 220),
+    "strength-hm": (155,),
+    "road": (33, 34, 193),
+    "plateau": (9, 108, 174, 194, 198),
+    "lorelei": (9, 174, 245),
+    "bruno": (246,),
+    "agatha": (247,),
+    "lance": (113,),
+    "champion": (120,),
+}
+
 
 @dataclass(frozen=True)
 class Objective:
@@ -200,6 +266,7 @@ class Objective:
     progress: tuple[str, ...] = ()
     # Use the same validated snapshot for selection and exploration tracking.
     bits: int = field(default=0, repr=False, compare=False)
+    maps: tuple[int, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def step(self) -> Step:
@@ -260,7 +327,9 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
 
     def goal(key: str, **advances: bool) -> Objective:
         progress = tuple(k for k, value in advances.items() if value)
-        return Objective(key, chapter, tuple(done), progress, bits=events)
+        return Objective(
+            key, chapter, tuple(done), progress, bits=events, maps=OBJECTIVE_MAPS.get(key, ())
+        )
 
     def gym(key: str, room: int) -> Objective:
         return goal(milestone if room in maps else key)

@@ -3,6 +3,13 @@
 ## 2026-12-25
 
 ### Fixed
+- `harness/examples/gym_agent.py` — `goto` to a non-walkable object, sprite, or impassable background tile now paths to the nearest reachable adjacent tile and faces the target instead of returning `no_path`. The result tells the model it arrived adjacent and should press A; A is not pressed automatically. If no adjacent tile is reachable, `goto` still returns `no_path`. The `goto` tool description notes this in one line.
+- `harness/objectives.py`, `harness/examples/gym_agent.py` — campaign objectives now carry the map ids where that objective is carried out. While the current objective is unfinished and those maps include the current map, EXITS still lists each warp factually but omits the `not taken yet` lure. Other maps keep the unused-exit label.
+
+### Added
+- `tests/test_goto_interact.py` — `goto` to a solid tile ends adjacent and facing it without pressing A, an unreachable solid tile still returns `no_path`, and the EXITS line drops `not taken yet` only when the objective's maps include the current map.
+
+### Fixed
 - `harness/objectives.py`, `harness/meta.py`, `harness/examples/gym_agent.py` — malformed or missing campaign snapshot fields (`event_bits`, party `moves`) and exceptions during objective selection no longer escape the Gym Agent turn. Evaluation keeps the previous objective and hint counters, logs one `objective_error` per occurrence, and the turn continues. `_tick_objective` also swallows later guidance failures so a bad tick cannot idle the live loop.
 - `env/gamestate.py` preserves the main game snapshot when an optional campaign read fails. `harness/meta.py` and the Gym Agent keep the last valid objective, pause hint counters and log `objective_error` until evaluation succeeds. Tests cover recovery during play, town visits and the Saffron gate.
 
