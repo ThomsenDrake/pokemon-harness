@@ -189,6 +189,35 @@ def memory_mismatch_reason(stored: dict[str, Any], current: dict[str, Any]) -> s
     return None
 
 
+def geography_mismatch_reason(stored: dict[str, Any], current: dict[str, Any]) -> str | None:
+    """Why live geography must not be merged. Play time may be ahead of the save.
+
+    Learned warps are ROM facts. A `.live` snapshot written after the last
+    in-game save is expected to carry a later clock, and Continue may roll
+    WRAM back to that save. Trainer and ROM identity still have to match.
+    """
+    stored_copy = dict(stored)
+    current_copy = dict(current)
+    for payload in (stored_copy, current_copy):
+        payload.pop("play_time", None)
+        payload.pop("play_minutes", None)
+    return memory_mismatch_reason(stored_copy, current_copy)
+
+
+def merge_learned_warps(
+    committed: dict[str, Any],
+    live: dict[str, Any],
+) -> tuple[dict[str, Any], int]:
+    """Keep committed warps and add keys that exist only in the live snapshot."""
+    merged = dict(committed)
+    added = 0
+    for key, value in live.items():
+        if key not in merged:
+            merged[key] = value
+            added += 1
+    return merged, added
+
+
 def durable_payload(
     history: dict[str, Any],
     *,
