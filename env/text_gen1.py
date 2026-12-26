@@ -42,9 +42,19 @@ START_MENU_MAX_NO_DEX = 6
 START_MENU_MAX_DEX = 7
 START_MENU_BOX_LEFT = 10
 BATTLE_ACTION_MENU_Y = 0x0E
+# pret MoveSelectionMenu regular list: cursor X/Y after the joined TYPE box.
+FIGHT_MOVE_MENU_Y = 0x0C
+FIGHT_MOVE_MENU_X = 0x05
+# pret PartyMenuInit. Names sit on even rows; the cursor is on the odd row below.
+PARTY_MENU_Y = 0x01
+PARTY_MENU_X = 0x00
+PARTY_MENU_LAST_ROW = 11
 TILE_BORDER_TL = 0x79
+TILE_BORDER_H = 0x7A
 TILE_BORDER_V = 0x7C
 TILE_BORDER_TR = 0x7B
+TILE_BORDER_BL = 0x7D
+TILE_BORDER_BR = 0x7E
 TILE_LETTER_P = 0x8F
 TILE_CURSOR = 0xED
 TILE_CURSOR_HOLLOW = 0xEC
@@ -240,22 +250,163 @@ def decode_tile(tile: int) -> str | None:
     return _TILE_CHARS.get(tile)
 
 
-def decode_tilemap(tiles: list[int] | bytes) -> str:
-    """Decode drawn font tiles from a 20x18 wTileMap into one compact string."""
+def _tile_at(tiles: list[int] | bytes, row: int, col: int) -> int:
+    return int(tiles[row * TILEMAP_WIDTH + col])
+
+
+def find_text_boxes(tiles: list[int] | bytes) -> list[tuple[int, int, int, int]]:
+    """Return drawn text boxes as (top, left, bottom, right) inclusive corners.
+
+    pret TextBoxBorder writes ┌─┐ / │ │ / └─┘. Battle HUD names and HP digits
+    sit outside those borders, so they are not treated as a box.
+    """
     if len(tiles) < TILEMAP_SIZE:
-        return ""
+        return []
+    boxes: list[tuple[int, int, int, int]] = []
+    for top in range(TILEMAP_HEIGHT):
+        for left in range(TILEMAP_WIDTH):
+            if _tile_at(tiles, top, left) != TILE_BORDER_TL:
+                continue
+            right = left + 1
+            while right < TILEMAP_WIDTH and _tile_at(tiles, top, right) == 0x7A:
+                right += 1
+            if right >= TILEMAP_WIDTH or _tile_at(tiles, top, right) != TILE_BORDER_TR:
+                continue
+            bottom = top + 1
+            while bottom < TILEMAP_HEIGHT and _tile_at(tiles, bottom, left) == TILE_BORDER_V:
+                bottom += 1
+            if bottom >= TILEMAP_HEIGHT or _tile_at(tiles, bottom, left) != 0x7D:
+                continue
+            if _tile_at(tiles, bottom, right) != 0x7E:
+                continue
+            if any(_tile_at(tiles, row, right) != TILE_BORDER_V for row in range(top + 1, bottom)):
+                continue
+            if any(_tile_at(tiles, bottom, col) != 0x7A for col in range(left + 1, right)):
+                continue
+            boxes.append((top, left, bottom, right))
+    boxes.sort()
+    return boxes
+
+
+def _decode_box_interior(
+    tiles: list[int] | bytes, top: int, left: int, bottom: int, right: int
+) -> list[str]:
+    return _decode_region(tiles, top + 1, left + 1, bottom - 1, right - 1)
+
+
+def _decode_region(
+    tiles: list[int] | bytes, top: int, left: int, bottom: int, right: int
+) -> list[str]:
+    """Decode an inclusive tile rectangle. Border and unknown tiles are skipped."""
     lines: list[str] = []
-    for row in range(TILEMAP_HEIGHT):
+    for row in range(top, bottom + 1):
         chars: list[str] = []
-        start = row * TILEMAP_WIDTH
-        for col in range(TILEMAP_WIDTH):
-            decoded = decode_tile(int(tiles[start + col]))
+        for col in range(left, right + 1):
+            decoded = decode_tile(_tile_at(tiles, row, col))
             if decoded is None:
                 continue
             chars.append(decoded)
         text = " ".join("".join(chars).split())
         if text:
             lines.append(text)
+    return lines
+
+
+def fight_move_list_drawn(tiles: list[int] | bytes | None) -> bool:
+    """True when the regular Fight list is joined to the TYPE/PP box.
+
+    pret MoveSelectionMenu draws a box at (4,12), then writes ─ at the
+    top-left and ┘ at (10,12). PrintMenuItem's TYPE box then covers row 12
+    columns 0-10, so find_text_boxes sees the details panel and misses the
+    move names. Mimic and relearn lists keep a complete ┌ box and stay on
+    the normal path.
+    """
+    if not tiles or len(tiles) < TILEMAP_SIZE:
+        return False
+    if _tile_at(tiles, 12, 4) == TILE_BORDER_TL:
+        return False
+    if _tile_at(tiles, 17, 4) != TILE_BORDER_BL or _tile_at(tiles, 17, 19) != TILE_BORDER_BR:
+        return False
+    if any(_tile_at(tiles, 17, col) != TILE_BORDER_H for col in range(5, 19)):
+        return False
+    if any(_tile_at(tiles, row, 4) != TILE_BORDER_V for row in range(13, 17)):
+        return False
+    if any(_tile_at(tiles, row, 19) != TILE_BORDER_V for row in range(13, 17)):
+        return False
+    if _tile_at(tiles, 12, 19) != TILE_BORDER_TR:
+        return False
+    return any(_tile_at(tiles, 12, col) == TILE_BORDER_H for col in range(11, 19))
+
+
+def _menu_cue_matches(
+    pokemon: dict[str, Any] | None, top_y: int, top_x: int
+) -> bool:
+    """True when menu bytes are absent, or they match this menu."""
+    if not pokemon:
+        return True
+    y = _label_int(pokemon, "top_menu_y")
+    x = _label_int(pokemon, "top_menu_x")
+    if y is None and x is None:
+        return True
+    return y == top_y and x == top_x
+
+
+def fight_move_menu_open(
+    tiles: list[int] | bytes | None,
+    pokemon: dict[str, Any] | None = None,
+) -> bool:
+    if not fight_move_list_drawn(tiles):
+        return False
+    return _menu_cue_matches(pokemon, FIGHT_MOVE_MENU_Y, FIGHT_MOVE_MENU_X)
+
+
+def party_menu_cursor_drawn(tiles: list[int] | bytes | None) -> bool:
+    """True when a party cursor sits on an odd row in column 0."""
+    if not tiles or len(tiles) < TILEMAP_SIZE:
+        return False
+    for row in range(PARTY_MENU_Y, PARTY_MENU_LAST_ROW + 1, 2):
+        if _tile_at(tiles, row, PARTY_MENU_X) in {TILE_CURSOR, TILE_CURSOR_HOLLOW}:
+            return True
+    return False
+
+
+def party_selection_menu_open(
+    tiles: list[int] | bytes | None,
+    pokemon: dict[str, Any] | None = None,
+) -> bool:
+    """True when the unframed party roster and cursor are on screen.
+
+    PartyMenuInit sets Y=1, X=0. The roster is not inside a text box, so a
+    box-only decode drops names and the cursor. Require the live menu bytes
+    and the cursor tile so battle HUD rows stay excluded.
+    """
+    if not pokemon or not party_menu_cursor_drawn(tiles):
+        return False
+    if _label_int(pokemon, "top_menu_y") != PARTY_MENU_Y:
+        return False
+    if _label_int(pokemon, "top_menu_x") != PARTY_MENU_X:
+        return False
+    return text_box_open(pokemon) or bool(pokemon.get("in_battle"))
+
+
+def decode_tilemap(
+    tiles: list[int] | bytes,
+    pokemon: dict[str, Any] | None = None,
+) -> str:
+    """Decode text inside drawn boxes, plus joined Fight and party menus.
+
+    HUD tiles and transitions emit nothing. Party rows decode only when the
+    party-menu cursor cue is present.
+    """
+    if len(tiles) < TILEMAP_SIZE:
+        return ""
+    lines: list[str] = []
+    if party_selection_menu_open(tiles, pokemon):
+        lines.extend(_decode_region(tiles, 0, 0, PARTY_MENU_LAST_ROW, TILEMAP_WIDTH - 1))
+    for top, left, bottom, right in find_text_boxes(tiles):
+        lines.extend(_decode_box_interior(tiles, top, left, bottom, right))
+    if fight_move_menu_open(tiles, pokemon):
+        lines.extend(_decode_region(tiles, 13, 5, 16, 18))
     joined = " / ".join(lines)
     if len(joined) > MAX_SCREEN_TEXT:
         return joined[: MAX_SCREEN_TEXT - 1] + "…"
@@ -277,7 +428,7 @@ def read_screen_text(
     read_byte: ReadByte,
     pokemon: dict[str, Any] | None = None,
 ) -> str | None:
-    """Decode on-screen text while a text box/menu/battle window is open."""
+    """Decode drawn text-box tiles while a box, menu, or battle window is open."""
     if pokemon is not None and not text_box_open(pokemon) and not (
         pokemon.get("in_battle")
     ):
@@ -285,7 +436,7 @@ def read_screen_text(
     tiles = read_tilemap(symbols, read_byte)
     if tiles is None:
         return None
-    text = decode_tilemap(tiles)
+    text = decode_tilemap(tiles, pokemon)
     return text or None
 
 

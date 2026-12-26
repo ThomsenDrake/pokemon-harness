@@ -351,9 +351,23 @@ def test_failed_goto_for_unreachable_tile_stays() -> None:
     agent._failed_gotos = [_stale_failed_goto(tx=5, ty=5, seed=(1, 1), count=1, last_turn=12)]
 
     text = _observe(agent, game, [])
-    assert "FAILED GOTOS: (5,5) failed 1x (turn 12)" in text
+    assert "FAILED GOTOS: (5,5) failed 1x (earlier)" in text
     assert len(agent._failed_gotos) == 1
     assert agent._failed_gotos[0]["tx"] == 5 and agent._failed_gotos[0]["ty"] == 5
+
+
+def test_failed_goto_age_uses_turns_ago_not_cross_run_turn() -> None:
+    agent = make_agent()
+    game = _sealed_solid_map()
+    agent._memory_turn = 20
+    agent._turn_counter = 3
+    agent._failed_gotos = [
+        _stale_failed_goto(tx=5, ty=5, seed=(1, 1), count=3, last_turn=17)
+    ]
+    text = _observe(agent, game, [])
+    assert "FAILED GOTOS: (5,5) failed 3x (3 turns ago)" in text
+    assert "turn 17" not in text
+    assert "turn 215" not in text
 
 
 def test_old_memory_json_with_failed_gotos_loads_and_revalidates(

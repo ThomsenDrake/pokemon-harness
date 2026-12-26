@@ -129,7 +129,8 @@ def test_memory_round_trips_across_simulated_restart(monkeypatch, tmp_path: Path
         text = restarted._observation_text(state["status"])
     assert "NOTES:" in text
     assert "Viridian Mart" in text
-    assert "VISITED MAPS" in text and "Viridian Mart" in text
+    assert "VISITED MAPS: 2 maps; nearby: Viridian City" in text
+    assert "Viridian Mart" in text
 
 
 def test_mismatch_ignores_memory_from_a_different_or_later_save(

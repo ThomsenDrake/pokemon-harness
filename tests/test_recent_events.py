@@ -187,15 +187,17 @@ def test_wild_battles_are_counted_not_listed() -> None:
     fled_status = _status(hp=100)
     fled_status["battle_result"] = 2
     fled = _observe(agent, fled_status)
-    assert "Wild battles: 0 won, 1 fled." in fled
+    assert agent._wild_battles == {"won": 0, "fled": 1}
+    assert "Wild battles:" not in fled
+    assert "Won wild" not in fled
     _observe(
         agent,
         _status(battle={"kind": "wild", "enemy_species": "Zubat", "enemy_hp": 0}),
     )
     won = _observe(agent, _status(hp=90))
-    assert "Wild battles: 1 won, 1 fled." in won
+    assert agent._wild_battles == {"won": 1, "fled": 1}
+    assert "Wild battles:" not in won
     assert "Won wild" not in won
-    assert won.count("RECENT EVENTS:") == 1
 
 
 def test_recent_events_are_capped() -> None:
@@ -205,9 +207,30 @@ def test_recent_events_are_capped() -> None:
     event_lines = [
         line for line in text.splitlines() if line[:2].isdigit() and "filler" in line
     ]
-    assert len(event_lines) == MAX_RECENT_EVENTS
+    # The prompt keeps the last few turns; storage still holds the older fillers.
+    assert len(event_lines) == 3
     assert "filler 0." not in text
     assert f"filler {MAX_RECENT_EVENTS + 2}." in text
+
+
+def test_recent_events_keep_this_map_and_drop_old_other_maps() -> None:
+    agent = make_agent()
+    agent._recent_events = [
+        "10:00 BLASTOISE fainted at map 61 (11,19).",
+        "10:01 Trainer battle started at map 12 (4,5) vs Bug Catcher.",
+        "10:02 Won trainer battle at map 12 (4,5).",
+        "10:03 Party HP and PP fully restored at Mt Moon Pokecenter (map 68).",
+        "10:04 WARTORTLE grew to Lv36.",
+        "10:05 Obtained Boulder badge.",
+        "10:06 BLASTOISE's Bubble PP reached 0.",
+    ]
+    text = _observe(agent, _status())
+    assert "BLASTOISE fainted at map 61 (11,19)." in text
+    assert "WARTORTLE grew to Lv36." in text
+    assert "Obtained Boulder badge." in text
+    assert "BLASTOISE's Bubble PP reached 0." in text
+    assert "map 12" not in text
+    assert "Mt Moon Pokecenter" not in text
 
 
 def test_recent_events_round_trip_and_old_file_loads(monkeypatch, tmp_path: Path) -> None:
@@ -634,5 +657,5 @@ def test_run_confirmed_does_not_count_a_later_catch_as_fled() -> None:
     caught = _status(hp=100)
     caught["battle_result"] = 2
     text = _observe(agent, caught)
-    assert "Wild battles: 0 won, 1 fled." in text
+    assert "Wild battles:" not in text
     assert agent._wild_battles == {"won": 0, "fled": 1}

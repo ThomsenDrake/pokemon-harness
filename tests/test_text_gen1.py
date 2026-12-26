@@ -59,6 +59,9 @@ for i, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
     _TILE[ch] = 0x80 + i
 for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
     _TILE[ch] = 0xA0 + i
+for i, ch in enumerate("0123456789"):
+    _TILE[ch] = 0xF6 + i
+_TILE["/"] = 0xF3
 
 
 def _encode(text: str) -> list[int]:
@@ -450,6 +453,279 @@ def test_last_input_reports_battle_hp_and_pp() -> None:
     assert "enemy HP 20->12" in line
     assert "PP 35->34" in line
     assert line.startswith('LAST INPUT: battle_move("slot":1)')
+
+
+def _write_battle_hud(tiles: list[int]) -> None:
+    """Gen 1 battle HUD: names, levels, and HP digits sit outside the text box."""
+    def put(row: int, col: int, text: str) -> None:
+        start = row * TILEMAP_WIDTH + col
+        values = _encode(text)
+        tiles[start : start + len(values)] = values
+
+    put(0, 1, "PIDGEY")
+    put(1, 1, "3")
+    put(8, 10, "BLASTOISE")
+    put(9, 10, "46")
+    put(10, 11, "119/158")
+    # HP-bar related punctuation that used to leak into ON-SCREEN TEXT.
+    tiles[9 * TILEMAP_WIDTH + 9] = 0x6D
+    tiles[9 * TILEMAP_WIDTH + 10] = 0x70
+
+
+def _transition_tilemap() -> list[int]:
+    """Black-bordered battle transition: HUD/window tiles decode as digits."""
+    return [0xFF] * TILEMAP_SIZE
+
+
+def _put(tiles: list[int], row: int, col: int, values: list[int]) -> None:
+    start = row * TILEMAP_WIDTH + col
+    tiles[start : start + len(values)] = values
+
+
+def _write_fight_menu(tiles: list[int], cursor_row: int = 13) -> None:
+    """pret MoveSelectionMenu + PrintMenuItem after the boxes are joined.
+
+    TYPE/PP box: (0,8)-(10,12). Move list: (4,12)-(19,17), with row 12
+    columns 0-10 overwritten by the TYPE box bottom. Moves print at (6,13).
+    The 1-based cursor sits at column 5 on the selected move row.
+    """
+    _write_battle_hud(tiles)
+    _put(tiles, 8, 0, [0x79] + [0x7A] * 9 + [0x7B])
+    for row in range(9, 12):
+        _put(tiles, row, 0, [0x7C] + [0x7F] * 9 + [0x7C])
+    _put(tiles, 12, 0, [0x7D] + [0x7A] * 9 + [0x7E])
+    _put(tiles, 9, 1, _encode("TYPE/"))
+    _put(tiles, 10, 2, _encode("NORMAL"))
+    _put(tiles, 11, 5, _encode("35/35"))
+    _put(tiles, 12, 11, [0x7A] * 8 + [0x7B])
+    for row in range(13, 17):
+        tiles[row * TILEMAP_WIDTH + 4] = 0x7C
+        tiles[row * TILEMAP_WIDTH + 19] = 0x7C
+        _put(tiles, row, 5, [0x7F] * 14)
+    _put(tiles, 17, 4, [0x7D] + [0x7A] * 14 + [0x7E])
+    _put(tiles, 13, 6, _encode("TACKLE"))
+    _put(tiles, 14, 6, _encode("GROWL"))
+    tiles[cursor_row * TILEMAP_WIDTH + 5] = 0xED
+
+
+def _write_party_menu(tiles: list[int], cursor_row: int = 1) -> None:
+    """pret DrawPartyMenu: names at (3, even row), cursor at (0, odd row)."""
+    for i in range(TILEMAP_SIZE):
+        tiles[i] = 0x7F
+    _put(tiles, 0, 3, _encode("CHARMANDER"))
+    _put(tiles, 1, 4, _encode("20/20"))
+    _put(tiles, 2, 3, _encode("SQUIRTLE"))
+    _put(tiles, 3, 4, _encode("18/18"))
+    tiles[cursor_row * TILEMAP_WIDTH] = 0xED
+    _write_box(tiles, "Bring out which")
+    tiles[16 * TILEMAP_WIDTH + 18] = 0x7F
+
+
+def test_start_menu_box_still_decodes() -> None:
+    tiles = _blank_tilemap(0x2A)
+    _write_start_menu(tiles)
+    text = decode_tilemap(tiles)
+    assert "ITEM" in text
+    assert "SAVE" in text
+    assert "EXIT" in text
+
+
+def test_dialogue_fixture_keeps_partial_and_full_lines() -> None:
+    tiles = _blank_tilemap(0x2A)
+    _write_box(tiles, "Hey! Stay out!", "It's not your")
+    text = decode_tilemap(tiles)
+    assert text == "Hey! Stay out! / It's not your ▼"
+    partial = _blank_tilemap(0x2A)
+    _write_box(partial, "Hey! St")
+    partial_text = decode_tilemap(partial)
+    assert "Hey! St" in partial_text
+    assert "▼" in partial_text
+
+
+def test_battle_message_box_excludes_hud_tiles() -> None:
+    tiles = _blank_tilemap()
+    _write_battle_hud(tiles)
+    _write_box(tiles, "BLASTOISE gained", "319 EXP. Points!")
+    text = decode_tilemap(tiles)
+    assert "BLASTOISE gained" in text
+    assert "319 EXP. Points!" in text
+    assert "PIDGEY" not in text
+    assert "119/158" not in text
+    assert "':" not in text
+    assert text.count("BLASTOISE") == 1
+
+
+def test_transition_and_battle_hud_emit_no_screen_text() -> None:
+    assert decode_tilemap(_transition_tilemap()) == ""
+    hud = _blank_tilemap()
+    _write_battle_hud(hud)
+    assert decode_tilemap(hud) == ""
+    memory = _memory_from_tiles(hud)
+    symbols = SymbolMap(labels=dict(_LABELS))
+    battle = {"font_loaded": 1, "window_y": 0, "in_battle": 1}
+    assert read_screen_text(symbols, _read(memory), battle) is None
+    transition = _memory_from_tiles(_transition_tilemap())
+    assert read_screen_text(symbols, _read(transition), battle) is None
+    party_leftover = dict(battle)
+    party_leftover["top_menu_y"] = 0x01
+    party_leftover["top_menu_x"] = 0x00
+    assert read_screen_text(symbols, _read(memory), party_leftover) is None
+
+
+def test_fight_menu_keeps_move_names_and_cursor() -> None:
+    tiles = _blank_tilemap()
+    _write_fight_menu(tiles, cursor_row=13)
+    fight = {
+        "font_loaded": 1,
+        "window_y": 0,
+        "in_battle": 1,
+        "top_menu_y": 0x0C,
+        "top_menu_x": 0x05,
+    }
+    text = decode_tilemap(tiles, fight)
+    assert "TACKLE" in text
+    assert "GROWL" in text
+    assert "▶" in text
+    assert "NORMAL" in text
+    assert "35/35" in text
+    assert "PIDGEY" not in text
+    assert "119/158" not in text
+    moved = _blank_tilemap()
+    _write_fight_menu(moved, cursor_row=14)
+    moved_text = decode_tilemap(moved, fight)
+    assert moved_text != text
+    assert "▶GROWL" in moved_text.replace(" ", "")
+    memory = _memory_from_tiles(tiles)
+    symbols = SymbolMap(labels=dict(_LABELS))
+    live = read_screen_text(symbols, _read(memory), fight)
+    assert live is not None and "TACKLE" in live and "▶" in live
+    wrong_menu = dict(fight)
+    wrong_menu["top_menu_y"] = 0x0E
+    wrong_menu["top_menu_x"] = 0x0F
+    assert "TACKLE" not in decode_tilemap(tiles, wrong_menu)
+
+
+def test_party_menu_keeps_roster_and_cursor_for_last_input() -> None:
+    tiles = _blank_tilemap()
+    _write_party_menu(tiles, cursor_row=1)
+    party = {
+        "font_loaded": 1,
+        "window_y": 0,
+        "in_battle": 1,
+        "top_menu_y": 0x01,
+        "top_menu_x": 0x00,
+    }
+    text = decode_tilemap(tiles, party)
+    assert "CHARMANDER" in text
+    assert "SQUIRTLE" in text
+    assert "▶" in text
+    assert "Bring out which" in text
+    moved = _blank_tilemap()
+    _write_party_menu(moved, cursor_row=3)
+    moved_text = decode_tilemap(moved, party)
+    assert moved_text != text
+    assert decode_tilemap(tiles) == "Bring out which"
+    memory = _memory_from_tiles(tiles)
+    symbols = SymbolMap(labels=dict(_LABELS))
+    live = read_screen_text(symbols, _read(memory), party)
+    assert live is not None and "CHARMANDER" in live and "▶" in live
+
+    agent = make_agent()
+    before = {
+        "map_id": 12,
+        "map_name": "Route 1",
+        "x": 5,
+        "y": 5,
+        "facing": "DOWN",
+        "control": "BATTLE",
+        "dialogue": False,
+        "menu": False,
+        "battle": True,
+        "screen_text": text,
+    }
+    after = dict(before)
+    after["screen_text"] = moved_text
+    snapshots = [before, after]
+    calls = {"n": 0}
+
+    def fake_snapshot() -> dict:
+        index = min(calls["n"], len(snapshots) - 1)
+        calls["n"] += 1
+        return dict(snapshots[index])
+
+    with patch.object(agent, "_perception_snapshot", side_effect=fake_snapshot), patch.object(
+        agent, "_dispatch_tool", return_value={"pressed": "DOWN"}
+    ):
+        agent._execute_tool("press", {"buttons": ["DOWN"]})
+    line = agent._last_input_line or ""
+    assert "text changed" in line
+    assert "nothing changed" not in line
+
+
+def test_last_input_reports_goto_no_path_blocked_interrupted_and_door_hint() -> None:
+    agent = make_agent()
+    pose = {
+        "map_id": 3,
+        "map_name": "Cerulean City",
+        "x": 20,
+        "y": 12,
+        "facing": "DOWN",
+        "control": "OVERWORLD",
+        "dialogue": False,
+        "menu": False,
+        "battle": False,
+        "screen_text": "",
+    }
+    snapshots = [pose, pose]
+    calls = {"n": 0}
+
+    def fake_snapshot() -> dict:
+        index = min(calls["n"], len(snapshots) - 1)
+        calls["n"] += 1
+        return dict(snapshots[index])
+
+    with patch.object(agent, "_perception_snapshot", side_effect=fake_snapshot), patch.object(
+        agent,
+        "_dispatch_tool",
+        return_value={
+            "no_path": True,
+            "message": "use door (27,11) first: reachable via (27,11) -> Cerulean Trashed House -> exit (27,9)",
+        },
+    ):
+        agent._execute_tool("goto", {"x": 27, "y": 9})
+    line = agent._last_input_line or ""
+    assert "nothing changed" not in line
+    assert "no_path" in line
+    assert "use door (27,11) first: reachable via (27,11) -> Cerulean Trashed House -> exit (27,9)" in line
+
+    calls["n"] = 0
+    with patch.object(agent, "_perception_snapshot", side_effect=fake_snapshot), patch.object(
+        agent,
+        "_dispatch_tool",
+        return_value={"no_path": True, "blocked_by_object": "youngster"},
+    ):
+        agent._execute_tool("goto", {"x": 12, "y": 8})
+    blocked_goto = agent._last_input_line or ""
+    assert "no_path" in blocked_goto
+    assert "blocked by object youngster" in blocked_goto
+    assert "nothing changed" not in blocked_goto
+
+    calls["n"] = 0
+    with patch.object(agent, "_perception_snapshot", side_effect=fake_snapshot), patch.object(
+        agent, "_dispatch_tool", return_value={"moved": False, "walked": 0}
+    ):
+        agent._execute_tool("move", {"direction": "UP", "steps": 1})
+    assert "blocked" in (agent._last_input_line or "")
+    assert "nothing changed" not in (agent._last_input_line or "")
+
+    calls["n"] = 0
+    with patch.object(agent, "_perception_snapshot", side_effect=fake_snapshot), patch.object(
+        agent, "_dispatch_tool", return_value={"interrupted": "interrupted by wild battle"}
+    ):
+        agent._execute_tool("goto", {"x": 10, "y": 4})
+    interrupted = agent._last_input_line or ""
+    assert "interrupted" in interrupted
+    assert "nothing changed" not in interrupted
 
 
 def test_metrics_use_control_for_dialogue_vs_menu() -> None:
