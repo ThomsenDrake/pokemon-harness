@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from env.emulator import FakeEmulator
+from harness.eval.metrics import compute_metrics, format_compare_table
+from harness.eval.replay import (
+    DEFAULT_TURNS,
+    HARD_MAX_TURNS,
+    compare_metrics,
+    parse_args,
+    run_replay,
+)
+from harness.llm import LLMResponse
+
+
+def _turn(**overrides: Any) -> dict[str, Any]:
+    row = {
+        "turn": 1,
+        "map_id": 88,
+        "x": 4,
+        "y": 5,
+        "in_dialogue": False,
+        "objective": "ss-ticket",
+        "facing": "UP",
+        "target": "slot:1",
+        "action_tool": "press",
+        "action_args": {"buttons": ["A"]},
+        "exits": [{"x": 3, "y": 7, "to": "Route 25"}],
+    }
+    row.update(overrides)
+    return row
+
+
+def test_metrics_count_single_a_streaks_and_dialogue_gotos() -> None:
+    turns = [
+        _turn(turn=1, in_dialogue=False, action_tool="press", action_args={"buttons": ["A"]}),
+        _turn(turn=2, in_dialogue=True, action_tool="goto", action_args={"x": 3, "y": 7}),
+        _turn(turn=3, in_dialogue=True, action_tool="press", action_args={"buttons": ["A"]}),
+        _turn(turn=4, in_dialogue=True, action_tool="press", action_args={"buttons": ["A"]}),
+        _turn(turn=5, in_dialogue=False, action_tool="press", action_args={"buttons": ["A"]}),
+        _turn(
+            turn=6,
+            in_dialogue=False,
+            x=4,
+            y=4,
+            action_tool="goto",
+            action_args={"x": 3, "y": 7},
+        ),
+        _turn(
+            turn=7,
+            map_id=36,
+            x=10,
+            y=12,
+            objective="route-25",
+            in_dialogue=False,
+            action_tool="move",
+            action_args={"direction": "DOWN", "steps": 1},
+        ),
+    ]
+    metrics = compute_metrics(turns, until_map=36, prompt_tokens=10, completion_tokens=4)
+    assert metrics["turns"] == 7
+    assert metrics["single_a_presses"] == 4
+    assert metrics["longest_identical_action_streak"] == 3
+    assert metrics["distinct_tiles"] == 3
+    assert metrics["map_changes"] == 1
+    assert metrics["objective_changes"] == 1
+    assert metrics["dialogue_turns"] == 3
+    assert metrics["overworld_turns"] == 4
+    assert metrics["goto_attempts_dialogue"] == 1
+    assert metrics["goto_attempts_free"] == 1
+    assert metrics["exit_attempts_dialogue"] == 1
+    assert metrics["exit_attempts_free"] == 1
+    assert metrics["target_reached"] is True
+    assert metrics["target_reached_turn"] == 7
+    assert metrics["total_tokens"] == 14
+
+
+def test_metrics_count_voluntary_interaction_restarts() -> None:
+    turns = [
+        _turn(turn=1, in_dialogue=False, action_args={"buttons": ["A"]}),
+        _turn(turn=2, in_dialogue=True, action_args={"buttons": ["A"]}),
+        _turn(turn=3, in_dialogue=True, action_args={"buttons": ["A"]}),
+        _turn(turn=4, in_dialogue=False, action_args={"buttons": ["A"]}),
+        _turn(turn=5, in_dialogue=True, action_args={"buttons": ["A"]}),
+        _turn(turn=6, in_dialogue=False, x=5, y=5, target="slot:2", action_args={"buttons": ["B"]}),
+        _turn(turn=7, in_dialogue=True, x=5, y=5, target="slot:2", action_args={"buttons": ["A"]}),
+    ]
+    metrics = compute_metrics(turns)
+    # First restart is turn 5: same tile (4,5) and same target slot:1 after the
+    # conversation closed on turn 4. The later talk at (5,5) is a new interaction.
+    assert metrics["voluntary_interaction_restarts"] == 1
+
+
+def test_until_objective_records_first_matching_turn() -> None:
+    turns = [
+        _turn(turn=1, objective="ss-ticket"),
+        _turn(turn=2, objective="ss-ticket"),
+        _turn(turn=3, objective="route-25"),
+    ]
+    metrics = compute_metrics(turns, until_objective="route-25")
+    assert metrics["target_reached"] is True
+    assert metrics["target_reached_turn"] == 3
+    missed = compute_metrics(turns, until_objective="champion")
+    assert missed["target_reached"] is False
+    assert missed["target_reached_turn"] is None
+    arrived = compute_metrics(
+        [_turn(turn=1, map_id=88, after_map_id=36, after_x=10, after_y=12, after_objective="route-25")],
+        until_map=36,
+    )
+    assert arrived["target_reached"] is True
+    assert arrived["target_reached_turn"] == 1
+    assert arrived["map_changes"] == 1
+    assert arrived["objective_changes"] == 1
+    assert arrived["distinct_tiles"] == 2
+
+
+def test_metrics_count_every_tool_call_in_a_turn() -> None:
+    turns = [
+        _turn(
+            turn=1,
+            actions=[
+                {"tool": "press", "args": {"buttons": ["A"]}},
+                {"tool": "note", "args": {"text": "talk to Bill"}},
+            ],
+            action_tool="note",
+            action_args={"text": "talk to Bill"},
+        ),
+        _turn(
+            turn=2,
+            in_dialogue=True,
+            actions=[
+                {"tool": "goto", "args": {"x": 3, "y": 7}},
+                {"tool": "note", "args": {"text": "talk to Bill"}},
+            ],
+            action_tool="note",
+            action_args={"text": "talk to Bill"},
+        ),
+    ]
+    metrics = compute_metrics(turns)
+    assert metrics["single_a_presses"] == 0
+    assert metrics["goto_attempts_dialogue"] == 1
+    assert metrics["longest_identical_action_streak"] == 1
+
+
+def test_compare_table_lists_core_metrics(tmp_path: Path) -> None:
+    left = compute_metrics([_turn(turn=1)])
+    right = compute_metrics([_turn(turn=1), _turn(turn=2, action_args={"buttons": ["B"]})])
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    a.write_text(json.dumps(left), encoding="utf-8")
+    b.write_text(json.dumps(right), encoding="utf-8")
+    table = compare_metrics(a, b)
+    assert "single_a_presses" in table
+    assert "longest_identical_action_streak" in table
+    assert format_compare_table(left, right) == table
+
+
+def test_parse_args_defaults_and_hard_max() -> None:
+    args = parse_args(
+        ["--state", "a.state", "--rom", "pokeblue.gb", "--out", "out", "--model", "mistral-5-flash"]
+    )
+    assert args.turns == DEFAULT_TURNS
+    assert args.seed is None
+    with pytest.raises(SystemExit):
+        parse_args(["--state", "a.state", "--rom", "pokeblue.gb", "--out", "out", "--turns", str(HARD_MAX_TURNS + 1)])
+    with pytest.raises(SystemExit):
+        parse_args(["--turns", "10"])
+    compare = parse_args(["--compare", "a.json", "b.json"])
+    assert compare.compare == ["a.json", "b.json"]
+    seeded = parse_args(
+        [
+            "--state",
+            "a.state",
+            "--rom",
+            "pokeblue.gb",
+            "--out",
+            "out",
+            "--seed",
+            "7",
+            "--memory",
+            "notes.json",
+            "--until-map",
+            "36",
+        ]
+    )
+    assert seeded.seed == 7
+    assert seeded.until_map == 36
+    assert seeded.memory == Path("notes.json")
+
+
+class _FakeLLM:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def chat(self, _messages: list[dict[str, Any]], *, model: str, **_kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        tool_call = SimpleNamespace(
+            id=f"call-{self.calls}",
+            function=SimpleNamespace(name="press", arguments='{"buttons":["A"]}'),
+        )
+        message = SimpleNamespace(content="", tool_calls=[tool_call])
+        raw = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        return LLMResponse(
+            provider="fake",
+            model=model,
+            content="",
+            reasoning=None,
+            usage={"prompt_tokens": 3, "completion_tokens": 2},
+            latency_ms=1,
+            attempts=1,
+            raw_response=raw,
+            cost_usd=0.0,
+        )
+
+
+# Fake RAM addresses used only by the eval tests. hWY must read as hidden
+# (0x90) or every fake turn looks like dialogue.
+_FAKE_FONT = 0xCFC4
+_FAKE_HWY = 0xFFB0
+_FAKE_FACING = 0xC109
+
+
+class EvalFakeEmulator(FakeEmulator):
+    def __init__(self, rom_path: Path | None = None, sym_path: Path | None = None):
+        super().__init__(rom_path, sym_path)
+        self.memory[_FAKE_FONT] = 0
+        self.memory[_FAKE_HWY] = 0x90
+        self.memory[_FAKE_FACING] = 0x04
+
+    def _sync_memory(self) -> None:
+        super()._sync_memory()
+        self.memory[_FAKE_FONT] = 0
+        self.memory[_FAKE_HWY] = 0x90
+        self.memory[_FAKE_FACING] = 0x04
+
+
+def _write_eval_sym(path: Path, base: Path) -> None:
+    path.write_text(
+        base.read_text(encoding="utf-8")
+        + "\n".join(
+            [
+                "",
+                f"00:{_FAKE_FONT:04X} wFontLoaded",
+                f"00:{_FAKE_HWY:04X} hWY",
+                f"00:{_FAKE_FACING:04X} wSpritePlayerStateData1FacingDirection",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_fake_state(path: Path, emulator: FakeEmulator) -> None:
+    emulator.save_state(path)
+
+
+def test_replay_cli_runs_fake_emulator_without_touching_live_files(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_sav = tmp_path / "live" / "pokeblue.sav"
+    live_memory = tmp_path / "live" / "pokeblue.sav.memory.json"
+    live_runs = tmp_path / "live" / "runs"
+    live_sav.parent.mkdir(parents=True)
+    live_runs.mkdir()
+    live_sav.write_bytes(b"sav-bytes")
+    live_memory.write_text('{"notes":"live-notes"}', encoding="utf-8")
+    marker = live_runs / "keep.txt"
+    marker.write_text("untouched", encoding="utf-8")
+
+    seed_memory = tmp_path / "stale.memory.json"
+    seed_memory.write_text(
+        json.dumps({"version": 1, "notes": "interact with Bill below", "rom": "pokered"}),
+        encoding="utf-8",
+    )
+
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    _write_eval_sym(tmp_path / "pokered.sym", fake_sym)
+    state_path = tmp_path / "bill.state"
+    seed_emu = EvalFakeEmulator(rom)
+    seed_emu.map_id = 88
+    seed_emu.x = 4
+    seed_emu.y = 5
+    seed_emu._sync_memory()
+    _write_fake_state(state_path, seed_emu)
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(live_sav))
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(live_memory))
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "openrouter")
+
+    out_dir = tmp_path / "eval-out"
+    llm = _FakeLLM()
+
+    def factory(_rom: Path, _sym: Path | None) -> EvalFakeEmulator:
+        return EvalFakeEmulator(_rom)
+
+    metrics = run_replay(
+        state_path=state_path,
+        rom_path=rom,
+        out_dir=out_dir,
+        turns=2,
+        model="openai/gpt-5-nano",
+        memory_path=seed_memory,
+        emulator_factory=factory,
+        llm=llm,
+        sym_path=tmp_path / "pokered.sym",
+    )
+
+    assert llm.calls >= 1
+    assert metrics["turns"] == 2
+    assert metrics["single_a_presses"] == 2
+    assert metrics["prompt_tokens"] == 3 * llm.calls
+    assert (out_dir / "harness.jsonl").is_file()
+    assert (out_dir / "metrics.json").is_file()
+    saved = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert saved["turns"] == 2
+    copied = json.loads((out_dir / "memory.json").read_text(encoding="utf-8"))
+    assert "notes" in copied
+    assert live_sav.read_bytes() == b"sav-bytes"
+    assert live_memory.read_text(encoding="utf-8") == '{"notes":"live-notes"}'
+    assert marker.read_text(encoding="utf-8") == "untouched"
+    harness_text = (out_dir / "harness.jsonl").read_text(encoding="utf-8")
+    assert "test-not-a-real-key" not in harness_text
+    assert '"type": "llm_call"' in harness_text or '"type":"llm_call"' in harness_text.replace(" ", "")
+    turns = json.loads((out_dir / "turns.json").read_text(encoding="utf-8"))
+    assert turns[0]["in_dialogue"] is False
+    assert turns[0]["actions"] == [{"tool": "press", "args": {"buttons": ["A"]}}]
+
+
+def test_replay_rejects_missing_labels_and_keeps_previous_results(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    state_path = tmp_path / "bill.state"
+    EvalFakeEmulator(rom).save_state(state_path)
+    out_dir = tmp_path / "eval-out"
+    out_dir.mkdir()
+    previous = out_dir / "metrics.json"
+    previous.write_text('{"turns": 9}\n', encoding="utf-8")
+    (out_dir / "harness.jsonl").write_text("{}\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    with pytest.raises(SystemExit, match="missing RAM labels"):
+        run_replay(
+            state_path=state_path,
+            rom_path=rom,
+            out_dir=out_dir,
+            turns=1,
+            emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+            llm=_FakeLLM(),
+            sym_path=fake_sym,
+        )
+    assert previous.read_text(encoding="utf-8") == '{"turns": 9}\n'
+    assert (out_dir / "harness.jsonl").read_text(encoding="utf-8") == "{}\n"
+
+    with pytest.raises(SystemExit, match="memory file not found"):
+        run_replay(
+            state_path=state_path,
+            rom_path=rom,
+            out_dir=out_dir,
+            turns=1,
+            memory_path=tmp_path / "missing.memory.json",
+            emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+            llm=_FakeLLM(),
+            sym_path=fake_sym,
+        )
+    assert previous.read_text(encoding="utf-8") == '{"turns": 9}\n'
