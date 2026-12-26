@@ -31,7 +31,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from env.pokered_names import MOVE_NAMES
-from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction
+from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction, sprite_label
 from harness import PokemonAgent
 from harness.durable_memory import (
     DEFAULT_MEMORY_INTERVAL_SEC,
@@ -277,7 +277,7 @@ How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
 - EXITS lists this map's door/stair/mat tiles and where they lead — walk ONTO an exit \
 tile to use it. Use goto(x,y) to reach any exact tile: exits, pokeballs, NPCs, doors.
-- VISIBLE OBJECTS lists sprites and background interactables on this map and their tiles.
+- VISIBLE OBJECTS lists sprites (with appearance) and background interactables on this map and their tiles.
 - CONNECTIONS lists neighbouring outdoor maps — walk past the map edge in that \
 direction to cross (goto a tile on that edge, then move once more in that direction).
 - Buildings are entered through their door at the bottom-front.
@@ -656,6 +656,16 @@ def _story_progress_line(status: dict[str, Any]) -> str | None:
         f"STORY: starter {starter}; parcel {parcel}; pokedex {pokedex}; "
         f"gyms {gym_text}"
     )
+
+
+def _sprite_observation_label(obj: dict[str, Any]) -> str:
+    name = obj.get("sprite_name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    sprite_id = obj.get("sprite_id")
+    if isinstance(sprite_id, int):
+        return sprite_label(sprite_id)
+    return "object"
 
 
 def _format_moves(moves: list[Any]) -> str:
@@ -1395,7 +1405,7 @@ class GymAgent(PokemonAgent):
             objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
         for obj in objects[:MAX_VISIBLE_OBJECTS]:
             motion = "stationary" if obj.get("stationary") else "moving"
-            line = f"- object at ({obj['x']},{obj['y']}), {motion}"
+            line = f"- {_sprite_observation_label(obj)} at ({obj['x']},{obj['y']}), {motion}"
             direction = adjacent_direction(x, y, int(obj["x"]), int(obj["y"]))
             if direction:
                 line += f", adjacent {direction}"
