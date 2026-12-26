@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from harness.durable_memory import atomic_write_json, load_memory_file
 from harness.examples.gym_agent import DEFAULT_STEER_MAX_TURNS
+from harness.meta import FRLG_MILESTONES
 from tests.test_circuit_breaker import _fire, _observe as _breaker_observe
 from tests.test_goto_collision import GridGame
 from tests.test_gym_agent import make_agent
@@ -41,14 +42,14 @@ def _observe(agent, status: dict[str, Any] | None = None, steer: list[str] | Non
 def test_steer_is_prominent_then_aged_hint_and_not_copied_into_notes() -> None:
     agent = make_agent()
     _pin_objective(agent, "bill")
-    agent._turn_counter = 10
+    agent._memory_turn = 10
     agent._accept_steer(["press A to talk to Bill"], "bill")
     first = _observe(agent)
     assert "HUMAN STEER" in first
     assert "press A to talk to Bill" in first
     assert "[HUMAN]" not in agent._notes
 
-    agent._turn_counter = 13
+    agent._memory_turn = 13
     later = _observe(agent)
     assert "HUMAN HINT (3 turns ago, human steer): press A to talk to Bill" in later
     assert "HUMAN STEER" not in later
@@ -59,14 +60,16 @@ def test_steer_expires_after_configured_turns(monkeypatch) -> None:
     monkeypatch.setenv("POKEMON_STEER_MAX_TURNS", "4")
     agent = make_agent()
     _pin_objective(agent, "bill")
-    agent._turn_counter = 20
+    agent._memory_turn = 20
     agent._accept_steer(["go south"], "bill")
-    agent._turn_counter = 23
+    first = _observe(agent)
+    assert "HUMAN STEER" in first
+    agent._memory_turn = 23
     still = _observe(agent)
     assert "HUMAN HINT (3 turns ago, human steer): go south" in still
 
     events: list[tuple[str, dict[str, Any]]] = []
-    agent._turn_counter = 24
+    agent._memory_turn = 24
     with patch.object(
         agent, "emit", side_effect=lambda kind, payload, **_: events.append((kind, payload))
     ):
@@ -82,7 +85,7 @@ def test_steer_expires_after_configured_turns(monkeypatch) -> None:
 def test_steer_expires_when_objective_changes() -> None:
     agent = make_agent()
     _pin_objective(agent, "bill")
-    agent._turn_counter = 8
+    agent._memory_turn = 8
     agent._accept_steer(["keep talking to Bill"], "bill")
     events: list[tuple[str, dict[str, Any]]] = []
     with patch.object(
@@ -102,12 +105,14 @@ def test_default_steer_lifetime_is_twenty_turns() -> None:
     assert DEFAULT_STEER_MAX_TURNS == 20
     agent = make_agent()
     _pin_objective(agent, "bill")
-    agent._turn_counter = 1
+    agent._memory_turn = 1
     agent._accept_steer(["wait here"], "bill")
-    agent._turn_counter = 20
+    first = _observe(agent)
+    assert "HUMAN STEER" in first
+    agent._memory_turn = 20
     text = _observe(agent)
     assert "HUMAN HINT (19 turns ago, human steer): wait here" in text
-    agent._turn_counter = 21
+    agent._memory_turn = 21
     gone = _observe(agent)
     assert "wait here" not in gone
 
@@ -115,7 +120,7 @@ def test_default_steer_lifetime_is_twenty_turns() -> None:
 def test_new_notes_are_stamped_and_archived_when_objective_changes() -> None:
     agent = make_agent()
     _pin_objective(agent, "bill")
-    agent._turn_counter = 945
+    agent._memory_turn = 945
     agent._execute_tool("note", {"text": "interact with Bill below"})
     text = _observe(agent, _status())
     assert "(turn 945, obj bill," in text
@@ -242,3 +247,92 @@ def test_old_format_notes_file_loads_and_hides_human_lines(monkeypatch, tmp_path
     assert "(legacy, age unknown) At Bill's house (4,2); interact with Bill below" in text
     assert "Must do exactly. Press A." not in text
     assert "ARCHIVED NOTES: 1 note" in text
+
+
+def test_archived_notes_survive_the_active_cap() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    archived = "a" * 298
+    agent._note_records = [
+        {
+            "text": archived,
+            "turn": 10,
+            "objective": "bill",
+            "archived": True,
+            "source": "agent",
+        }
+    ]
+    agent._commit_note_records()
+    for i in range(5):
+        agent._execute_tool("note", {"text": f"{i}-" + ("b" * 296)})
+    text = _observe(agent)
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert archived not in active
+    assert "ARCHIVED NOTES: 1 note" in text
+    assert archived in agent._notes
+    assert all(item.get("archived") for item in agent._note_records if item["text"] == archived)
+
+
+def test_restored_hint_stays_a_hint_after_turn_counter_reset() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._memory_turn = 945
+    agent._turn_counter = 945
+    agent._execute_tool("note", {"text": "interact with Bill below"})
+    agent._accept_steer(["keep talking to Bill"], "bill")
+    snapshot = agent.serialize_history()
+
+    restored = make_agent()
+    _pin_objective(restored, "bill")
+    restored._turn_counter = 0
+    restored.restore_history(snapshot)
+    text = _observe(restored)
+    assert "HUMAN STEER" not in text
+    assert "HUMAN HINT" in text
+    assert "keep talking to Bill" in text
+    assert "(turn 945, obj bill, 0 turns ago)" in text
+
+
+def test_fire_red_milestone_change_archives_notes() -> None:
+    agent = make_agent()
+    by_key = {item.key: item for item in FRLG_MILESTONES}
+    agent._meta.milestones = FRLG_MILESTONES
+    agent._meta.objective = lambda status, visited: None  # type: ignore[method-assign]
+    agent._meta.current_milestone = lambda status=None: by_key["route-1"]  # type: ignore[method-assign]
+    agent._memory_turn = 12
+    agent._notes_objective_key = "route-1"
+    agent._execute_tool("note", {"text": "head north on Route 1"})
+    agent._meta.current_milestone = lambda status=None: by_key["viridian-city"]  # type: ignore[method-assign]
+    text = _observe(agent, _status(1, "Viridian City"))
+    assert "head north on Route 1" not in text.split("ARCHIVED NOTES:")[0]
+    assert "ARCHIVED NOTES: 1 note" in text
+
+
+def test_multiline_notes_keep_stamps_and_archives() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._memory_turn = 40
+    agent._note_records = [
+        {
+            "text": "old bill plan",
+            "turn": 10,
+            "objective": "bill",
+            "archived": True,
+            "source": "agent",
+        }
+    ]
+    agent._commit_note_records()
+    agent._execute_tool("note", {"text": "Face north\nTalk to Bill"})
+    text = _observe(agent)
+    assert "1. (turn 40, obj bill, 0 turns ago) Face north Talk to Bill" in text
+    assert "ARCHIVED NOTES: 1 note" in text
+    assert "old bill plan" not in text.split("ARCHIVED NOTES:")[0]
+
+    replaced = agent._execute_tool(
+        "note", {"op": "replace", "index": 1, "text": "Leave west\nUse the door"}
+    )
+    assert replaced == {"replaced": 1}
+    later = _observe(agent)
+    assert "Leave west Use the door" in later
+    assert "ARCHIVED NOTES: 1 note" in later
+    assert "old bill plan" not in later.split("ARCHIVED NOTES:")[0]

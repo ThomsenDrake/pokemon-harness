@@ -32,6 +32,7 @@ DURABLE_KEYS = (
     "notes_objective_key",
     "last_completed_objective",
     "steer_hint",
+    "memory_turn",
     "breaker_evidence",
     "walls",
     "object_blockers",
@@ -210,6 +211,12 @@ def durable_payload(
             if isinstance(history.get("steer_hint"), dict)
             else None
         ),
+        "memory_turn": (
+            history.get("memory_turn")
+            if isinstance(history.get("memory_turn"), int)
+            and history.get("memory_turn") >= 0
+            else 0
+        ),
         "breaker_evidence": (
             history.get("breaker_evidence")
             if isinstance(history.get("breaker_evidence"), str)
@@ -278,6 +285,12 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("steer_hint")
             if isinstance(payload.get("steer_hint"), dict)
             else None
+        ),
+        "memory_turn": (
+            payload.get("memory_turn")
+            if isinstance(payload.get("memory_turn"), int)
+            and payload.get("memory_turn") >= 0
+            else 0
         ),
         "breaker_evidence": (
             payload.get("breaker_evidence")

@@ -212,8 +212,11 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   changes, notes tied to the old key move to an archived store: still saved, shown only
   as `ARCHIVED NOTES: N`. Unstamped notes from old saves render as `(legacy, age unknown)`
   and are not deleted. `note` replace/delete indexes address the active list only.
-  Note records, the steer hint, and breaker evidence ride in `serialize_history()` and
-  the save-keyed memory file; old files without those fields still load.
+  Note records, the steer hint, the rewindable memory clock, and breaker evidence
+  ride in `serialize_history()` and the save-keyed memory file; old files without
+  those fields still load. Ages use that clock so a checkpoint resume does not
+  make a restored hint look newly urgent. Fire Red uses the live milestone key
+  when the campaign objective is unavailable.
 
 ## Benchmarking (scripts/bench.py)
 

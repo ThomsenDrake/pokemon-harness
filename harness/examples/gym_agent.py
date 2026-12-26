@@ -841,6 +841,9 @@ class GymAgent(PokemonAgent):
         self._last_completed_objective: str = ""
         # Active human steer/hint. Not copied into NOTES.
         self._steer_hint: dict[str, Any] | None = None
+        # Rewindable clock for note/steer ages. Independent of the run turn
+        # counter, which resets on Play and checkpoint resume.
+        self._memory_turn: int = 0
         self._recent_actions: list[str] = []
         self._breaker_evidence: str = ""
         # walls[map_id] = set of "x,y,DIR" strings that failed to move.
@@ -952,6 +955,7 @@ class GymAgent(PokemonAgent):
                 "notes_objective_key": self._notes_objective_key,
                 "last_completed_objective": self._last_completed_objective,
                 "steer_hint": dict(self._steer_hint) if self._steer_hint else None,
+                "memory_turn": int(self._memory_turn or 0),
                 "breaker_evidence": self._breaker_evidence,
                 "walls": {str(k): sorted(v) for k, v in self._walls.items()},
                 "object_blockers": self._encode_object_blockers(self._object_blockers),
@@ -981,7 +985,16 @@ class GymAgent(PokemonAgent):
             self._note_records = self._parse_note_records(
                 data.get("note_records"), self._notes
             )
-            self._sync_records_from_notes()
+            # Legacy CIRCUIT BREAKER lines live in the notes blob. Migrate them
+            # before rewriting the blob from records, which skip those lines.
+            self._circuit_breaker_note = self._parse_circuit_breaker(
+                data.get("circuit_breaker")
+            )
+            self._migrate_legacy_breaker_notes()
+            if self._note_records:
+                self._commit_note_records()
+            else:
+                self._sync_records_from_notes()
             key = data.get("notes_objective_key")
             self._notes_objective_key = key if isinstance(key, str) else ""
             completed = data.get("last_completed_objective")
@@ -989,6 +1002,10 @@ class GymAgent(PokemonAgent):
                 completed if isinstance(completed, str) else ""
             )
             self._steer_hint = self._parse_steer_hint(data.get("steer_hint"))
+            memory_turn = data.get("memory_turn")
+            self._memory_turn = (
+                memory_turn if isinstance(memory_turn, int) and memory_turn >= 0 else 0
+            )
             evidence = data.get("breaker_evidence")
             self._breaker_evidence = evidence if isinstance(evidence, str) else ""
             self._recent_actions = []
@@ -1016,10 +1033,6 @@ class GymAgent(PokemonAgent):
             self._tiles = self._parse_tiles(data.get("tiles"))
             self._failed_gotos = self._parse_failed_gotos(data.get("failed_gotos"))
             self._pending_goto = self._parse_pending_goto(data.get("pending_goto"))
-            self._circuit_breaker_note = self._parse_circuit_breaker(
-                data.get("circuit_breaker")
-            )
-            self._migrate_legacy_breaker_notes()
             self._map_transitions = self._parse_map_transitions(
                 data.get("map_transitions")
             )
@@ -1160,6 +1173,7 @@ class GymAgent(PokemonAgent):
             self._notes_objective_key = ""
             self._last_completed_objective = ""
             self._steer_hint = None
+            self._memory_turn = 0
             self._recent_actions = []
             self._breaker_evidence = ""
             self._walls = {}
@@ -1403,7 +1417,7 @@ class GymAgent(PokemonAgent):
         objective_key = (
             current_objective.key
             if current_objective is not None
-            else self._current_objective_key()
+            else self._current_objective_key(status)
         )
         self._sync_memory_lifecycle(objective_key)
         steer_line = self._format_steer_observation(steer)
@@ -4942,7 +4956,9 @@ class GymAgent(PokemonAgent):
             "outcome": outcome,
         }
 
-    def _current_objective_key(self) -> str:
+    def _current_objective_key(self, status: dict[str, Any] | None = None) -> str:
+        if self._meta.guidance.error and self._notes_objective_key:
+            return self._notes_objective_key
         key = str(getattr(self._meta.guidance, "key", "") or "")
         if key:
             return key
@@ -4950,7 +4966,19 @@ class GymAgent(PokemonAgent):
         last_key = getattr(last, "key", None) if last is not None else None
         if isinstance(last_key, str) and last_key:
             return last_key
-        return "goal"
+        try:
+            milestone = self._meta.current_milestone(status)
+        except Exception:
+            milestone = None
+        if milestone is not None and getattr(milestone, "key", None):
+            return str(milestone.key)
+        return self._notes_objective_key or "goal"
+
+    def _normalize_note_text(self, text: str) -> str:
+        return " ".join(str(text or "").split())
+
+    def _record_is_archived(self, item: dict[str, Any]) -> bool:
+        return bool(item.get("archived") or item.get("source") == "human")
 
     def _parse_note_records(self, raw: Any, blob: str) -> list[dict[str, Any]]:
         parsed: list[dict[str, Any]] = []
@@ -4966,7 +4994,7 @@ class GymAgent(PokemonAgent):
     def _parse_one_note_record(self, raw: Any) -> dict[str, Any] | None:
         if not isinstance(raw, dict):
             return None
-        text = str(raw.get("text") or "").strip()
+        text = self._normalize_note_text(str(raw.get("text") or ""))
         if not text:
             return None
         turn = raw.get("turn")
@@ -5010,24 +5038,19 @@ class GymAgent(PokemonAgent):
         return [str(item.get("text") or "") for item in self._note_records]
 
     def _sync_records_from_notes(self) -> None:
-        blob_lines = [
-            line.strip()
-            for line in str(self._notes or "").splitlines()
-            if line.strip() and not line.strip().startswith(CIRCUIT_BREAKER_PREFIX)
-        ]
-        if blob_lines == self._record_texts():
+        blob = str(self._notes or "").strip()
+        committed = "\n".join(self._record_texts()).strip()
+        if blob == committed:
             return
         self._note_records = self._records_from_notes_blob(self._notes)
 
     def _commit_note_records(self) -> None:
         self._notes = "\n".join(self._record_texts()).strip()
 
-    def _realign_records_to_blob(self, previous: list[dict[str, Any]]) -> None:
-        lines = [
-            line.strip()
-            for line in str(self._notes or "").splitlines()
-            if line.strip()
-        ]
+    def _realign_active_records(
+        self, blob: str, previous: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        lines = [line.strip() for line in str(blob or "").splitlines() if line.strip()]
         unused = list(previous)
         aligned: list[dict[str, Any]] = []
         for line in lines:
@@ -5041,38 +5064,54 @@ class GymAgent(PokemonAgent):
                         "text": line,
                         "turn": None,
                         "objective": None,
-                        "archived": line.startswith(HUMAN_NOTE_PREFIX),
-                        "source": (
-                            "human" if line.startswith(HUMAN_NOTE_PREFIX) else "legacy"
-                        ),
+                        "archived": False,
+                        "source": "legacy",
                     }
                 )
                 continue
             aligned.append(unused.pop(match_at))
-        self._note_records = aligned
+        return aligned
+
+    def _replace_active_records(self, active: list[dict[str, Any]]) -> None:
+        rebuilt: list[dict[str, Any]] = []
+        remaining = list(active)
+        for item in self._note_records:
+            if self._record_is_archived(item):
+                rebuilt.append(item)
+                continue
+            if remaining:
+                rebuilt.append(remaining.pop(0))
+        rebuilt.extend(remaining)
+        self._note_records = rebuilt
+
+    def _enforce_active_note_cap(self) -> None:
+        active = [
+            item for item in self._note_records if not self._record_is_archived(item)
+        ]
+        blob = "\n".join(str(item.get("text") or "") for item in active)
+        if len(blob) <= MAX_NOTES_CHARS:
+            return
+        truncated = blob[-MAX_NOTES_CHARS:]
+        self._replace_active_records(self._realign_active_records(truncated, active))
 
     def _active_note_records(self) -> list[dict[str, Any]]:
         self._sync_records_from_notes()
         return [
             item
             for item in self._note_records
-            if not item.get("archived") and item.get("source") != "human"
+            if not self._record_is_archived(item)
         ]
 
     def _archived_note_count(self) -> int:
         self._sync_records_from_notes()
-        return sum(
-            1
-            for item in self._note_records
-            if item.get("archived") or item.get("source") == "human"
-        )
+        return sum(1 for item in self._note_records if self._record_is_archived(item))
 
     def _note_age_label(self, record: dict[str, Any]) -> str:
         turn = record.get("turn")
         objective = record.get("objective")
         if not isinstance(turn, int) or not objective:
             return "(legacy, age unknown)"
-        age = max(0, int(self._turn_counter or 0) - turn)
+        age = max(0, int(self._memory_turn or 0) - turn)
         unit = "turn" if age == 1 else "turns"
         return f"(turn {turn}, obj {objective}, {age} {unit} ago)"
 
@@ -5099,7 +5138,7 @@ class GymAgent(PokemonAgent):
     def _new_note_record(self, text: str) -> dict[str, Any]:
         return {
             "text": text,
-            "turn": int(self._turn_counter or 0),
+            "turn": int(self._memory_turn or 0),
             "objective": self._notes_objective_key or self._current_objective_key(),
             "archived": False,
             "source": "agent",
@@ -5109,7 +5148,7 @@ class GymAgent(PokemonAgent):
         self._sync_records_from_notes()
         archived = 0
         for item in self._note_records:
-            if item.get("archived") or item.get("source") == "human":
+            if self._record_is_archived(item):
                 continue
             objective = item.get("objective")
             if isinstance(objective, str) and objective and objective == old_key:
@@ -5131,7 +5170,7 @@ class GymAgent(PokemonAgent):
     def _parse_steer_hint(self, raw: Any) -> dict[str, Any] | None:
         if not isinstance(raw, dict):
             return None
-        text = str(raw.get("text") or "").strip()
+        text = self._normalize_note_text(str(raw.get("text") or ""))
         if not text:
             return None
         turn = raw.get("turn")
@@ -5140,13 +5179,14 @@ class GymAgent(PokemonAgent):
             "text": text,
             "turn": turn if isinstance(turn, int) and turn >= 0 else 0,
             "objective": objective if isinstance(objective, str) else "",
+            "urgent": False,
         }
 
     def _steer_age(self, hint: dict[str, Any]) -> int:
         created = hint.get("turn")
         if not isinstance(created, int):
             created = 0
-        return max(0, int(self._turn_counter or 0) - created)
+        return max(0, int(self._memory_turn or 0) - created)
 
     def _expire_steer(self, reason: str) -> None:
         hint = self._steer_hint
@@ -5172,8 +5212,9 @@ class GymAgent(PokemonAgent):
             self._expire_steer("replaced")
         self._steer_hint = {
             "text": text,
-            "turn": int(self._turn_counter or 0),
+            "turn": int(self._memory_turn or 0),
             "objective": objective_key,
+            "urgent": True,
         }
         self._durable_memory_dirty = True
 
@@ -5208,7 +5249,8 @@ class GymAgent(PokemonAgent):
             return ""
         text = str(hint.get("text") or "")
         age = self._steer_age(hint)
-        if age <= 0:
+        if hint.get("urgent"):
+            hint["urgent"] = False
             return (
                 "!! HUMAN STEER (a person is watching — follow this instruction NOW, "
                 "above the GOAL): " + text
@@ -5237,21 +5279,14 @@ class GymAgent(PokemonAgent):
         op = str(args.get("op") or "add").strip().lower()
         if op == "append":
             op = "add"
-        text = str(args.get("text") or "")
+        text = self._normalize_note_text(str(args.get("text") or ""))
         with self._lock:
             self._sync_records_from_notes()
             if op == "add":
-                previous = [dict(item) for item in self._note_records]
-                if text.strip():
-                    self._note_records.append(self._new_note_record(text.strip()))
-                combined = (
-                    (self._notes + "\n" + text).strip() if self._notes else text
-                )
-                # Keep the newest content when over budget.
-                self._notes = combined[-MAX_NOTES_CHARS:]
-                self._realign_records_to_blob(previous + (
-                    [self._note_records[-1]] if text.strip() else []
-                ))
+                if text:
+                    self._note_records.append(self._new_note_record(text))
+                self._enforce_active_note_cap()
+                self._commit_note_records()
                 self._durable_memory_dirty = True
                 return {"saved": True}
             if op not in {"replace", "delete"}:
@@ -5265,12 +5300,16 @@ class GymAgent(PokemonAgent):
                 i for i, item in enumerate(self._note_records) if item is target
             )
             if op == "replace":
-                if not text.strip():
+                if not text:
                     return {"error": "replace requires text"}
                 updated = [dict(item) for item in self._note_records]
-                updated[record_at] = self._new_note_record(text.strip())
-                joined = "\n".join(item["text"] for item in updated).strip()
-                if len(joined) > MAX_NOTES_CHARS:
+                updated[record_at] = self._new_note_record(text)
+                active_joined = "\n".join(
+                    item["text"]
+                    for item in updated
+                    if not self._record_is_archived(item)
+                ).strip()
+                if len(active_joined) > MAX_NOTES_CHARS:
                     return {
                         "error": (
                             f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
@@ -6278,7 +6317,7 @@ class GymAgent(PokemonAgent):
         return True
 
     def _breaker_evidence_summary(self, status: dict[str, Any]) -> str:
-        current = self._current_objective_key()
+        current = self._current_objective_key(status)
         completed = self._last_completed_objective or (
             self._meta.state.reached[-1] if self._meta.state.reached else "none"
         )
@@ -6599,12 +6638,13 @@ class GymAgent(PokemonAgent):
         steer = self.take_steering()
         if steer:
             self.emit("steering", {"message": " | ".join(steer)})
+        self._memory_turn = int(self._memory_turn or 0) + 1
         state = self.state()
         status = state.get("status") or {}
         self._update_world(status)
         self._record_tile_visit(status)
         self._tick_objective(status, state.get("pokemon") or {})
-        objective_key = self._current_objective_key()
+        objective_key = self._current_objective_key(status)
         self._sync_memory_lifecycle(objective_key)
         if steer:
             self._accept_steer(steer, objective_key)
