@@ -1,28 +1,32 @@
 {"type": "ram_snapshot", "turn_id": "turn-001", "payload": {"turn": 1, "screen_text": "", "in_front": "PC/computer at (13,3)", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
-{"type": "observation", "turn_id": "turn-001", "payload": {"screen_text": "", "text": "LOCATION: Vermilion"}}
+{"type": "observation", "turn_id": "turn-001", "payload": {"screen_text": "", "in_front": "PC/computer at (13,3)", "text": "LOCATION: Vermilion"}}
 {"type": "llm_call", "turn_id": "turn-001", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost_usd": 0.000027}}}
 {"type": "actions", "turn_id": "turn-001", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["A"]}}]}}
-{"type": "ram_snapshot", "turn_id": "turn-002", "payload": {"turn": 2, "screen_text": "BLASTOISE can't learn CUT!", "in_front": "", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
-{"type": "observation", "turn_id": "turn-002", "payload": {"screen_text": "BLASTOISE can't learn CUT!"}}
+{"type": "observation", "turn_id": "turn-002", "payload": {"screen_text": "BLASTOISE can't learn CUT!", "in_front": ""}}
 {"type": "llm_call", "turn_id": "turn-002", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 110, "completion_tokens": 12, "cost_usd": 0.0000303}}}
 {"type": "actions", "turn_id": "turn-002", "payload": {"tool_calls": [{"tool": "note", "args": {"text": "Blastoise cannot learn Cut"}}]}}
-{"type": "ram_snapshot", "turn_id": "turn-003", "payload": {"turn": 3, "screen_text": "BLASTOISE can't learn CUT!", "in_front": "", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
-{"type": "observation", "turn_id": "turn-003", "payload": {"screen_text": "BLASTOISE can't learn CUT!"}}
+{"type": "ram_snapshot", "turn_id": "turn-002", "payload": {"turn": 2, "screen_text": "BLASTOISE can't learn CUT!", "in_front": "", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
+{"type": "observation", "turn_id": "turn-003", "payload": {"screen_text": "BLASTOISE can't learn CUT!", "in_front": ""}}
 {"type": "llm_call", "turn_id": "turn-003", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 120, "completion_tokens": 8, "cost_usd": 0.00003}}}
-{"type": "actions", "turn_id": "turn-003", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["A"]}}]}}
-{"type": "ram_snapshot", "turn_id": "turn-004", "payload": {"turn": 4, "screen_text": "No POKéMON here!", "in_front": "PC/computer at (13,3)", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
-{"type": "observation", "turn_id": "turn-004", "payload": {"screen_text": "No POKéMON here!"}}
+{"type": "actions", "turn_id": "turn-003", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["B"]}}]}}
+{"type": "ram_snapshot", "turn_id": "turn-003", "payload": {"turn": 3, "screen_text": "", "in_front": "", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
+{"type": "observation", "turn_id": "turn-004", "payload": {"screen_text": "No POKéMON here!", "in_front": "PC/computer at (13,3)"}}
 {"type": "llm_call", "turn_id": "turn-004", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 90, "completion_tokens": 9, "cost_usd": 0.0000243}}}
 {"type": "actions", "turn_id": "turn-004", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["B"]}}]}}
-{"type": "ram_snapshot", "turn_id": "turn-005", "payload": {"turn": 5, "screen_text": "No POKéMON here!", "in_front": "PC/computer at (13,3)", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
-{"type": "observation", "turn_id": "turn-005", "payload": {"screen_text": "No POKéMON here!"}}
+{"type": "ram_snapshot", "turn_id": "turn-004", "payload": {"turn": 4, "screen_text": "", "in_front": "PC/computer at (13,3)", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
+{"type": "observation", "turn_id": "turn-005", "payload": {"screen_text": "", "in_front": "PC/computer at (13,3)"}}
 {"type": "llm_call", "turn_id": "turn-005", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 95, "completion_tokens": 7, "cost_usd": 0.00002415}}}
 {"type": "actions", "turn_id": "turn-005", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["A"]}}]}}
-{"type": "ram_snapshot", "turn_id": "turn-006", "payload": {"turn": 6, "screen_text": "BUY  SELL  QUIT", "in_front": "clerk", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
-{"type": "observation", "turn_id": "turn-006", "payload": {"screen_text": "BUY  SELL  QUIT"}}
+{"type": "ram_snapshot", "turn_id": "turn-005", "payload": {"turn": 5, "screen_text": "No POKéMON here!", "in_front": "PC/computer at (13,3)", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
+{"type": "observation", "turn_id": "turn-006", "payload": {"screen_text": "BUY  SELL  QUIT", "in_front": "clerk"}}
 {"type": "llm_call", "turn_id": "turn-006", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 80, "completion_tokens": 6, "cost_usd": 0.0000204}}}
 {"type": "actions", "turn_id": "turn-006", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["A"]}}]}}
-{"type": "ram_snapshot", "turn_id": "turn-007", "payload": {"turn": 7, "screen_text": "", "in_front": "", "party_count": 2, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}, {"name": "POKé BALL", "quantity": 5}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}, {"slot": 2, "species": "Farfetch'd", "nickname": "FARFETCH'D", "level": 20, "moves": [{"name": "Cut"}, {"name": "Slash"}]}]}}
-{"type": "observation", "turn_id": "turn-007", "payload": {"screen_text": ""}}
+{"type": "ram_snapshot", "turn_id": "turn-006", "payload": {"turn": 6, "screen_text": "How many?", "in_front": "clerk", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}]}}
+{"type": "observation", "turn_id": "turn-007", "payload": {"screen_text": "", "in_front": ""}}
 {"type": "llm_call", "turn_id": "turn-007", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 130, "completion_tokens": 11, "cost_usd": 0.0000339}}}
 {"type": "actions", "turn_id": "turn-007", "payload": {"tool_calls": [{"tool": "note", "args": {"text": "Farfetch'd knows Cut"}}]}}
+{"type": "ram_snapshot", "turn_id": "turn-007", "payload": {"turn": 7, "screen_text": "", "in_front": "", "party_count": 2, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}, {"name": "POKé BALL", "quantity": 5}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}, {"slot": 2, "species": "Farfetch'd", "nickname": "FARFETCH'D", "level": 20, "moves": [{"name": "Cut"}, {"name": "Slash"}]}]}}
+{"type": "observation", "turn_id": "turn-008", "payload": {"screen_text": "BLASTOISE can't learn CUT!", "in_front": ""}}
+{"type": "llm_call", "turn_id": "turn-008", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 40, "completion_tokens": 4, "cost_usd": 0.0000108}}}
+{"type": "actions", "turn_id": "turn-008", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["A"]}}]}}
+{"type": "ram_snapshot", "turn_id": "turn-008", "payload": {"turn": 8, "screen_text": "BLASTOISE can't learn CUT!", "in_front": "", "party_count": 2, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}, {"name": "POKé BALL", "quantity": 5}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}, {"name": "Bite"}]}, {"slot": 2, "species": "Farfetch'd", "nickname": "FARFETCH'D", "level": 20, "moves": [{"name": "Cut"}, {"name": "Slash"}]}]}}

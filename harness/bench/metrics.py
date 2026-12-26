@@ -135,11 +135,46 @@ def _party_fingerprint(snapshot: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _event_screen_text(event: dict[str, Any]) -> str:
+    payload = _payload(event)
+    text = payload.get("screen_text")
+    if isinstance(text, str):
+        return text
+    raw = payload.get("text")
+    if isinstance(raw, str):
+        match = re.search(r'ON-SCREEN TEXT: "(.*)"', raw)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _screen_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep observation and RAM screens as separate phases, in log order."""
+    rows: list[dict[str, Any]] = []
+    last_turn = 0
+    for event in events:
+        if event.get("type") not in {"observation", "ram_snapshot"}:
+            continue
+        turn = _turn_number(event) or last_turn
+        if turn <= 0:
+            continue
+        last_turn = turn
+        rows.append(
+            {
+                "turn": turn,
+                "phase": event.get("type"),
+                "screen_text": _event_screen_text(event),
+            }
+        )
+    return rows
+
+
 def _snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge observation and ram_snapshot events into per-turn RAM views."""
+    """Build per-turn RAM views. Post-action snapshots win over observations."""
     by_turn: dict[int, dict[str, Any]] = {}
     order: list[int] = []
     last_turn = 0
+    saw_ram = False
     for event in events:
         kind = event.get("type")
         if kind not in {"observation", "ram_snapshot", "actions"}:
@@ -158,11 +193,9 @@ def _snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if isinstance(calls, list):
                 row["actions"] = [call for call in calls if isinstance(call, dict)]
             continue
-        for key in (
-            "screen_text",
-            "control",
-            "in_front",
-            "facing",
+        if kind == "ram_snapshot":
+            saw_ram = True
+        ram_keys = (
             "bag",
             "party",
             "party_count",
@@ -170,16 +203,25 @@ def _snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "map_id",
             "x",
             "y",
-        ):
-            if key in payload and payload[key] not in (None, ""):
+        )
+        view_keys = ("screen_text", "control", "in_front", "facing")
+        for key in ram_keys:
+            if kind == "ram_snapshot" and key in payload:
                 row[key] = payload[key]
-        if kind == "observation" and "screen_text" not in row:
-            text = payload.get("text")
-            if isinstance(text, str):
-                match = re.search(r'ON-SCREEN TEXT: "(.*)"', text)
-                if match:
-                    row["screen_text"] = match.group(1)
-    return [by_turn[turn] for turn in order]
+            elif kind == "observation" and key not in row and key in payload:
+                row[key] = payload[key]
+        for key in view_keys:
+            if key in payload and payload[key] is not None:
+                if kind == "ram_snapshot" or key not in row:
+                    row[key] = payload[key]
+        if kind == "observation" and not row.get("screen_text"):
+            text = _event_screen_text(event)
+            if text:
+                row["screen_text"] = text
+    rows = [by_turn[turn] for turn in order]
+    if saw_ram:
+        return rows
+    return rows
 
 
 def success_reached(snapshot: dict[str, Any], success: SuccessDef) -> bool:
@@ -260,7 +302,7 @@ def evaluate_metric(
 
     if kind == "first_screen_text":
         pattern = _compile(str(spec["regex"]))
-        for row in snapshots:
+        for row in _screen_events(events):
             text = row.get("screen_text")
             if isinstance(text, str) and pattern.search(text):
                 return row["turn"]
@@ -318,23 +360,27 @@ def evaluate_metric(
         if same_member:
             after_regex = after.get("screen_text") or after.get("regex") or ""
             after_pattern = _compile(str(after_regex)) if after_regex else None
-            for row in snapshots:
+            for row in _screen_events(events):
                 if row["turn"] != after_turn:
                     continue
                 text = row.get("screen_text")
                 if isinstance(text, str) and after_pattern is not None:
                     captured = _capture_party_member(text, after_pattern)
-                break
+                    if captured:
+                        break
         count = 0
-        for row in snapshots:
-            if row["turn"] <= after_turn:
-                continue
+        matching = False
+        for row in _screen_events(events):
             text = row.get("screen_text")
-            if not isinstance(text, str) or not pattern.search(text):
+            hit = isinstance(text, str) and bool(pattern.search(text))
+            if same_member and captured and isinstance(text, str):
+                hit = hit and captured.lower() in text.lower()
+            if row["turn"] <= after_turn:
+                matching = hit
                 continue
-            if same_member and captured and captured.lower() not in text.lower():
-                continue
-            count += 1
+            if hit and not matching:
+                count += 1
+            matching = hit
         return count
 
     if kind == "count_pc_unchanged":
@@ -342,24 +388,43 @@ def evaluate_metric(
         target = _compile(str(spec.get("target_regex") or r"(?i)PC|computer"))
         seen_trigger = False
         last_print: tuple[Any, ...] | None = None
+        prev_in_pc = False
         count = 0
+        screens = _screen_events(events)
+        screens_by_turn: dict[int, list[str]] = {}
+        for screen in screens:
+            screens_by_turn.setdefault(int(screen["turn"]), []).append(
+                str(screen.get("screen_text") or "")
+            )
         for row in snapshots:
-            raw_text = row.get("screen_text")
             raw_front = row.get("in_front")
-            text = raw_text if isinstance(raw_text, str) else ""
             front = raw_front if isinstance(raw_front, str) else ""
+            turn_screens = screens_by_turn.get(int(row["turn"]), [])
+            saw_trigger = any(trigger.search(text) for text in turn_screens)
+            saw_pc_text = any(target.search(text) or trigger.search(text) for text in turn_screens)
+            pressed_a = any(
+                call.get("tool") == "press"
+                and isinstance(call.get("args"), dict)
+                and "A" in (call.get("args") or {}).get("buttons", [])
+                for call in row.get("actions") or []
+            )
+            in_pc = bool(target.search(front) or saw_pc_text)
+            raw_post = row.get("screen_text")
+            post_text = raw_post if isinstance(raw_post, str) else ""
+            post_in_pc = bool(trigger.search(post_text) or target.search(post_text))
             if not seen_trigger:
-                if trigger.search(text):
+                if saw_trigger:
                     seen_trigger = True
                     last_print = _party_fingerprint(row)
+                    prev_in_pc = post_in_pc
                 continue
-            is_pc = bool(target.search(front) or target.search(text))
-            if not is_pc:
-                continue
-            fingerprint = _party_fingerprint(row)
-            if last_print is not None and fingerprint == last_print:
-                count += 1
-            last_print = fingerprint
+            started = pressed_a and in_pc and not prev_in_pc
+            if started:
+                fingerprint = _party_fingerprint(row)
+                if last_print is not None and fingerprint == last_print:
+                    count += 1
+                last_print = fingerprint
+            prev_in_pc = post_in_pc
         return count
 
     if kind == "tool_count":
@@ -451,10 +516,13 @@ def score_trial(
         else:
             values[metric.id] = raw
             censored[metric.id] = False
-        if hit_cap and metric.kind in FIRST_TURN_KINDS:
-            censored[metric.id] = True
-            if isinstance(values[metric.id], (int, float)) and values[metric.id] > max_turns:
-                values[metric.id] = max_turns
+        if (
+            hit_cap
+            and metric.kind in FIRST_TURN_KINDS
+            and isinstance(values[metric.id], (int, float))
+            and values[metric.id] > max_turns
+        ):
+            values[metric.id] = max_turns
     return {
         "success": success,
         "turns": turns,

@@ -13,17 +13,47 @@ def _median(values: list[float]) -> float | None:
     return float(statistics.median(values))
 
 
+def _load_trial_json(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    payload.setdefault("path", str(path))
+    return payload
+
+
 def load_trial_results(out_dir: Path) -> list[dict[str, Any]]:
     trials: list[dict[str, Any]] = []
     if not out_dir.is_dir():
         return trials
+    variant_dirs = sorted(path for path in out_dir.glob("variant-*") if path.is_dir())
+    if variant_dirs:
+        for variant_dir in variant_dirs:
+            batch_path = variant_dir / "batch.json"
+            active: set[int] | None = None
+            if batch_path.is_file():
+                try:
+                    batch = json.loads(batch_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    batch = None
+                if isinstance(batch, dict) and isinstance(batch.get("trials"), list):
+                    active = {int(item) for item in batch["trials"] if isinstance(item, int)}
+            for path in sorted(variant_dir.glob("trial-*/trial.json")):
+                try:
+                    index = int(path.parent.name.split("-", 1)[1])
+                except (IndexError, ValueError):
+                    continue
+                if active is not None and index not in active:
+                    continue
+                payload = _load_trial_json(path)
+                if payload is not None:
+                    trials.append(payload)
+        return trials
     for path in sorted(out_dir.rglob("trial.json")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(payload, dict):
-            payload.setdefault("path", str(path))
+        payload = _load_trial_json(path)
+        if payload is not None:
             trials.append(payload)
     return trials
 

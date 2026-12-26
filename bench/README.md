@@ -58,9 +58,10 @@ python -m harness.bench report --out ~/chonk/bench-out/vermilion-cut-A
       memory.json
       memory.json.live
       live-copies/          # copies of the live save/memory files, if present
-      cartridge.sav         # trial battery save, if a source save was copied
-      cartridge.sav.live
+      pokeblue.sav          # trial battery save named after the ROM stem
+      pokeblue.sav.live
       states/
+    batch.json              # trial indexes from the latest successful batch
     trial-002/
       ...
 ```

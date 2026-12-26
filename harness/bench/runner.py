@@ -160,19 +160,21 @@ def _trial_sav_paths(
     trial_dir: Path,
     scenario: Scenario,
     live_paths: list[Path],
+    rom_path: Path,
 ) -> tuple[Path | None, Path | None]:
-    sav_dest = trial_dir / "cartridge.sav"
-    live_dest = trial_dir / "cartridge.sav.live"
+    """Copy a battery save whose stem matches the ROM so memory stays trial-local."""
+    stem = rom_path.stem
+    sav_dest = trial_dir / f"{stem}.sav"
+    live_dest = trial_dir / f"{stem}.sav.live"
     copied = False
-    if scenario.sav is not None:
+    if scenario.sav is not None and scenario.sav.stem == stem:
         copied = copy_if_file(scenario.sav, sav_dest)
         copy_if_file(Path(str(scenario.sav) + ".live"), live_dest)
     if not copied:
         for path in live_paths:
-            name = path.name
-            if name.endswith(".sav") and copy_if_file(path, sav_dest):
+            if path.name == f"{stem}.sav" and copy_if_file(path, sav_dest):
                 copied = True
-            elif name.endswith(".sav.live"):
+            elif path.name == f"{stem}.sav.live":
                 copy_if_file(path, live_dest)
     if not copied:
         return None, None
@@ -195,7 +197,17 @@ def run_trial(
     llm: Any | None = None,
     sym_path: Path | None = None,
 ) -> dict[str, Any]:
-    trial_dir = out_dir / f"variant-{variant.name}" / f"trial-{trial_index:03d}"
+    if scenario.memory is not None and not scenario.memory.is_file():
+        raise SystemExit(f"memory snapshot not found: {scenario.memory}")
+    if not scenario.start_state.is_file():
+        raise SystemExit(f"start state not found: {scenario.start_state}")
+    if rom_path.suffix.lower() == ".gba":
+        raise SystemExit("headless bench currently supports PyBoy Gen 1 ROMs only")
+
+    variant_dir = out_dir / f"variant-{variant.name}"
+    variant_dir.mkdir(parents=True, exist_ok=True)
+    final_dir = variant_dir / f"trial-{trial_index:03d}"
+    trial_dir = variant_dir / f".trial-{trial_index:03d}.staging"
     if trial_dir.exists():
         shutil.rmtree(trial_dir)
     trial_dir.mkdir(parents=True)
@@ -207,17 +219,10 @@ def run_trial(
     )
     snapshot_live_files(trial_dir, live_paths)
     if scenario.memory is not None:
-        if not scenario.memory.is_file():
-            raise SystemExit(f"memory snapshot not found: {scenario.memory}")
         copy_if_file(scenario.memory, memory_path)
-    sav_path, sav_writeback = _trial_sav_paths(trial_dir, scenario, live_paths)
+    sav_path, sav_writeback = _trial_sav_paths(trial_dir, scenario, live_paths, rom_path)
     if sav_path is not None:
         refuse_live_writes([sav_path, sav_writeback or sav_path], live_paths)
-
-    if not scenario.start_state.is_file():
-        raise SystemExit(f"start state not found: {scenario.start_state}")
-    if rom_path.suffix.lower() == ".gba":
-        raise SystemExit("headless bench currently supports PyBoy Gen 1 ROMs only")
 
     resolved_sym = resolve_eval_sym(rom_path, sym_path)
     symbols = parse_sym_file(resolved_sym)
@@ -227,79 +232,87 @@ def run_trial(
     client: LocalEnvClient | None = None
     started = time.monotonic()
     try:
-        with isolated_bench_env(
-            memory_path=memory_path,
-            sav_path=sav_path,
-            sav_writeback=sav_writeback,
-            model=model,
-            turns=max_turns,
-        ):
-            factory = emulator_factory or (lambda rom, sym: PyBoyEmulator(rom, sym))
-            emulator = factory(rom_path, resolved_sym)
-            client = LocalEnvClient(
-                emulator=emulator,
-                rom_path=rom_path,
-                symbols=symbols,
-                out_dir=trial_dir,
-                run_id=f"bench-{variant.name}-{trial_index:03d}",
-                sym_path=resolved_sym,
-            )
-            client.load_state_file(scenario.start_state)
-
-            def client_factory(_base_url: str) -> LocalEnvClient:
-                assert client is not None
-                return client
-
-            try:
-                agent = BenchGymAgent(
-                    base_url="local://bench",
-                    load_state=None,
-                    client_factory=client_factory,
-                    variant=variant,
-                    success=scenario.success,
+        try:
+            with isolated_bench_env(
+                memory_path=memory_path,
+                sav_path=sav_path,
+                sav_writeback=sav_writeback,
+                model=model,
+                turns=max_turns,
+            ):
+                factory = emulator_factory or (lambda rom, sym: PyBoyEmulator(rom, sym))
+                emulator = factory(rom_path, resolved_sym)
+                client = LocalEnvClient(
+                    emulator=emulator,
+                    rom_path=rom_path,
+                    symbols=symbols,
+                    out_dir=trial_dir,
+                    run_id=f"bench-{variant.name}-{trial_index:03d}",
+                    sym_path=resolved_sym,
                 )
-            except KeyError as exc:
-                raise SystemExit(f"missing API key env var: {exc}") from None
-            agent.force_memory_seed = scenario.memory is not None
-            if llm is not None:
-                agent._llm = llm
-            agent._prepare_durable_memory()
-            agent._maybe_restore_durable_memory()
-            agent.run()
-            success = bool(agent.success_hit or agent._success_now())
-            turns = int(agent._turn_counter or 0)
-    finally:
-        if emulator is not None:
-            try:
-                emulator.stop()
-            except Exception:
-                pass
-        if client is not None:
-            client.close()
+                client.load_state_file(scenario.start_state)
 
-    wall_time_s = round(time.monotonic() - started, 3)
-    events = read_jsonl(trial_dir / "harness.jsonl")
-    scored = score_trial(
-        scenario,
-        events,
-        max_turns=max_turns,
-        success=success,
-        turns=turns,
-        wall_time_s=wall_time_s,
-        model=chosen_model,
-    )
-    result = {
-        "scenario": scenario.name,
-        "variant": variant.name,
-        "trial": trial_index,
-        "model": chosen_model,
-        "rom": rom_path.name,
-        **scored,
-    }
-    (trial_dir / "trial.json").write_text(
-        json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    return result
+                def client_factory(_base_url: str) -> LocalEnvClient:
+                    assert client is not None
+                    return client
+
+                try:
+                    agent = BenchGymAgent(
+                        base_url="local://bench",
+                        load_state=None,
+                        client_factory=client_factory,
+                        variant=variant,
+                        success=scenario.success,
+                    )
+                except KeyError as exc:
+                    raise SystemExit(f"missing API key env var: {exc}") from None
+                agent.force_memory_seed = scenario.memory is not None
+                if llm is not None:
+                    agent._llm = llm
+                agent._prepare_durable_memory()
+                agent._maybe_restore_durable_memory()
+                agent.run()
+                success = bool(agent.success_hit or agent._success_now())
+                turns = int(agent._turn_counter or 0)
+        finally:
+            if emulator is not None:
+                try:
+                    emulator.stop()
+                except Exception:
+                    pass
+            if client is not None:
+                client.close()
+
+        wall_time_s = round(time.monotonic() - started, 3)
+        events = read_jsonl(trial_dir / "harness.jsonl")
+        scored = score_trial(
+            scenario,
+            events,
+            max_turns=max_turns,
+            success=success,
+            turns=turns,
+            wall_time_s=wall_time_s,
+            model=chosen_model,
+        )
+        result = {
+            "scenario": scenario.name,
+            "variant": variant.name,
+            "trial": trial_index,
+            "model": chosen_model,
+            "rom": rom_path.name,
+            **scored,
+        }
+        (trial_dir / "trial.json").write_text(
+            json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        if final_dir.exists():
+            shutil.rmtree(final_dir)
+        trial_dir.replace(final_dir)
+        return result
+    except BaseException:
+        if trial_dir.exists():
+            shutil.rmtree(trial_dir, ignore_errors=True)
+        raise
 
 
 def _run_trial_job(payload: dict[str, Any]) -> dict[str, Any]:
@@ -389,5 +402,28 @@ def run_scenario(
         with ProcessPoolExecutor(max_workers=parallel) as pool:
             results = list(pool.map(_run_trial_job, jobs))
 
+    _publish_batch(out_dir, variant.name, scenario.name, trials)
     summary = write_report(out_dir)
     return {"trials": results, "summary": summary}
+
+
+def _publish_batch(out_dir: Path, variant: str, scenario: str, trials: int) -> None:
+    variant_dir = out_dir / f"variant-{variant}"
+    variant_dir.mkdir(parents=True, exist_ok=True)
+    active = list(range(1, trials + 1))
+    for path in variant_dir.glob("trial-*"):
+        try:
+            index = int(path.name.split("-", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if index not in active and path.is_dir():
+            shutil.rmtree(path)
+    (variant_dir / "batch.json").write_text(
+        json.dumps(
+            {"variant": variant, "scenario": scenario, "trials": active},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
