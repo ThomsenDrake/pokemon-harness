@@ -33,6 +33,7 @@ ReadByte = Callable[[int], int]
 ReadRomByte = Callable[[int, int], int]
 
 MAX_BG_EVENTS = 16
+MAX_WARP_EVENTS = 32
 MAX_HIDDEN_MAPS = 128
 MAX_HIDDEN_EVENTS = 64
 BOOKSHELF_ENTRY_BYTES = 3
@@ -84,7 +85,8 @@ def read_bg_interactables(
     """Return nearby background interactables, nearest first.
 
     Each entry is ``{"x", "y", "kind"}`` with kind ``sign``, ``PC/computer``,
-    ``bookshelf``, or ``interactable``.
+    ``bookshelf``, ``interactable``, or ``exit``. A bg event that sits on a
+    warp tile is labeled ``exit``: the tile is a door or hole, not a sign.
     """
     map_addr = symbols.address("wCurMap")
     if map_addr is None:
@@ -112,6 +114,11 @@ def read_bg_interactables(
             if (x, y) not in found:
                 found[(x, y)] = kind
         _drop_undrawn_pcs(symbols, read_byte, rom_byte, bounds, found)
+
+    warp_tiles = set(_read_warps(symbols, read_byte, read_rom_byte, map_id))
+    for tile in list(found):
+        if tile in warp_tiles:
+            found[tile] = "exit"
 
     items = [{"x": x, "y": y, "kind": kind} for (x, y), kind in found.items()]
     items.sort(key=lambda item: _sort_key(item, player_x, player_y))
@@ -147,6 +154,82 @@ def _read_signs(
     if rom_byte is None:
         return []
     return _read_signs_from_rom(symbols, rom_byte, map_id)
+
+
+def _read_warps(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    read_rom_byte: ReadRomByte | None,
+    map_id: int,
+) -> list[tuple[int, int]]:
+    count_addr = symbols.address("wNumberOfWarps")
+    entries_addr = symbols.address("wWarpEntries")
+    if count_addr is not None and entries_addr is not None:
+        try:
+            count = int(read_byte(count_addr))
+        except Exception:
+            count = -1
+        if 0 <= count <= MAX_WARP_EVENTS:
+            warps: list[tuple[int, int]] = []
+            try:
+                for index in range(count):
+                    y = int(read_byte(entries_addr + index * 4))
+                    x = int(read_byte(entries_addr + index * 4 + 1))
+                    warps.append((x, y))
+                if warps:
+                    return warps
+                # Count 0 can mean an empty map or WRAM that was never filled.
+                # ROM object data is the source of truth for the map's warps.
+                rom_warps = _read_warps_from_rom_if_possible(
+                    symbols, read_rom_byte, map_id
+                )
+                return rom_warps if rom_warps else warps
+            except Exception:
+                pass
+    return _read_warps_from_rom_if_possible(symbols, read_rom_byte, map_id)
+
+
+def _read_warps_from_rom_if_possible(
+    symbols: SymbolMap,
+    read_rom_byte: ReadRomByte | None,
+    map_id: int,
+) -> list[tuple[int, int]]:
+    rom_byte = _make_rom_reader(read_rom_byte)
+    if rom_byte is None:
+        return []
+    return _read_warps_from_rom(symbols, rom_byte, map_id)
+
+
+def _read_warps_from_rom(
+    symbols: SymbolMap,
+    rom_byte: Callable[[int, int], int],
+    map_id: int,
+) -> list[tuple[int, int]]:
+    header = _map_header(symbols, rom_byte, map_id)
+    if header is None:
+        return []
+    map_bank, header_addr = header
+    try:
+        connections = rom_byte(map_bank, header_addr + 9)
+        cursor = header_addr + 10
+        for bit in _CONNECTION_BITS:
+            if connections & bit:
+                cursor += CONNECTION_HEADER_BYTES
+        object_ptr = rom_byte(map_bank, cursor) | (rom_byte(map_bank, cursor + 1) << 8)
+        object_bank = 0 if object_ptr < 0x4000 else map_bank
+        warp_count = rom_byte(object_bank, object_ptr + 1)
+        if not (0 <= warp_count <= MAX_WARP_EVENTS):
+            return []
+        warps: list[tuple[int, int]] = []
+        cursor = object_ptr + 2
+        for _ in range(warp_count):
+            y = rom_byte(object_bank, cursor)
+            x = rom_byte(object_bank, cursor + 1)
+            warps.append((x, y))
+            cursor += 4
+        return warps
+    except Exception:
+        return []
 
 
 def _read_signs_from_rom(

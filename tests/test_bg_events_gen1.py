@@ -25,6 +25,7 @@ ROUTE_1 = 12
 ROUTE_21 = 32
 VIRIDIAN_CITY = 1
 CELADON_HOTEL = 140
+CERULEAN_TRASHED_HOUSE = 62
 
 # pret WRAM / ROM labels used by the synthetic reader tests.
 _LABELS = {
@@ -35,6 +36,8 @@ _LABELS = {
     "wCurMapWidth": 0xD369,
     "wNumSigns": 0xD4B0,
     "wSignCoords": 0xD4B1,
+    "wNumberOfWarps": 0xD3AE,
+    "wWarpEntries": 0xD3AF,
 }
 
 
@@ -111,6 +114,16 @@ def _load_map_memory(
             memory[dest] = block_id
 
     warp_count = read_rom(object_bank, object_ptr + 1)
+    warp_cursor = object_ptr + 2
+    num_warps = symbols.address("wNumberOfWarps")
+    warp_entries = symbols.address("wWarpEntries")
+    if num_warps is not None:
+        memory[num_warps] = warp_count
+    if warp_entries is not None:
+        for index in range(warp_count):
+            memory[warp_entries + index * 4] = read_rom(object_bank, warp_cursor)
+            memory[warp_entries + index * 4 + 1] = read_rom(object_bank, warp_cursor + 1)
+            warp_cursor += 4
     sign_cursor = object_ptr + 2 + warp_count * 4
     sign_count = read_rom(object_bank, sign_cursor)
     sign_cursor += 1
@@ -223,6 +236,29 @@ def test_synthetic_pc_hidden_event_is_listed() -> None:
     with patch.object(agent, "state", return_value={"pokemon": {"x": 1, "y": 5}}):
         text = agent._observation_text(status)
     assert "- PC/computer at (1,4), adjacent UP" in text
+
+
+def test_synthetic_bg_event_on_a_warp_is_an_exit() -> None:
+    memory = _synthetic_memory(map_id=CERULEAN_TRASHED_HOUSE, x=3, y=1, signs=[(3, 0)])
+    memory[0xD3AE] = 1
+    memory[0xD3AF] = 0
+    memory[0xD3B0] = 3
+    rom = {(0x11, 0x6A40): 0xFF}
+    items = _read_synthetic(memory, rom)
+    assert items == [{"x": 3, "y": 0, "kind": "exit"}]
+    agent = make_agent()
+    status = {
+        "map_id": CERULEAN_TRASHED_HOUSE,
+        "map_name": "Cerulean Trashed House",
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "bg_objects": items,
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 3, "y": 1}}):
+        text = agent._observation_text(status)
+    assert "- exit at (3,0), adjacent UP" in text
+    assert "sign at (3,0)" not in text
 
 
 def test_synthetic_sign_is_listed() -> None:
@@ -367,6 +403,32 @@ def test_pokecenter_lists_pc_coords() -> None:
     with patch.object(agent, "state", return_value={"pokemon": {"x": 13, "y": 4}}):
         text = agent._observation_text(status)
     assert "- PC/computer at (13,3), adjacent UP" in text
+
+
+@pytest.mark.skipif(
+    not ROM_PATH.exists() or not SYM_PATH.exists(),
+    reason="roms/pokered.gbc is generated locally",
+)
+def test_trashed_house_warp_bg_event_is_an_exit() -> None:
+    items, _ = _read_map(CERULEAN_TRASHED_HOUSE, 3, 1)
+    tiles = {(item["x"], item["y"]): item["kind"] for item in items}
+    assert tiles.get((3, 0)) == "exit"
+    assert "sign" not in tiles.values()
+    assert {"x": 1, "y": 1, "kind": "bookshelf"} in items
+    agent = make_agent()
+    status = {
+        "map_id": CERULEAN_TRASHED_HOUSE,
+        "map_name": "Cerulean Trashed House",
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "bg_objects": items,
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 3, "y": 1}}):
+        text = agent._observation_text(status)
+    visible = _visible_block(text)
+    assert "- exit at (3,0), adjacent UP" in visible
+    assert "sign at (3,0)" not in visible
 
 
 @pytest.mark.skipif(

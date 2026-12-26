@@ -168,6 +168,97 @@ def query_reachability(
     }
 
 
+_CONNECTION_ORDER = ("north", "south", "west", "east")
+
+
+def describe_outside_warp(
+    geography: dict[str, Any],
+    *,
+    map_id: int,
+    x: int,
+    y: int,
+    entry: tuple[int, int, int] | None = None,
+) -> dict[str, Any]:
+    """Name a LAST_MAP landing from ROM geography. Do not guess when it is unclear.
+
+    Entry is used only to compare outdoor reach after the landing is unique.
+    A warp with landings on more than one map stays ambiguous: the entry route
+    is not always the map LAST_MAP returns to.
+    """
+    maps = geography.get("maps") if isinstance(geography, dict) else None
+    if not isinstance(maps, dict):
+        return {"kind": "unknown"}
+    cached = maps.get(str(map_id))
+    if not isinstance(cached, dict):
+        return {"kind": "unknown"}
+    warp = next(
+        (
+            item
+            for item in (cached.get("warps") or [])
+            if isinstance(item, dict) and item.get("x") == x and item.get("y") == y
+        ),
+        None,
+    )
+    if warp is None:
+        return {"kind": "unknown"}
+    landings = [
+        landing
+        for landing in (warp.get("landings") or [])
+        if isinstance(landing, dict)
+        and isinstance(landing.get("map_id"), int)
+        and isinstance(landing.get("x"), int)
+        and isinstance(landing.get("y"), int)
+    ]
+    unique: list[dict[str, int]] = []
+    seen: set[tuple[int, int, int]] = set()
+    for landing in landings:
+        key = (landing["map_id"], landing["x"], landing["y"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(landing)
+    if not unique:
+        return {"kind": "unknown"}
+    if len(unique) > 1:
+        return {"kind": "ambiguous"}
+    landing = unique[0]
+    dest_map = landing["map_id"]
+    result: dict[str, Any] = {
+        "kind": "resolved",
+        "map_id": dest_map,
+        "name": _map_name(maps, dest_map),
+        "x": landing["x"],
+        "y": landing["y"],
+        "from_there": "",
+    }
+    dest = maps.get(str(dest_map))
+    if not isinstance(dest, dict):
+        return result
+    landing_reach = _port_reach(dest, landing["x"], landing["y"])
+    if landing_reach is None:
+        return result
+    baseline = _outside_baseline_reach(maps, cached, dest_map, landing, entry)
+    if baseline is None:
+        return result
+    if _same_component(dest, landing["x"], landing["y"], baseline):
+        return result
+    extra = _connection_labels(maps, dest, landing_reach, exclude=_connection_dirs(dest, baseline))
+    if extra:
+        result["from_there"] = ", ".join(extra)
+    return result
+
+
+def format_outside_warp(described: dict[str, Any]) -> str:
+    kind = described.get("kind")
+    if kind == "resolved":
+        return f"{described['name']} ({described['x']},{described['y']})"
+    if kind == "ambiguous":
+        return "outside (ambiguous)"
+    if kind == "unknown":
+        return "outside (unknown)"
+    return "outside"
+
+
 def format_label(decision: dict[str, Any], *, connection: bool = False) -> str:
     kind = decision.get("kind")
     if kind == "direct":
@@ -423,6 +514,119 @@ def _map_name(maps: dict[str, Any], map_id: int) -> str:
     if isinstance(cached, dict) and cached.get("name"):
         return str(cached["name"])
     return MAP_NAMES.get(map_id, f"map {map_id}")
+
+
+def _port_reach(cached: dict[str, Any], x: int, y: int) -> set[int] | None:
+    ports = map_ports(cached)
+    index = next(
+        (i for i, port in enumerate(ports) if port.get("x") == x and port.get("y") == y),
+        None,
+    )
+    if index is None:
+        return None
+    reach = {index}
+    for raw in (cached.get("links") or {}).get(str(index)) or []:
+        try:
+            reach.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return reach
+
+
+def _same_component(
+    cached: dict[str, Any],
+    land_x: int,
+    land_y: int,
+    baseline: set[int],
+) -> bool:
+    ports = map_ports(cached)
+    land_index = next(
+        (
+            i
+            for i, port in enumerate(ports)
+            if port.get("x") == land_x and port.get("y") == land_y
+        ),
+        None,
+    )
+    if land_index is None:
+        return False
+    return land_index in baseline
+
+
+def _outside_baseline_reach(
+    maps: dict[str, Any],
+    interior: dict[str, Any],
+    dest_map: int,
+    landing: dict[str, int],
+    entry: tuple[int, int, int] | None,
+) -> set[int] | None:
+    dest = maps.get(str(dest_map))
+    if not isinstance(dest, dict):
+        return None
+    if entry is not None and entry[0] == dest_map:
+        entry_reach = _port_reach(dest, entry[1], entry[2])
+        if entry_reach is not None:
+            return entry_reach
+    others: list[set[int]] = []
+    for warp in interior.get("warps") or []:
+        if not isinstance(warp, dict):
+            continue
+        for other in warp.get("landings") or []:
+            if not isinstance(other, dict):
+                continue
+            if other.get("map_id") != dest_map:
+                continue
+            ox, oy = other.get("x"), other.get("y")
+            if not isinstance(ox, int) or not isinstance(oy, int):
+                continue
+            if (ox, oy) == (landing["x"], landing["y"]):
+                continue
+            reach = _port_reach(dest, ox, oy)
+            if reach is not None:
+                others.append(reach)
+    if not others:
+        return None
+    baseline: set[int] = set()
+    for reach in others:
+        baseline |= reach
+    return baseline
+
+
+def _connection_dirs(cached: dict[str, Any], reachable: set[int]) -> set[str]:
+    found: set[str] = set()
+    for index, port in enumerate(map_ports(cached)):
+        if index not in reachable or port.get("kind") != "connection":
+            continue
+        direction = port.get("dir")
+        if isinstance(direction, str):
+            found.add(direction)
+    return found
+
+
+def _connection_labels(
+    maps: dict[str, Any],
+    cached: dict[str, Any],
+    reachable: set[int],
+    *,
+    exclude: set[str],
+) -> list[str]:
+    labels: list[str] = []
+    seen: set[str] = set()
+    ports = map_ports(cached)
+    for direction in _CONNECTION_ORDER:
+        if direction in exclude or direction in seen:
+            continue
+        for index, port in enumerate(ports):
+            if index not in reachable or port.get("kind") != "connection":
+                continue
+            if port.get("dir") != direction:
+                continue
+            dest = port.get("dest")
+            name = _map_name(maps, dest) if isinstance(dest, int) else direction
+            labels.append(f"{direction} -> {name}")
+            seen.add(direction)
+            break
+    return labels
 
 
 def _label_tile(
