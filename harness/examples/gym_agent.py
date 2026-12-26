@@ -384,11 +384,15 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note",
-            "description": "Save a short note to your persistent scratchpad (shown every turn, survives checkpoints). Use for discoveries, plans, and reminders.",
+            "description": "Save a short note to your persistent scratchpad (shown every turn, survives checkpoints). Use for discoveries, plans, and reminders. Notes are yours; replace or delete ones that are wrong or outdated.",
             "parameters": {
                 "type": "object",
-                "properties": {"text": {"type": "string", "maxLength": 300}},
-                "required": ["text"],
+                "properties": {
+                    "text": {"type": "string", "maxLength": 300},
+                    "op": {"type": "string", "enum": ["add", "replace", "delete"]},
+                    "index": {"type": "integer", "minimum": 1},
+                },
+                "required": [],
             },
         },
     },
@@ -1369,8 +1373,9 @@ class GymAgent(PokemonAgent):
         if event_lines:
             lines.append("RECENT EVENTS:")
             lines.extend(event_lines)
-        if self._notes:
-            lines.append(f"NOTES: {self._notes}")
+        notes_block = self._format_notes()
+        if notes_block:
+            lines.append(notes_block)
         objective = self._meta.objective(status, set(self._world))
         guidance = self._meta.guidance
         if objective is None:
@@ -4808,13 +4813,65 @@ class GymAgent(PokemonAgent):
             "outcome": outcome,
         }
 
-    def _tool_note(self, text: str) -> dict[str, Any]:
+    def _note_entries(self) -> list[str]:
+        return [line for line in str(self._notes or "").splitlines() if line.strip()]
+
+    def _format_notes(self) -> str:
+        entries = self._note_entries()
+        if not entries:
+            return ""
+        numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(entries, start=1))
+        return "NOTES:\n" + numbered
+
+    def _write_note_entries(self, entries: list[str]) -> None:
+        joined = "\n".join(entries).strip()
+        self._notes = joined[-MAX_NOTES_CHARS:] if len(joined) > MAX_NOTES_CHARS else joined
+
+    def _note_index(self, raw: Any, count: int) -> tuple[int | None, dict[str, Any] | None]:
+        try:
+            index = int(raw)
+        except (TypeError, ValueError):
+            return None, {"error": "note index is required"}
+        if index < 1 or index > count:
+            noun = "note" if count == 1 else "notes"
+            return None, {
+                "error": f"note index {index} is out of range; there are {count} {noun}"
+            }
+        return index, None
+
+    def _tool_note(self, args: dict[str, Any] | str) -> dict[str, Any]:
+        if isinstance(args, str):
+            args = {"text": args}
+        if not isinstance(args, dict):
+            args = {}
+        op = str(args.get("op") or "add").strip().lower()
+        if op == "append":
+            op = "add"
+        text = str(args.get("text") or "")
         with self._lock:
-            combined = (self._notes + "\n" + text).strip() if self._notes else text
-            # Keep the newest content when over budget.
-            self._notes = combined[-MAX_NOTES_CHARS:]
+            if op == "add":
+                combined = (self._notes + "\n" + text).strip() if self._notes else text
+                # Keep the newest content when over budget.
+                self._notes = combined[-MAX_NOTES_CHARS:]
+                self._durable_memory_dirty = True
+                return {"saved": True}
+            if op not in {"replace", "delete"}:
+                return {"error": f"unknown note op: {op}"}
+            entries = self._note_entries()
+            index, error = self._note_index(args.get("index"), len(entries))
+            if error is not None or index is None:
+                return error or {"error": "note index is required"}
+            if op == "replace":
+                if not text.strip():
+                    return {"error": "replace requires text"}
+                entries[index - 1] = text
+                self._write_note_entries(entries)
+                self._durable_memory_dirty = True
+                return {"replaced": index}
+            del entries[index - 1]
+            self._write_note_entries(entries)
             self._durable_memory_dirty = True
-        return {"saved": True}
+            return {"deleted": index}
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         result = self._dispatch_tool(name, args)
@@ -4842,7 +4899,7 @@ class GymAgent(PokemonAgent):
         if name == "run_away":
             return self._tool_run_away()
         if name == "note":
-            return self._tool_note(str(args.get("text") or ""))
+            return self._tool_note(args if isinstance(args, dict) else {})
         return {"error": f"unknown tool: {name}"}
 
     # ── main loop ──────────────────────────────────────────────────────
