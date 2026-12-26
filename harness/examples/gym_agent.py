@@ -3937,15 +3937,25 @@ class GymAgent(PokemonAgent):
             return None
         return x + delta[0], y + delta[1]
 
+    @staticmethod
+    def _destination_from_hops(
+        hops: dict[tuple[int, int, str], tuple[int, int]],
+        x: int,
+        y: int,
+        direction: str,
+    ) -> tuple[int, int] | None:
+        """Tile a directional step would enter, including a ledge-hop landing."""
+        land = hops.get((x, y, direction))
+        if land is not None:
+            return land
+        return GymAgent._step_destination(x, y, direction)
+
     def _move_destination(
         self, status: dict[str, Any], x: int, y: int, direction: str
     ) -> tuple[int, int] | None:
         """Tile a directional step would enter, including a ledge-hop landing."""
         _walls, hops, _bounds = self._collision_constraints(status)
-        land = hops.get((x, y, direction))
-        if land is not None:
-            return land
-        return self._step_destination(x, y, direction)
+        return self._destination_from_hops(hops, x, y, direction)
 
     def _live_objects(self, status: dict[str, Any]) -> list[dict[str, Any]] | None:
         raw = status.get("objects")
@@ -4038,11 +4048,12 @@ class GymAgent(PokemonAgent):
             (int(obj["x"]), int(obj["y"])): obj
             for obj in objects
         }
+        _terrain, hops, _bounds = self._collision_constraints(status)
         changed = False
         for entry in list(walls):
             try:
                 ex, ey, direction = entry.split(",")
-                dest = self._move_destination(status, int(ex), int(ey), direction)
+                dest = self._destination_from_hops(hops, int(ex), int(ey), direction)
             except ValueError:
                 continue
             occupant = occupied.get(dest) if dest is not None else None
