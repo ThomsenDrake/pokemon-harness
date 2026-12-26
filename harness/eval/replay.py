@@ -19,6 +19,7 @@ from env.emulator import PyBoyEmulator
 from env.paths import PROJECT_ROOT, resolve_sym_path
 from env.symbols import parse_sym_file
 from harness.eval.local_env import LocalEnvClient
+from env.text_gen1 import classify_control
 from harness.eval.metrics import (
     compute_metrics,
     facing_name,
@@ -142,11 +143,17 @@ class EvalGymAgent(GymAgent):
             objective = current.key if current is not None else self._meta.guidance.key
         except Exception:
             objective = self._meta.guidance.key
-        return {
+        control = status.get("control") if isinstance(status.get("control"), str) else None
+        if not control:
+            control = classify_control(pokemon, status)
+        in_dialogue = (
+            control == "DIALOGUE" if control else text_box_holds_control(pokemon)
+        )
+        snapshot = {
             "map_id": status.get("map_id"),
             "x": x,
             "y": y,
-            "in_dialogue": text_box_holds_control(pokemon),
+            "in_dialogue": in_dialogue,
             "objective": objective,
             "facing": facing,
             "target": interaction_target(
@@ -158,6 +165,12 @@ class EvalGymAgent(GymAgent):
             ),
             "exits": status.get("exits") if isinstance(status.get("exits"), list) else [],
         }
+        if control:
+            snapshot["control"] = control
+        screen_text = status.get("screen_text")
+        if isinstance(screen_text, str) and screen_text:
+            snapshot["screen_text"] = screen_text
+        return snapshot
 
     def _eval_target_reached(self, snapshot: dict[str, Any]) -> bool:
         if self._until_map is not None and snapshot.get("map_id") == self._until_map:

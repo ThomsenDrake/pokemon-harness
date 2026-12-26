@@ -331,6 +331,7 @@ def test_replay_cli_runs_fake_emulator_without_touching_live_files(
     assert '"type": "llm_call"' in harness_text or '"type":"llm_call"' in harness_text.replace(" ", "")
     turns = json.loads((out_dir / "turns.json").read_text(encoding="utf-8"))
     assert turns[0]["in_dialogue"] is False
+    assert turns[0]["control"] == "OVERWORLD"
     assert turns[0]["actions"] == [{"tool": "press", "args": {"buttons": ["A"]}}]
 
 

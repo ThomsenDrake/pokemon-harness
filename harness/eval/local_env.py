@@ -15,6 +15,7 @@ from env.collision_gen1 import read_collision_gen1
 from env.emulator import Emulator, file_sha1, png_sha256, rom_title
 from env.gamestate import load_move_base_pp_from_rom, read_game_status
 from env.symbols import SymbolMap, read_pokemon_labels
+from env.text_gen1 import attach_gen1_perception
 from harness.client import _current_turn_id
 
 
@@ -252,6 +253,16 @@ class LocalEnvClient:
             except Exception:
                 status["bg_objects"] = []
         pokemon = read_pokemon_labels(self.symbols, self.emulator.read_memory_byte)
+        if isinstance(status, dict):
+            try:
+                attach_gen1_perception(
+                    status,
+                    pokemon,
+                    self.symbols,
+                    self.emulator.read_memory_byte,
+                )
+            except Exception:
+                pass
         return {
             "run_id": self.run_id,
             "running": True,

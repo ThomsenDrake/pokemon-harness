@@ -32,6 +32,12 @@ from dotenv import load_dotenv
 
 from env.pokered_names import MOVE_NAMES
 from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction, sprite_label
+from env.text_gen1 import (
+    classify_control,
+    facing_name,
+    in_front_target,
+    text_box_open,
+)
 from harness import PokemonAgent
 from harness.durable_memory import (
     DEFAULT_MEMORY_INTERVAL_SEC,
@@ -299,6 +305,8 @@ direction to cross (goto a tile on that edge, then move once more in that direct
 - goto() is precise; use move() only for short freestyle exploration.
 - When text/dialogue is on screen, advance it with press(["A"]). Choose YES/NO with \
 the cursor (UP/DOWN) then A. B cancels/backs out of menus.
+- CONTROL is OVERWORLD, DIALOGUE, MENU, or BATTLE. LAST INPUT is what the previous \
+action changed.
 - KNOWN WALLS lists terrain directions that failed before from nearby tiles — do not retry them. Object-occupied tiles are listed under VISIBLE OBJECTS.
 - To pick up a pokeball on a table (e.g. your starter in Oak's lab), goto the tile next \
 to it, move INTO it to face it, then call take_starter() — it handles the "Do you want \
@@ -870,6 +878,8 @@ class GymAgent(PokemonAgent):
         # Scoped same-spot stall observation. Factual; expires from live state.
         self._circuit_breaker_note: dict[str, Any] | None = None
         self._last_tool: dict[str, Any] | None = None
+        # Compact outcome of the previous game action, shown as LAST INPUT.
+        self._last_input_line: str | None = None
         # Bounded factual RAM-transition log shown as RECENT EVENTS.
         self._recent_events: list[str] = []
         self._wild_battles: dict[str, int] = {"won": 0, "fled": 0}
@@ -1043,6 +1053,7 @@ class GymAgent(PokemonAgent):
             self._recent_positions = []
             self._loop_streak = 0
             self._last_tool = None
+            self._last_input_line = None
             self._last_settled_pose = None
             self._pending_warp_transition = None
             self._route_crossed = False
@@ -1185,6 +1196,7 @@ class GymAgent(PokemonAgent):
             self._pending_goto = None
             self._circuit_breaker_note = None
             self._last_tool = None
+            self._last_input_line = None
             self._recent_positions = []
             self._loop_streak = 0
             self._map_transitions = []
@@ -1413,6 +1425,7 @@ class GymAgent(PokemonAgent):
         lines = [
             f"LOCATION: {status.get('map_name') or f'map {map_id}'} (map {map_id}), position ({x},{y})",
         ]
+        lines.extend(self._perception_lines(status, pokemon, x, y))
         current_objective = self._meta.objective(status, set(self._world))
         objective_key = (
             current_objective.key
@@ -1527,6 +1540,161 @@ class GymAgent(PokemonAgent):
         else:
             lines.append(objective.render(guidance.tier if guidance.key == objective.key else 0))
         return "\n".join(lines)
+
+    def _perception_lines(
+        self,
+        status: dict[str, Any],
+        pokemon: dict[str, Any],
+        x: Any,
+        y: Any,
+    ) -> list[str]:
+        lines: list[str] = []
+        control = status.get("control") if isinstance(status.get("control"), str) else None
+        if not control:
+            control = classify_control(pokemon, status)
+        if control:
+            lines.append(f"CONTROL: {control}")
+        facing = facing_name(pokemon.get("facing"))
+        if facing:
+            front = status.get("in_front") if isinstance(status.get("in_front"), str) else None
+            if not front:
+                front = in_front_target(
+                    x=x,
+                    y=y,
+                    facing=facing,
+                    objects=status.get("objects") if isinstance(status.get("objects"), list) else [],
+                    bg_objects=status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else [],
+                )
+            if front:
+                lines.append(f"FACING: {facing} | IN FRONT: {front}")
+            else:
+                lines.append(f"FACING: {facing}")
+        screen_text = status.get("screen_text")
+        if isinstance(screen_text, str) and screen_text.strip():
+            lines.append(f'ON-SCREEN TEXT: "{screen_text.strip()}"')
+        if self._last_input_line:
+            lines.append(self._last_input_line)
+        return lines
+
+    def _perception_log_fields(self, status: dict[str, Any]) -> dict[str, Any]:
+        state = self.state()
+        pokemon = state.get("pokemon") or {}
+        live = state.get("status") or status
+        control = live.get("control") if isinstance(live.get("control"), str) else None
+        if not control:
+            control = classify_control(pokemon, live)
+        facing = facing_name(pokemon.get("facing"))
+        fields: dict[str, Any] = {}
+        if control:
+            fields["control"] = control
+        if facing:
+            fields["facing"] = facing
+        front = live.get("in_front")
+        if isinstance(front, str) and front:
+            fields["in_front"] = front
+        screen_text = live.get("screen_text")
+        if isinstance(screen_text, str) and screen_text:
+            fields["screen_text"] = screen_text
+        if self._last_input_line:
+            fields["last_input"] = self._last_input_line
+        return fields
+
+    def _perception_snapshot(self) -> dict[str, Any]:
+        state = self.state()
+        status = state.get("status") or {}
+        pokemon = state.get("pokemon") or {}
+        control = status.get("control") if isinstance(status.get("control"), str) else None
+        if not control:
+            control = classify_control(pokemon, status)
+        text = status.get("screen_text")
+        battle = status.get("battle") if isinstance(status.get("battle"), dict) else {}
+        mine = battle.get("my") if isinstance(battle.get("my"), dict) else {}
+        moves = mine.get("moves") if isinstance(mine.get("moves"), list) else []
+        move_pp = tuple(
+            (entry.get("slot"), entry.get("pp"))
+            for entry in moves
+            if isinstance(entry, dict)
+        )
+        return {
+            "map_id": status.get("map_id", pokemon.get("map_id")),
+            "map_name": status.get("map_name"),
+            "x": pokemon.get("x"),
+            "y": pokemon.get("y"),
+            "facing": facing_name(pokemon.get("facing")),
+            "control": control,
+            "dialogue": (control == "DIALOGUE") if control else text_box_open(pokemon),
+            "menu": control == "MENU",
+            "battle": bool(status.get("battle") or pokemon.get("in_battle") or control == "BATTLE"),
+            "screen_text": text.strip() if isinstance(text, str) else "",
+            "enemy_hp": battle.get("enemy_hp"),
+            "my_hp": mine.get("hp"),
+            "move_pp": move_pp,
+        }
+
+    def _record_last_input(
+        self,
+        name: str,
+        args: dict[str, Any],
+        before: dict[str, Any],
+        after: dict[str, Any],
+    ) -> None:
+        call = f"{name}({json.dumps(args, separators=(',', ':'))[1:-1]})"
+        effects: list[str] = []
+        if before.get("map_id") != after.get("map_id"):
+            dest = after.get("map_name") or f"map {after.get('map_id')}"
+            effects.append(f"map changed to {dest}")
+        elif (before.get("x"), before.get("y")) != (after.get("x"), after.get("y")):
+            effects.append(
+                f"position ({before.get('x')},{before.get('y')})->"
+                f"({after.get('x')},{after.get('y')})"
+            )
+        before_dialogue = bool(before.get("dialogue"))
+        after_dialogue = bool(after.get("dialogue"))
+        if not before_dialogue and after_dialogue:
+            effects.append("dialogue opened")
+        elif before_dialogue and not after_dialogue:
+            effects.append("dialogue closed")
+        elif (
+            before_dialogue
+            and after_dialogue
+            and before.get("screen_text") != after.get("screen_text")
+        ):
+            effects.append("dialogue advanced")
+        if not before.get("menu") and after.get("menu"):
+            effects.append("menu opened")
+        elif before.get("menu") and not after.get("menu"):
+            effects.append("menu closed")
+        if (
+            before.get("screen_text") != after.get("screen_text")
+            and "dialogue advanced" not in effects
+            and "dialogue opened" not in effects
+            and "dialogue closed" not in effects
+        ):
+            effects.append("text changed")
+        if not before.get("battle") and after.get("battle"):
+            effects.append("battle started")
+        elif before.get("battle") and not after.get("battle"):
+            effects.append("battle ended")
+        if isinstance(before.get("enemy_hp"), int) and isinstance(after.get("enemy_hp"), int):
+            if before.get("enemy_hp") != after.get("enemy_hp"):
+                effects.append(
+                    f"enemy HP {before.get('enemy_hp')}->{after.get('enemy_hp')}"
+                )
+        if isinstance(before.get("my_hp"), int) and isinstance(after.get("my_hp"), int):
+            if before.get("my_hp") != after.get("my_hp"):
+                effects.append(f"player HP {before.get('my_hp')}->{after.get('my_hp')}")
+        before_pp = dict(before.get("move_pp") or ())
+        after_pp = dict(after.get("move_pp") or ())
+        for slot, pp in after_pp.items():
+            old = before_pp.get(slot)
+            if isinstance(old, int) and isinstance(pp, int) and old != pp:
+                effects.append(f"PP {old}->{pp}")
+        if before.get("facing") != after.get("facing") and before.get("facing") and after.get("facing"):
+            if (before.get("x"), before.get("y")) == (after.get("x"), after.get("y")):
+                effects.append(f"facing {after.get('facing')}")
+        if not effects:
+            effects.append("nothing changed")
+        self._last_input_line = f"LAST INPUT: {call} -> {', '.join(effects)}"
 
     def _format_visible_objects(
         self, status: dict[str, Any], x: Any, y: Any
@@ -5325,6 +5493,12 @@ class GymAgent(PokemonAgent):
             return {"deleted": index}
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        before = None
+        if name != "note":
+            try:
+                before = self._perception_snapshot()
+            except Exception:
+                before = None
         result = self._dispatch_tool(name, args)
         if name != "note":
             # Scratchpad writes are not the stall action.
@@ -5333,6 +5507,16 @@ class GymAgent(PokemonAgent):
                 "args": dict(args) if isinstance(args, dict) else {},
                 "result": result,
             }
+            if before is not None:
+                try:
+                    self._record_last_input(
+                        name,
+                        args if isinstance(args, dict) else {},
+                        before,
+                        self._perception_snapshot(),
+                    )
+                except Exception:
+                    pass
             summary = self._history_action_summary(
                 [{"tool": name, "args": args if isinstance(args, dict) else {}, "result": result}]
             )
@@ -6653,7 +6837,9 @@ class GymAgent(PokemonAgent):
             # Context was wiped — rebuild the observation with the fresh notes.
             observation = self._observation_text(status, steer=steer)
         png = self.screenshot_bytes()
-        self.emit("observation", {"text": observation})
+        observation_payload = {"text": observation}
+        observation_payload.update(self._perception_log_fields(status))
+        self.emit("observation", observation_payload)
 
         user_msg: dict[str, Any] = {
             "role": "user",
