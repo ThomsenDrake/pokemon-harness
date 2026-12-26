@@ -178,7 +178,8 @@ def test_breaker_preserves_unrelated_notes() -> None:
     assert CIRCUIT_BREAKER_PREFIX not in agent._notes
     text = _observe(agent, overworld)
     assert text.count(CIRCUIT_BREAKER_PREFIX) == 1
-    assert "NOTES: Mt Moon ladder" in text
+    assert "NOTES:" in text
+    assert "1. Mt Moon ladder" in text
 
     _fire(agent, overworld)
     assert "Mt Moon ladder at (5,7) is the lower floor" in agent._notes
@@ -418,7 +419,8 @@ def test_legacy_stale_note_is_cleared_on_load_and_observe() -> None:
     text = _observe(agent, game.state())
     assert CIRCUIT_BREAKER_PREFIX not in text
     assert "physically move" not in text
-    assert "NOTES: ladders in Mt Moon" in text
+    assert "NOTES:" in text
+    assert "1. ladders in Mt Moon" in text
     assert agent._circuit_breaker_note is None
 
 

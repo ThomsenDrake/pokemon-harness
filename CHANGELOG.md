@@ -3,12 +3,17 @@
 ## 2026-12-25
 
 ### Added
+- `tests/test_notes.py` — replace and delete by index, an out-of-range index returns an error and changes nothing, numbering appears in the observation, and old memory json still loads.
 - `env/sprites_gen1.py`, `harness/examples/gym_agent.py` — Gen 1 map objects now carry the slot picture id (`wSpriteStateData1 + slot*$10 + SPRITESTATEDATA1_PICTUREID`) and a ROM-faithful sprite label from pret `sprite_constants.asm`. VISIBLE OBJECTS lines are `- <label> at (x,y), stationary|moving[, adjacent DIR]`. Labels describe the sprite sheet (`super nerd`, `nurse`, `item ball`, `boulder`); unique sheets keep their pret names (`Oak`, `Koga`). Unknown walking ids fall back to `person`, unknown still ids to `object`. No per-map names.
 - `tests/test_sprites_gen1.py` — fake WRAM covers picture-id reading, pokered constant labels, unknown-id fallback, and labeled observation lines.
 - `env/bg_events_gen1.py`, `env/runtime.py`, `env/gamestate.py`, `harness/examples/gym_agent.py` — Gen 1 VISIBLE OBJECTS now lists background interactables derived from the current map: signs from map bg events (`wNumSigns` / object data), tileset interactions from `BookshelfTileIDs`, and visible hidden events keyed by map (PCs/computers, bookcases, other fixtures). Hidden items and coins are omitted. Each line is a generic kind plus tile (`sign`, `PC/computer`, `bookshelf`, or `interactable`) and the same `adjacent DIR` hint sprites use. The list is nearest-first and capped at 8. Fire Red is unchanged.
 - `tests/test_bg_events_gen1.py` — Bill's house and a Pokecenter list the PC at the ROM coords, an outdoor sign is listed, a map with none adds nothing, hidden items stay hidden, and `goto` to a listed PC tile returns `arrived_adjacent` / `facing_target`.
 
+### Changed
+- `harness/examples/gym_agent.py` — NOTES are numbered in the observation. The `note` tool keeps append and the 1200-character cap, and accepts `op` (`add`, `replace`, `delete`) plus `index` so a wrong or outdated note can be replaced or removed. Notes still persist as the existing memory-json string, so old saved notes load unchanged.
+
 ### Fixed
+- `harness/examples/gym_agent.py` — a `note` replace that would exceed the 1200-character cap is rejected without changing saved notes. Text-form `note(op=..., index=...)` calls, including replacement text with parentheses, are parsed as edits instead of being appended. Replace/delete indexes must be integers.
 - `env/bg_events_gen1.py` — leftover PC hidden events on walkable floor, such as Celadon Hotel `(13,3)`, are omitted. Drawn PCs on impassable tiles stay listed.
 - `harness/examples/gym_agent.py` — `goto` to a listed PC stands on the tile south of it and faces up, because the PC handlers open only from that side.
 - `harness/examples/gym_agent.py` — FAILED GOTOS entries are re-checked against the current `goto` planner when the observation is built. A record whose target is now reachable, including a solid object/sprite/impassable tile with a reachable adjacent approach, is dropped from the observation and from persisted memory. Entries that still have no path stay. `arrived_adjacent` / `facing_target` still clear the matching record and do not record a failure. Old memory files with the same `failed_gotos` tuples still load.
