@@ -1,0 +1,74 @@
+{
+  "name": "vermilion-cut",
+  "start_state": "states/agent-4fc1e0b1/pre-pr59.state",
+  "memory": "states/agent-4fc1e0b1/pre-pr59.memory.json",
+  "max_turns": 80,
+  "success": {
+    "kind": "party_knows_move",
+    "move": "Cut"
+  },
+  "metrics": [
+    {
+      "id": "cant_learn_turn",
+      "kind": "first_screen_text",
+      "regex": "(?i)can.?t learn|not compatible|isn.?t compatible"
+    },
+    {
+      "id": "hm01_same_member_retries",
+      "kind": "count_turns_after",
+      "after": {
+        "screen_text": "(?i)([A-Za-z0-9♀♂.'-]+)\\s+can.?t learn|not compatible|isn.?t compatible"
+      },
+      "regex": "(?i)HM01|\\bCUT\\b|learn",
+      "same_party_member": true
+    },
+    {
+      "id": "pc_unchanged_repeats",
+      "kind": "count_pc_unchanged",
+      "after_screen_text": "(?i)no pok[eé]mon here",
+      "target_regex": "(?i)PC|computer|storage"
+    },
+    {
+      "id": "mart_buy_turn",
+      "kind": "first_screen_text",
+      "regex": "(?i)\\bBUY\\b"
+    },
+    {
+      "id": "party_grew_turn",
+      "kind": "first_party_count_gt",
+      "n": 1
+    },
+    {
+      "id": "knows_cut_turn",
+      "kind": "first_party_move",
+      "move": "Cut"
+    },
+    {
+      "id": "note_calls",
+      "kind": "tool_count",
+      "tool": "note"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

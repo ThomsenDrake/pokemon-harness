@@ -1,0 +1,8 @@
+{"type": "ram_snapshot", "turn_id": "turn-001", "payload": {"turn": 1, "screen_text": "", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}]}]}}
+{"type": "observation", "turn_id": "turn-001", "payload": {"screen_text": ""}}
+{"type": "llm_call", "turn_id": "turn-001", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 50, "completion_tokens": 5, "cost_usd": 0.0000135}}}
+{"type": "actions", "turn_id": "turn-001", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["A"]}}]}}
+{"type": "ram_snapshot", "turn_id": "turn-002", "payload": {"turn": 2, "screen_text": "", "party_count": 1, "box_count": 0, "bag": [{"name": "HM01 Cut", "quantity": 1}], "party": [{"slot": 1, "species": "Blastoise", "nickname": "BLASTOISE", "level": 47, "moves": [{"name": "Surf"}]}]}}
+{"type": "observation", "turn_id": "turn-002", "payload": {"screen_text": ""}}
+{"type": "llm_call", "turn_id": "turn-002", "payload": {"model": "mistral-5-flash", "usage": {"prompt_tokens": 50, "completion_tokens": 5, "cost_usd": 0.0000135}}}
+{"type": "actions", "turn_id": "turn-002", "payload": {"tool_calls": [{"tool": "press", "args": {"buttons": ["B"]}}]}}
