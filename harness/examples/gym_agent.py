@@ -1250,6 +1250,12 @@ class GymAgent(PokemonAgent):
             {"status": "durable_memory_loaded", "path": str(path)},
         )
 
+    def _durable_memory_mismatch_reason(
+        self, stored: dict[str, Any], current: dict[str, Any]
+    ) -> str | None:
+        """Live Continue/restart guard. Replay may override the play_time check."""
+        return memory_mismatch_reason(stored, current)
+
     def _maybe_restore_durable_memory(self, state: dict[str, Any] | None = None) -> None:
         if self._durable_memory_applied:
             return
@@ -1265,7 +1271,7 @@ class GymAgent(PokemonAgent):
             return
         if not identity_ready(identity):
             return
-        reason = memory_mismatch_reason(pending, identity)
+        reason = self._durable_memory_mismatch_reason(pending, identity)
         path = self._committed_memory_path(rom)
         if reason:
             self._clear_durable_fields()

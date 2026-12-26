@@ -18,6 +18,7 @@
 - `env/text_gen1.py` — START is MENU only while the window is open and the drawn START box is on the tilemap, so leftover cursor bytes after B no longer report MENU while walking or during later NPC dialogue. A live mart Buy/Sell/Quit prompt (`wTextBoxID=$15`) is MENU. Tile `$54` is treated as map graphics, not the `POKé` script command.
 - `harness/examples/gym_agent.py` — LAST INPUT now reports enemy HP, player HP, and move PP changes, so a resolved `battle_move` that returns to the same FIGHT menu is not summarized as nothing changed.
 - `harness/eval/replay.py`, `harness/eval/metrics.py` — replay now refuses a missing or incomplete `.sym` file, writes into a staging directory so a failed rerun cannot erase previous results, records every tool call in a turn, classifies dialogue from the observation the model saw, and counts post-action tile/map/objective progress on the last turn.
+- `harness/eval/replay.py`, `harness/examples/gym_agent.py` — an explicit replay `--memory` seed is force-loaded even when its play_time is ahead of the savestate. The live Continue guard is unchanged. Replay restores the seed before the turn-zero target check, logs the seed note counts, writes `notes_active` / `notes_archived` at start into `metrics.json`, and exits non-zero before any model call if the seed is rejected or its notes never load.
 
 ## 2026-12-25
 
