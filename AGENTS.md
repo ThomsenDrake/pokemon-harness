@@ -213,10 +213,13 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   changes, notes tied to the old key move to an archived store: still saved, shown only
   as `ARCHIVED NOTES: N`. Unstamped notes from old saves stay `(legacy, age unknown)`
   and are never given a fabricated turn/objective. A legacy note archives when its text
-  matches a completed objective's key, title, or distinctive title phrases derived from
-  `STEPS` / milestone labels. Notes that PR 53 restamped (`source=legacy` plus a turn
-  and objective, or several non-agent notes sharing one stamp) are reverted to legacy
-  on load, then that archive rule runs. `[HUMAN]` lines stay archived.
+  matches a completed objective's exact hyphenated key, title, or distinctive title
+  phrases derived from `STEPS` / milestone labels. Title phrases that the current or a
+  later objective still needs stay active. Notes that PR 53 restamped (`source=legacy`
+  plus a turn and objective, or several non-agent notes sharing one stamp) are reverted
+  to legacy on load, including notes PR 53 archived after that restamp, then that
+  archive rule runs. Genuine same-turn `agent` and `[HUMAN]` stamps are left alone.
+  `[HUMAN]` lines stay archived.
   `note` replace/delete indexes address the active list only.
   Note records, the steer hint, the rewindable memory clock, and breaker evidence
   ride in `serialize_history()` and the save-keyed memory file; old files without

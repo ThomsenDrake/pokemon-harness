@@ -5980,16 +5980,45 @@ class GymAgent(PokemonAgent):
                 phrases.add(token)
         return {phrase for phrase in phrases if phrase}
 
+    def _later_objective_corpus(self, current_key: str) -> str:
+        order = self._objective_key_order()
+        if current_key not in order:
+            return self._objective_corpus(current_key) if current_key else ""
+        return " ".join(self._objective_corpus(key) for key in order[order.index(current_key) :])
+
+    def _phrase_still_needed(self, phrase: str, later_corpus: str) -> bool:
+        if not later_corpus or not phrase:
+            return False
+        if _objective_text_has_phrase(later_corpus, phrase):
+            return True
+        words = [
+            word
+            for word in phrase.split()
+            if word not in _OBJECTIVE_GENERIC_WORDS
+            and (len(word) >= 4 or any(ch.isdigit() for ch in word))
+        ]
+        return bool(words) and all(
+            _objective_text_has_phrase(later_corpus, word) for word in words
+        )
+
     def _legacy_note_mentions_completed(
         self, text: str, completed_keys: set[str], current_key: str
     ) -> bool:
-        note = _normalize_objective_text(text)
-        if not note or not completed_keys:
+        blob = str(text or "")
+        note = _normalize_objective_text(blob)
+        if not completed_keys:
             return False
-        current_corpus = self._objective_corpus(current_key) if current_key else ""
+        for key in completed_keys:
+            # Hyphenated keys are exact identifiers. Later place-name mentions
+            # such as "Route 1" must not hide a completed `route-1` tag.
+            if "-" in key and re.search(rf"\b{re.escape(key)}\b", blob, re.IGNORECASE):
+                return True
+        if not note:
+            return False
+        later_corpus = self._later_objective_corpus(current_key)
         for key in completed_keys:
             for phrase in self._objective_reference_phrases(key):
-                if current_corpus and _objective_text_has_phrase(current_corpus, phrase):
+                if self._phrase_still_needed(phrase, later_corpus):
                     continue
                 if _objective_text_has_phrase(note, phrase):
                     return True
@@ -6035,6 +6064,9 @@ class GymAgent(PokemonAgent):
             item["turn"] = None
             item["objective"] = None
             item["source"] = "legacy"
+            # PR 53 archived restamped notes on the next objective change.
+            # Reopen them so the text-based archive pass can decide.
+            item["archived"] = False
             reverted += 1
         if reverted:
             self._durable_memory_dirty = True

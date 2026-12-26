@@ -534,3 +534,117 @@ def test_damaged_memory_file_shaped_like_live_load(monkeypatch, tmp_path: Path) 
     assert "(legacy, age unknown)" in active
     assert "Follow the path behind the burgled house." in active
     assert any(item.get("source") == "human" and item.get("archived") for item in agent._note_records)
+
+
+def test_same_turn_agent_and_human_stamps_are_not_reverted() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "route5")
+    agent.restore_history(
+        {
+            "notes": "first route5 plan\nsecond route5 plan\n[HUMAN] keep heading south",
+            "note_records": [
+                {
+                    "text": "first route5 plan",
+                    "turn": 32,
+                    "objective": "route5",
+                    "archived": False,
+                    "source": "agent",
+                },
+                {
+                    "text": "second route5 plan",
+                    "turn": 32,
+                    "objective": "route5",
+                    "archived": False,
+                    "source": "agent",
+                },
+                {
+                    "text": "[HUMAN] keep heading south",
+                    "turn": 32,
+                    "objective": "route5",
+                    "archived": True,
+                    "source": "human",
+                },
+            ],
+            "notes_objective_key": "route5",
+            "memory_turn": 32,
+        }
+    )
+    text = _observe(agent, _status(16, "Route 5"))
+    assert "(turn 32, obj route5," in text
+    assert "first route5 plan" in text
+    assert "second route5 plan" in text
+    assert "keep heading south" not in text
+    agent_notes = [item for item in agent._note_records if item.get("source") == "agent"]
+    assert len(agent_notes) == 2
+    assert all(item.get("turn") == 32 and item.get("objective") == "route5" for item in agent_notes)
+    human = next(item for item in agent._note_records if item.get("source") == "human")
+    assert human.get("turn") == 32
+    assert human.get("objective") == "route5"
+    assert human.get("archived") is True
+
+
+def test_pr53_archived_unrelated_note_returns_after_repair() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "route6")
+    agent.restore_history(
+        {
+            "notes": (
+                "Keep a Potion for the next trainer.\n"
+                "Current objective: help Bill and obtain S.S. Ticket."
+            ),
+            "note_records": [
+                {
+                    "text": "Keep a Potion for the next trainer.",
+                    "turn": 32,
+                    "objective": "route5",
+                    "archived": True,
+                    "source": "legacy",
+                },
+                {
+                    "text": "Current objective: help Bill and obtain S.S. Ticket.",
+                    "turn": 32,
+                    "objective": "route5",
+                    "archived": True,
+                    "source": "legacy",
+                },
+            ],
+            "notes_objective_key": "route6",
+            "memory_turn": 40,
+        }
+    )
+    text = _observe(agent, _status(17, "Route 6"))
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "Keep a Potion for the next trainer." in active
+    assert "(legacy, age unknown)" in active
+    assert "help Bill and obtain S.S. Ticket" not in active
+    potion = next(
+        item for item in agent._note_records if item["text"] == "Keep a Potion for the next trainer."
+    )
+    assert potion.get("archived") is False
+    assert potion.get("source") == "legacy"
+    assert potion.get("turn") is None
+
+
+def test_ss_ticket_boarding_note_stays_until_the_ship() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "house")
+    agent._notes = (
+        "Help Bill and obtain S.S. Ticket\n"
+        "Keep the S.S. Ticket to board the ship."
+    )
+    text = _observe(agent, _status(3, "Cerulean City"))
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "Help Bill and obtain S.S. Ticket" not in active
+    assert "Keep the S.S. Ticket to board the ship." in active
+    assert "(legacy, age unknown)" in active
+
+
+def test_completed_hyphenated_key_archives_despite_later_place_name() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "viridian-city")
+    agent._notes = "Current objective: route-1\ncontinuing north on Route 1"
+    text = _observe(agent, _status(12, "Route 1"))
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "Current objective: route-1" not in active
+    assert "continuing north on Route 1" in active
+    assert "(legacy, age unknown)" in active
