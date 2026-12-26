@@ -157,6 +157,11 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   disassembly's map headers/objects by `scripts/generate_pokered_names.py`. Exit
   coordinates in observations cut bedroom escape from 11 turns to 4 — prefer extending
   this static knowledge over adding live tile probing.
+- Multi-map reachability lives in `env/geography_gen1.py` and `env/nav_graph.py`.
+  The backend caches ROM geography on the session and attaches it to Gen 1 state.
+  Prompt labels may say `reachable via` a warp chain when a door or connection is
+  in another walkable component. `goto` still walks only the current map; a
+  cross-component target returns `use door X first`.
 - `gpt-5-nano` defaults to ~14 s/turn of hidden reasoning; the agent passes
   `extra_body={"reasoning": {"effort": "low"}}` to keep turns fast and cheap.
 - `take_starter` keys off the **raw `wPartyCount` byte** (`state()["pokemon"]["party_count"]`),

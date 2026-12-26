@@ -30,6 +30,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from env.nav_graph import door_for_tile, format_label, query_reachability
 from env.pokered_names import MOVE_NAMES
 from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction, sprite_label
 from env.text_gen1 import (
@@ -362,6 +363,9 @@ How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
 - EXITS lists this map's door/stair/mat tiles and where they lead — walk ONTO an exit \
 tile to use it. Use goto(x,y) to reach any exact tile: exits, pokeballs, NPCs, doors.
+- An EXIT or CONNECTION is `reachable` when it can be walked from here, `reachable via` \
+a warp chain when the walk goes through a door or another map, or `not reachable from here` \
+with the known reason.
 - VISIBLE OBJECTS lists sprites (with appearance) and background interactables on this map and their tiles.
 - CONNECTIONS lists neighbouring outdoor maps — walk past the map edge in that \
 direction to cross (goto a tile on that edge, then move once more in that direction).
@@ -1047,6 +1051,9 @@ class GymAgent(PokemonAgent):
         # Set while a battle tool sees the whole party at 0 HP.
         self._battle_wipe_seen = False
         self._last_enemy_hp: int | None = None
+        # Cached multi-map reachability for the current observation/goto.
+        self._nav_cache_key: tuple[Any, ...] | None = None
+        self._nav_cache: dict[str, Any] | None = None
         self._run_confirmed = False
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
@@ -1698,6 +1705,7 @@ class GymAgent(PokemonAgent):
         if self._two_option_menu_ready(pokemon):
             lines.append("MENU: yes_no")
         exits = status.get("exits") or []
+        nav = self._nav_result(status, x, y)
         if exits:
             lines.append("EXITS on this map: " + "; ".join(self._format_exits(status, x, y, exits)))
         conns = status.get("connections") or {}
@@ -1705,6 +1713,8 @@ class GymAgent(PokemonAgent):
             lines.append(
                 "CONNECTIONS: " + ", ".join(self._format_connections(status, x, y, conns))
             )
+        if nav is not None:
+            self._emit_safe("reachability", self._reachability_event(status, x, y, nav))
         object_lines = self._format_visible_objects(status, x, y)
         if object_lines:
             lines.append("VISIBLE OBJECTS:")
@@ -4101,7 +4111,27 @@ class GymAgent(PokemonAgent):
             if no_path:
                 result["no_path"] = True
                 result["blocked_at"] = {"x": ax, "y": ay}
-                self._record_failed_goto(before_map, ax, ay, tx, ty, after)
+                door = self._goto_via_door(after, ax, ay, tx, ty)
+                if door is not None:
+                    result["use_door"] = door["door"]
+                    result["message"] = (
+                        f"use door ({door['door']['x']},{door['door']['y']}) first"
+                        + (f": reachable via {door['chain']}" if door.get("chain") else "")
+                    )
+                    self._emit_safe(
+                        "reachability",
+                        {
+                            "map_id": before_map,
+                            "x": ax,
+                            "y": ay,
+                            "goto": {"x": tx, "y": ty},
+                            "decision": "use_door",
+                            "door": door["door"],
+                            "chain": door.get("chain") or "",
+                        },
+                    )
+                else:
+                    self._record_failed_goto(before_map, ax, ay, tx, ty, after)
         if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
             blocked_by_object = self._blocked_by_object(after, ax, ay, tx, ty)
             if blocked_by_object is not None:
@@ -4292,13 +4322,124 @@ class GymAgent(PokemonAgent):
         object_walls = self._object_blocker_edges(status, map_id, hops)
         return set(learned) | terrain_walls | object_walls, hops, bounds
 
+    def _nav_result(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> dict[str, Any] | None:
+        """Multi-map labels when ROM geography is present. Cached per pose/walls."""
+        geography = status.get("geography")
+        map_id = status.get("map_id")
+        if (
+            not isinstance(geography, dict)
+            or not isinstance(map_id, int)
+            or not isinstance(x, int)
+            or not isinstance(y, int)
+        ):
+            return None
+        walls, hops, bounds = self._pathing_walls(status, map_id)
+        if bounds is None:
+            return None
+        terrain, _hops, _bounds = self._collision_constraints(status)
+        learned = self._walls.get(map_id, set())
+        static_walls = set(learned) | terrain
+        occupied = self._occupied_object_tiles(status) or set()
+        # Live sprites occupy tiles even before a failed step records a blocker.
+        for ox, oy in occupied:
+            for direction, (dx, dy) in _DELTA.items():
+                walls.add(f"{ox - dx},{oy - dy},{direction}")
+                walls.add(f"{ox},{oy},{direction}")
+        key = (
+            map_id,
+            x,
+            y,
+            frozenset(walls),
+            frozenset(hops.items()),
+            bounds,
+            frozenset(occupied),
+            frozenset(learned),
+            len(geography.get("maps") or {}),
+        )
+        if self._nav_cache_key == key and self._nav_cache is not None:
+            return self._nav_cache
+        crossings = None
+        collision = status.get("collision")
+        raw_crossings = collision.get("crossings") if isinstance(collision, dict) else None
+        if isinstance(raw_crossings, dict):
+            crossings = {
+                direction: [
+                    (int(tile[0]), int(tile[1]))
+                    for tile in (tiles or [])
+                    if isinstance(tile, (list, tuple)) and len(tile) >= 2
+                ]
+                for direction, tiles in raw_crossings.items()
+            }
+        blocked = {tile for tile in occupied if tile not in {(x, y)}}
+        result = query_reachability(
+            geography,
+            map_id=map_id,
+            x=x,
+            y=y,
+            live_walls=walls,
+            live_hops=hops,
+            live_bounds=bounds,
+            live_exits=list(status.get("exits") or []),
+            live_connections=dict(status.get("connections") or {}),
+            live_crossings=crossings,
+            static_walls=static_walls if static_walls != walls else None,
+            blocked_tiles=blocked if static_walls != walls else None,
+            learned_walls=learned,
+        )
+        self._nav_cache_key = key
+        self._nav_cache = result
+        return result
+
+    def _reachability_event(
+        self, status: dict[str, Any], x: Any, y: Any, nav: dict[str, Any]
+    ) -> dict[str, Any]:
+        exits = []
+        for tile, decision in (nav.get("exits") or {}).items():
+            exits.append(
+                {
+                    "x": tile[0],
+                    "y": tile[1],
+                    "kind": decision.get("kind"),
+                    "chain": decision.get("chain") or "",
+                    "reason": decision.get("reason"),
+                }
+            )
+        connections = []
+        for direction, decision in (nav.get("connections") or {}).items():
+            connections.append(
+                {
+                    "dir": direction,
+                    "kind": decision.get("kind"),
+                    "chain": decision.get("chain") or "",
+                    "reason": decision.get("reason"),
+                }
+            )
+        return {
+            "map_id": status.get("map_id"),
+            "x": x,
+            "y": y,
+            "exits": exits,
+            "connections": connections,
+        }
+
+    def _goto_via_door(
+        self, status: dict[str, Any], x: Any, y: Any, tx: int, ty: int
+    ) -> dict[str, Any] | None:
+        nav = self._nav_result(status, x, y)
+        if nav is None:
+            return None
+        return door_for_tile(nav, tx, ty)
+
     def _format_exits(
         self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
     ) -> list[str]:
         """Keep listed exit order; append whether goto can reach each tile from here."""
         reachable: set[tuple[int, int]] | None = None
         unbounded_reach: dict[tuple[int, int], bool] | None = None
-        if isinstance(x, int) and isinstance(y, int):
+        nav = self._nav_result(status, x, y)
+        if nav is None and isinstance(x, int) and isinstance(y, int):
             walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
             warps = self._warp_tiles(status)
             points = [
@@ -4330,7 +4471,9 @@ class GymAgent(PokemonAgent):
             item = f"({exit_tile['x']},{exit_tile['y']}) -> {exit_tile['to']}"
             ex, ey = exit_tile.get("x"), exit_tile.get("y")
             if isinstance(ex, int) and isinstance(ey, int):
-                if reachable is not None:
+                if nav is not None and (ex, ey) in (nav.get("exits") or {}):
+                    item += format_label(nav["exits"][(ex, ey)])
+                elif reachable is not None:
                     item += " reachable" if (ex, ey) in reachable else " not reachable from here"
                 elif unbounded_reach is not None:
                     item += (
@@ -4395,7 +4538,8 @@ class GymAgent(PokemonAgent):
         """Keep listed connection order; tag whether any walkable edge tile is reachable."""
         reachable: set[tuple[int, int]] | None = None
         edge_tiles: dict[str, list[tuple[int, int]]] = {}
-        if isinstance(x, int) and isinstance(y, int):
+        nav = self._nav_result(status, x, y)
+        if nav is None and isinstance(x, int) and isinstance(y, int):
             walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
             if bounds is not None:
                 warps = self._warp_tiles(status)
@@ -4413,7 +4557,9 @@ class GymAgent(PokemonAgent):
         parts: list[str] = []
         for direction, name in conns.items():
             item = f"{direction} -> {name}"
-            if reachable is not None:
+            if nav is not None and direction in (nav.get("connections") or {}):
+                item += format_label(nav["connections"][direction], connection=True)
+            elif reachable is not None:
                 tiles = edge_tiles.get(direction) or []
                 item += (
                     " (reachable)"
