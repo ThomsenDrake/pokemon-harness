@@ -10,6 +10,7 @@
 - `tests/test_multimap_reachability.py` — Cerulean City from ROM data, a one-way warp, a ledge, an NPC-blocked corridor, and the Cerulean `goto` door message.
 
 ### Fixed
+- `env/nav_graph.py` — unused LAST_MAP exits stay `outside (ambiguous)` when ROM landings sit on more than one map. Entry no longer picks a destination: Route 22 Gate's script sets LAST_MAP from the exit half, so the far door is not the route the player entered from.
 - `env/bg_events_gen1.py`, `harness/examples/gym_agent.py` — a bg event on a warp tile is listed as `exit` instead of `sign`. Cerulean Trashed House (3,0) is a real wall-hole bg event on the back-exit warp; VISIBLE OBJECTS no longer calls it a sign.
 - `tests/test_bg_events_gen1.py` — synthetic and ROM coverage that a bg event overlapping a warp is an exit, while ordinary signs stay signs.
 - `env/geography_gen1.py`, `env/nav_graph.py`, `harness/examples/gym_agent.py`, `harness/eval/local_env.py` — LAST_MAP exits land only on outdoor maps, so Red's house no longer offers the upstairs stairs. Door hints and via labels use the forward walk from a warp landing, so a ledge above that landing is not treated as reachable. A blocked exit names the person who actually seals the route. Learned outward walls still seal a connection when geography is present. Offline replay attaches the same cached ROM geography as the live backend.

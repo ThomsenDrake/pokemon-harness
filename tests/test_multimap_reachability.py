@@ -650,9 +650,8 @@ def test_ambiguous_last_map_does_not_pick_a_landing() -> None:
             "to_y": 3,
         }
     ]
-    resolved = _observe(entered, status, 2, 2)
-    assert "(2,3) -> Route 22 (2,1) reachable not taken yet" in resolved
-    assert "ambiguous" not in resolved
+    still_ambiguous = _observe(entered, status, 2, 2)
+    assert "(2,3) -> outside (ambiguous) reachable not taken yet" in still_ambiguous
 
 
 def test_unknown_last_map_says_so() -> None:
@@ -742,6 +741,9 @@ def test_route_22_gate_last_map_is_ambiguous_without_the_entry() -> None:
     text = _observe(make_agent(), status, 4, 4)
     exits = _line(text, "EXITS on this map:")
     assert "(4,7) -> outside (ambiguous)" in exits
+    assert "(5,7) -> outside (ambiguous)" in exits
+    assert "(4,0) -> outside (ambiguous)" in exits
+    assert "(5,0) -> Route 23 (8,139)" in exits
     entered = make_agent()
     entered._map_transitions = [
         {
@@ -753,6 +755,22 @@ def test_route_22_gate_last_map_is_ambiguous_without_the_entry() -> None:
             "to_y": 7,
         }
     ]
-    resolved = _line(_observe(entered, status, 4, 4), "EXITS on this map:")
-    assert "(4,7) -> Route 22 (8,5)" in resolved
-    assert "(5,0) -> Route 23 (8,139)" in resolved
+    from_route_22 = _line(_observe(entered, status, 4, 4), "EXITS on this map:")
+    assert "(4,7) -> outside (ambiguous)" in from_route_22
+    assert "(4,0) -> outside (ambiguous)" in from_route_22
+    assert "(5,0) -> Route 23 (8,139)" in from_route_22
+    entered_north = make_agent()
+    entered_north._map_transitions = [
+        {
+            "from_map": 34,
+            "from_x": 7,
+            "from_y": 139,
+            "to_map": 193,
+            "to_x": 4,
+            "to_y": 0,
+        }
+    ]
+    from_route_23 = _line(_observe(entered_north, status, 4, 4), "EXITS on this map:")
+    assert "(4,7) -> outside (ambiguous)" in from_route_23
+    assert "(4,0) -> outside (ambiguous)" in from_route_23
+    assert "(5,0) -> Route 23 (8,139)" in from_route_23

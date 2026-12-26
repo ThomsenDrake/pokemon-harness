@@ -166,6 +166,7 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   landing is in a different outdoor component than the entry (or the other
   doors of the same building), the line adds the connections that landing
   reaches and the entry does not. Ambiguous or unknown landings say so.
+  Entry does not pick among LAST_MAP landings on more than one map.
   A bg event that sits on a warp tile is listed as `exit`, not `sign`.
   Cerulean Trashed House (3,0) is a real wall-hole bg event on the back warp.
 - `gpt-5-nano` defaults to ~14 s/turn of hidden reasoning; the agent passes

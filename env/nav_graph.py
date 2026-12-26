@@ -179,7 +179,12 @@ def describe_outside_warp(
     y: int,
     entry: tuple[int, int, int] | None = None,
 ) -> dict[str, Any]:
-    """Name a LAST_MAP landing from ROM geography. Do not guess when it is unclear."""
+    """Name a LAST_MAP landing from ROM geography. Do not guess when it is unclear.
+
+    Entry is used only to compare outdoor reach after the landing is unique.
+    A warp with landings on more than one map stays ambiguous: the entry route
+    is not always the map LAST_MAP returns to.
+    """
     maps = geography.get("maps") if isinstance(geography, dict) else None
     if not isinstance(maps, dict):
         return {"kind": "unknown"}
@@ -204,10 +209,6 @@ def describe_outside_warp(
         and isinstance(landing.get("x"), int)
         and isinstance(landing.get("y"), int)
     ]
-    if entry is not None:
-        matched = [landing for landing in landings if landing["map_id"] == entry[0]]
-        if matched:
-            landings = matched
     unique: list[dict[str, int]] = []
     seen: set[tuple[int, int, int]] = set()
     for landing in landings:
