@@ -126,6 +126,63 @@ INTERACTION_REPEAT_TIERS = (2, 3, 5, 8)
 _TILE_IN_FRONT = re.compile(r"^tile \(\d+,\d+\)$")
 _IN_FRONT_AT = re.compile(r"^(.*) at \((-?\d+),(-?\d+)\)$")
 _OBJECTIVE_KEY_ORDER = tuple(STEPS)
+_OBJECTIVE_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "to",
+        "of",
+        "from",
+        "in",
+        "on",
+        "at",
+        "for",
+        "with",
+        "by",
+        "into",
+        "through",
+        "past",
+    }
+)
+_OBJECTIVE_GENERIC_WORDS = frozenset(
+    {
+        "route",
+        "city",
+        "town",
+        "gym",
+        "pokemon",
+        "badge",
+        "island",
+        "reach",
+        "beat",
+        "enter",
+        "obtain",
+        "teach",
+        "find",
+        "pass",
+        "return",
+        "open",
+        "free",
+        "rescue",
+        "leave",
+        "step",
+        "get",
+        "deliver",
+        "take",
+        "help",
+        "party",
+        "member",
+        "path",
+        "house",
+        "outside",
+        "bedroom",
+        "current",
+        "objective",
+    }
+)
 CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
 # Same Manhattan radius `_is_looping` uses for "still at this spot".
 CIRCUIT_BREAKER_NEIGHBORHOOD = 2
@@ -881,6 +938,19 @@ def _interaction_key(map_id: Any, target: str) -> str:
     return f"{map_id}|{target}"
 
 
+def _normalize_objective_text(text: str) -> str:
+    blob = str(text or "").lower().replace("pokémon", "pokemon").replace("poké", "poke")
+    blob = re.sub(r"[^a-z0-9]+", " ", blob)
+    words = [word for word in blob.split() if word not in _OBJECTIVE_STOPWORDS]
+    return " ".join(words)
+
+
+def _objective_text_has_phrase(haystack: str, phrase: str) -> bool:
+    if not haystack or not phrase:
+        return False
+    return f" {phrase} " in f" {haystack} "
+
+
 def _overworld_control(snapshot: dict[str, Any]) -> bool:
     control = snapshot.get("control")
     if control:
@@ -1000,9 +1070,12 @@ class GymAgent(PokemonAgent):
         # Set after Continue (or an already-started overworld) so later in-game
         # menus that disable sprites cannot retrigger the boot sequence.
         self._continue_boot_done = False
-        # Wall-clock of the last in-game save attempt (or the first overworld
-        # sighting). None until a matching Gen 1 battery-save session is live.
+        # Monotonic clock for the in-process save interval. None until a
+        # matching Gen 1 battery-save session is live.
         self._ingame_save_clock: float | None = None
+        # Unix time of the last successful in-game save. Survives restarts.
+        self._last_ingame_save_unix: float | None = None
+        self._ingame_save_schedule_logged = False
         self._last_save_badges: tuple[str, ...] | None = None
         self._last_save_map_id: int | None = None
         self._pending_event_save = False
@@ -1084,6 +1157,7 @@ class GymAgent(PokemonAgent):
                     if self._interaction_repeat_note
                     else None
                 ),
+                "last_ingame_save_unix": self._last_ingame_save_unix,
                 "meta": self._meta.serialize(),
             }
 
@@ -1104,6 +1178,7 @@ class GymAgent(PokemonAgent):
                 data.get("circuit_breaker")
             )
             self._migrate_legacy_breaker_notes()
+            self._repair_fabricated_legacy_stamps()
             if self._note_records:
                 self._commit_note_records()
             else:
@@ -1177,6 +1252,14 @@ class GymAgent(PokemonAgent):
             self._interaction_repeat_note = self._parse_interaction_repeat(
                 data.get("interaction_repeat")
             )
+            saved_at = data.get("last_ingame_save_unix")
+            self._last_ingame_save_unix = (
+                float(saved_at)
+                if isinstance(saved_at, (int, float)) and saved_at > 0
+                else None
+            )
+            self._ingame_save_clock = None
+            self._ingame_save_schedule_logged = False
             self._event_prev = None
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
@@ -1320,6 +1403,9 @@ class GymAgent(PokemonAgent):
             self._interaction_empty_streaks = {}
             self._interaction_totals = {}
             self._interaction_repeat_note = None
+            self._last_ingame_save_unix = None
+            self._ingame_save_clock = None
+            self._ingame_save_schedule_logged = False
             self._recent_positions = []
             self._loop_streak = 0
             self._map_transitions = []
@@ -5700,12 +5786,9 @@ class GymAgent(PokemonAgent):
         objective = raw.get("objective")
         source = raw.get("source")
         if source not in {"agent", "human", "legacy"}:
-            if text.startswith(HUMAN_NOTE_PREFIX):
-                source = "human"
-            elif isinstance(turn, int):
-                source = "agent"
-            else:
-                source = "legacy"
+            # Agent notes store source. A missing source is a legacy record,
+            # including PR 53 restamps that kept a fabricated turn/objective.
+            source = "human" if text.startswith(HUMAN_NOTE_PREFIX) else "legacy"
         archived = bool(raw.get("archived")) or source == "human"
         return {
             "text": text,
@@ -5855,50 +5938,169 @@ class GymAgent(PokemonAgent):
             return set()
         return set(order[: order.index(current_key)])
 
-    def _legacy_note_mentions_completed(self, text: str, completed_keys: set[str]) -> bool:
+    def _objective_fields(self, key: str) -> tuple[str, ...]:
+        step = STEPS.get(key)
+        if step is not None:
+            return (step.title, step.context, step.landmark, step.blocker, step.navigation)
+        for item in getattr(self._meta, "milestones", None) or []:
+            if str(getattr(item, "key", "") or "") == key:
+                label = str(getattr(item, "label", "") or "")
+                goal = str(getattr(item, "goal", "") or "")
+                return tuple(part for part in (label, goal) if part)
+        return (key,)
+
+    def _objective_corpus(self, key: str) -> str:
+        return _normalize_objective_text(" ".join((key, *self._objective_fields(key))))
+
+    def _objective_reference_phrases(self, key: str) -> set[str]:
+        phrases: set[str] = set()
+        if "-" in key:
+            phrases.add(_normalize_objective_text(key))
+            phrases.add(_normalize_objective_text(key.replace("-", " ")))
+        fields = self._objective_fields(key)
+        title = fields[0] if fields else ""
+        title_norm = _normalize_objective_text(title)
+        if title_norm:
+            phrases.add(title_norm)
+        words = title_norm.split()
+        for size in range(2, len(words) + 1):
+            for index in range(0, len(words) - size + 1):
+                gram = words[index : index + size]
+                if all(word in _OBJECTIVE_GENERIC_WORDS for word in gram):
+                    continue
+                phrases.add(" ".join(gram))
+        for raw in re.findall(r"[A-Za-z0-9]+", title):
+            token = _normalize_objective_text(raw)
+            if (
+                token
+                and raw[:1].isupper()
+                and token not in _OBJECTIVE_GENERIC_WORDS
+                and (len(token) >= 4 or any(ch.isdigit() for ch in token))
+            ):
+                phrases.add(token)
+        return {phrase for phrase in phrases if phrase}
+
+    def _later_objective_corpus(self, current_key: str) -> str:
+        order = self._objective_key_order()
+        if current_key not in order:
+            return self._objective_corpus(current_key) if current_key else ""
+        return " ".join(self._objective_corpus(key) for key in order[order.index(current_key) :])
+
+    def _phrase_still_needed(self, phrase: str, later_corpus: str) -> bool:
+        if not later_corpus or not phrase:
+            return False
+        if _objective_text_has_phrase(later_corpus, phrase):
+            return True
+        words = [
+            word
+            for word in phrase.split()
+            if word not in _OBJECTIVE_GENERIC_WORDS
+            and (len(word) >= 4 or any(ch.isdigit() for ch in word))
+        ]
+        return bool(words) and all(
+            _objective_text_has_phrase(later_corpus, word) for word in words
+        )
+
+    def _legacy_note_mentions_completed(
+        self, text: str, completed_keys: set[str], current_key: str
+    ) -> bool:
         blob = str(text or "")
+        note = _normalize_objective_text(blob)
+        if not completed_keys:
+            return False
         for key in completed_keys:
-            # Bare keys such as "house" or "bill" are ordinary words. Only a
-            # hyphenated key or the full objective title is unambiguous.
+            # Hyphenated keys are exact identifiers. Later place-name mentions
+            # such as "Route 1" must not hide a completed `route-1` tag.
             if "-" in key and re.search(rf"\b{re.escape(key)}\b", blob, re.IGNORECASE):
                 return True
-            step = STEPS.get(key)
-            title = step.title if step is not None else ""
-            if title and title.lower() in blob.lower():
-                return True
+        if not note:
+            return False
+        later_corpus = self._later_objective_corpus(current_key)
+        for key in completed_keys:
+            for phrase in self._objective_reference_phrases(key):
+                if self._phrase_still_needed(phrase, later_corpus):
+                    continue
+                if _objective_text_has_phrase(note, phrase):
+                    return True
         return False
 
-    def _stamp_or_archive_legacy_notes(
-        self, objective_key: str, completed_keys: set[str]
-    ) -> None:
+    def _record_is_legacy(self, item: dict[str, Any]) -> bool:
+        if item.get("source") == "human":
+            return False
+        if item.get("source") == "legacy":
+            return True
+        return not isinstance(item.get("turn"), int) or not item.get("objective")
+
+    def _record_has_stamp(self, item: dict[str, Any]) -> bool:
+        return isinstance(item.get("turn"), int) and bool(item.get("objective"))
+
+    def _repair_fabricated_legacy_stamps(self) -> int:
+        """Undo PR 53 restamps. Legacy notes keep unknown age; text is preserved."""
+        self._sync_records_from_notes()
+        groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
+        for item in self._note_records:
+            if item.get("source") == "human" or not self._record_has_stamp(item):
+                continue
+            key = (int(item["turn"]), str(item["objective"]))
+            groups.setdefault(key, []).append(item)
+        reverted = 0
+        for item in self._note_records:
+            if item.get("source") == "human":
+                continue
+            stamped = self._record_has_stamp(item)
+            source = item.get("source")
+            fabricated = source == "legacy" and (
+                stamped
+                or isinstance(item.get("turn"), int)
+                or bool(item.get("objective"))
+            )
+            if not fabricated and stamped and source != "agent":
+                siblings = groups.get((int(item["turn"]), str(item["objective"])), [])
+                fabricated = len(siblings) >= 2 and all(
+                    sibling.get("source") != "agent" for sibling in siblings
+                )
+            if not fabricated:
+                continue
+            item["turn"] = None
+            item["objective"] = None
+            item["source"] = "legacy"
+            # PR 53 archived restamped notes on the next objective change.
+            # Reopen them so the text-based archive pass can decide.
+            item["archived"] = False
+            reverted += 1
+        if reverted:
+            self._durable_memory_dirty = True
+            self._emit_safe(
+                "lifecycle",
+                {"status": "notes_legacy_repaired", "count": reverted},
+            )
+        return reverted
+
+    def _archive_legacy_notes(self, objective_key: str, completed_keys: set[str]) -> None:
         if not objective_key and not completed_keys:
             return
+        self._repair_fabricated_legacy_stamps()
         self._sync_records_from_notes()
-        changed = False
         archived = 0
         for item in self._note_records:
             if self._record_is_archived(item):
                 continue
             stamped = isinstance(item.get("objective"), str) and bool(item.get("objective"))
-            if stamped:
+            if stamped and item.get("source") != "legacy":
                 if item.get("objective") in completed_keys:
                     item["archived"] = True
                     archived += 1
-                    changed = True
                 continue
-            if completed_keys and self._legacy_note_mentions_completed(
-                str(item.get("text") or ""), completed_keys
+            if self._record_is_legacy(item) and completed_keys and self._legacy_note_mentions_completed(
+                str(item.get("text") or ""), completed_keys, objective_key
             ):
                 item["archived"] = True
+                item["source"] = "legacy"
+                item["turn"] = None
+                item["objective"] = None
                 archived += 1
-                changed = True
-                continue
-            if objective_key:
-                if not isinstance(item.get("turn"), int):
-                    item["turn"] = int(self._memory_turn or 0)
-                item["objective"] = objective_key
-                changed = True
         if archived:
+            self._durable_memory_dirty = True
             self._emit_safe(
                 "lifecycle",
                 {
@@ -5908,8 +6110,6 @@ class GymAgent(PokemonAgent):
                     "reason": "legacy",
                 },
             )
-        if changed:
-            self._durable_memory_dirty = True
 
     def _archive_notes_for_objective(self, old_key: str, new_key: str) -> int:
         self._sync_records_from_notes()
@@ -5918,7 +6118,9 @@ class GymAgent(PokemonAgent):
             if self._record_is_archived(item):
                 continue
             objective = item.get("objective")
-            if not objective or objective == old_key:
+            if item.get("source") == "legacy" or not objective:
+                continue
+            if objective == old_key:
                 item["archived"] = True
                 archived += 1
         if archived:
@@ -6000,7 +6202,7 @@ class GymAgent(PokemonAgent):
                 self._expire_steer("objective")
         if key:
             self._notes_objective_key = key
-        self._stamp_or_archive_legacy_notes(key, self._completed_objective_keys(key))
+        self._archive_legacy_notes(key, self._completed_objective_keys(key))
         hint = self._steer_hint
         if hint is None:
             return
@@ -6421,6 +6623,43 @@ class GymAgent(PokemonAgent):
             return DEFAULT_INGAME_SAVE_INTERVAL_SEC
         return value if value > 0 else 0.0
 
+    def _battery_sav_mtime(self) -> float | None:
+        """Source `.sav` mtime. `.live` writeback mtime is not an in-game save."""
+        raw = os.environ.get("POKEMON_SAV_PATH", "").strip()
+        if not raw:
+            return None
+        try:
+            stamp = os.path.getmtime(raw)
+        except OSError:
+            return None
+        return stamp if stamp > 0 else None
+
+    def _known_last_ingame_save_unix(self) -> tuple[float | None, str]:
+        if isinstance(self._last_ingame_save_unix, (int, float)) and self._last_ingame_save_unix > 0:
+            return float(self._last_ingame_save_unix), "memory"
+        mtime = self._battery_sav_mtime()
+        if mtime is not None:
+            return mtime, "sav_mtime"
+        return None, "none"
+
+    def _log_ingame_save_schedule(
+        self, reason: str, elapsed: float, interval: float, source: str
+    ) -> None:
+        if self._ingame_save_schedule_logged:
+            return
+        self._ingame_save_schedule_logged = True
+        self._emit_safe(
+            "lifecycle",
+            {
+                "status": "ingame_save",
+                "result": "scheduled",
+                "reason": reason,
+                "elapsed_sec": round(elapsed, 3),
+                "interval_sec": interval,
+                "source": source,
+            },
+        )
+
     def _label_int(self, pokemon: dict[str, Any], key: str) -> int | None:
         value = pokemon.get(key)
         return value if isinstance(value, int) else None
@@ -6772,9 +7011,19 @@ class GymAgent(PokemonAgent):
         self._update_ingame_save_triggers(status)
         now = time.monotonic()
         if self._ingame_save_clock is None:
-            self._ingame_save_clock = now
-            if not self._pending_event_save:
-                return False
+            last, source = self._known_last_ingame_save_unix()
+            if last is not None:
+                elapsed = max(0.0, time.time() - last)
+                self._ingame_save_clock = now - elapsed
+                reason = "overdue" if elapsed >= interval else "resume"
+                self._log_ingame_save_schedule(reason, elapsed, interval, source)
+                if elapsed < interval and not self._pending_event_save:
+                    return False
+            else:
+                self._ingame_save_clock = now
+                self._log_ingame_save_schedule("fresh", 0.0, interval, source)
+                if not self._pending_event_save:
+                    return False
         due = self._pending_event_save or (now - self._ingame_save_clock) >= interval
         if not due:
             return False
@@ -6797,6 +7046,7 @@ class GymAgent(PokemonAgent):
         result = self._run_ingame_save(trigger)
         if result == "saved":
             self._ingame_save_clock = time.monotonic()
+            self._last_ingame_save_unix = time.time()
             self._pending_event_save = False
             self._commit_durable_memory()
             self._ingame_save_failures = 0

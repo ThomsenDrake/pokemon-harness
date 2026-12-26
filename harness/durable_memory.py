@@ -51,11 +51,19 @@ DURABLE_KEYS = (
     "interaction_empty_streaks",
     "interaction_totals",
     "interaction_repeat",
+    "last_ingame_save_unix",
     "meta",
     "goal",
 )
 TITLE_DEBUG_PLAYER_NAME = "NINTEN"
 DEFAULT_MEMORY_INTERVAL_SEC = 30.0
+
+
+def last_ingame_save_unix(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    stamp = float(value)
+    return stamp if stamp > 0 else None
 
 
 def play_time_minutes(value: Any) -> int | None:
@@ -286,6 +294,7 @@ def durable_payload(
             if isinstance(history.get("interaction_repeat"), dict)
             else None
         ),
+        "last_ingame_save_unix": last_ingame_save_unix(history.get("last_ingame_save_unix")),
         "meta": history.get("meta") if isinstance(history.get("meta"), dict) else {},
         "goal": goal or "",
     }
@@ -386,6 +395,7 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if isinstance(payload.get("interaction_repeat"), dict)
             else None
         ),
+        "last_ingame_save_unix": last_ingame_save_unix(payload.get("last_ingame_save_unix")),
         "meta": payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
     }
 
