@@ -853,6 +853,30 @@ def _in_front_tile(label: str) -> tuple[int | None, int | None]:
     return int(match.group(2)), int(match.group(3))
 
 
+def _target_identity(
+    label: Any,
+    objects: list[dict[str, Any]] | None = None,
+    bg_objects: list[dict[str, Any]] | None = None,
+) -> str:
+    named = _named_in_front(label)
+    if named is None:
+        return ""
+    tx, ty = _in_front_tile(named)
+    if tx is None or ty is None:
+        return named
+    for obj in objects or []:
+        if obj.get("x") == tx and obj.get("y") == ty:
+            slot = obj.get("slot")
+            if isinstance(slot, int):
+                return f"slot:{slot}"
+            return f"tile:{tx},{ty}"
+    for obj in bg_objects or []:
+        if obj.get("x") == tx and obj.get("y") == ty:
+            kind = obj.get("kind") if isinstance(obj.get("kind"), str) else "bg"
+            return f"{kind}:{tx},{ty}"
+    return f"tile:{tx},{ty}"
+
+
 def _interaction_key(map_id: Any, target: str) -> str:
     return f"{map_id}|{target}"
 
@@ -1723,14 +1747,19 @@ class GymAgent(PokemonAgent):
         )
         facing = facing_name(pokemon.get("facing"))
         front = status.get("in_front") if isinstance(status.get("in_front"), str) else None
+        objects = status.get("objects") if isinstance(status.get("objects"), list) else []
+        bg_objects = status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
         if not front:
             front = in_front_target(
                 x=pokemon.get("x"),
                 y=pokemon.get("y"),
                 facing=facing,
-                objects=status.get("objects") if isinstance(status.get("objects"), list) else [],
-                bg_objects=status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else [],
+                objects=objects,
+                bg_objects=bg_objects,
             )
+        front_id = status.get("in_front_id") if isinstance(status.get("in_front_id"), str) else ""
+        if not front_id:
+            front_id = _target_identity(front, objects, bg_objects)
         objective_key = ""
         objective_bits = 0
         try:
@@ -1751,6 +1780,7 @@ class GymAgent(PokemonAgent):
             "y": pokemon.get("y"),
             "facing": facing,
             "in_front": front if isinstance(front, str) else "",
+            "in_front_id": front_id,
             "control": control,
             "dialogue": (control == "DIALOGUE") if control else text_box_open(pokemon),
             "menu": control == "MENU",
@@ -1856,8 +1886,10 @@ class GymAgent(PokemonAgent):
         if not isinstance(target, str) or not target.strip():
             return None
         inventory = raw.get("inventory")
+        target_id = raw.get("target_id")
         return {
             "target": target.strip(),
+            "target_id": target_id.strip() if isinstance(target_id, str) and target_id.strip() else target.strip(),
             "map_id": raw.get("map_id"),
             "map_name": raw.get("map_name") if isinstance(raw.get("map_name"), str) else "",
             "tx": raw.get("tx") if isinstance(raw.get("tx"), int) else None,
@@ -1877,8 +1909,10 @@ class GymAgent(PokemonAgent):
         if not isinstance(target, str) or not target.strip():
             return None
         bag = raw.get("start_bag")
+        target_id = raw.get("target_id")
         return {
             "target": target.strip(),
+            "target_id": target_id.strip() if isinstance(target_id, str) and target_id.strip() else target.strip(),
             "map_id": raw.get("map_id"),
             "map_name": raw.get("map_name") if isinstance(raw.get("map_name"), str) else "",
             "tx": raw.get("tx") if isinstance(raw.get("tx"), int) else None,
@@ -1906,8 +1940,14 @@ class GymAgent(PokemonAgent):
             return None
         if not isinstance(streak, int) or streak < 2:
             return None
+        target_id = raw.get("target_id")
         return {
             "target": target.strip(),
+            "target_id": (
+                target_id.strip()
+                if isinstance(target_id, str) and target_id.strip()
+                else target.strip()
+            ),
             "map_id": raw.get("map_id"),
             "streak": streak,
             "total": total if isinstance(total, int) and total >= streak else streak,
@@ -1966,6 +2006,7 @@ class GymAgent(PokemonAgent):
         empty = not inventory and not objective and not events
         record = {
             "target": opened["target"],
+            "target_id": opened.get("target_id") or opened["target"],
             "map_id": opened.get("map_id"),
             "map_name": opened.get("map_name") or "",
             "tx": opened.get("tx"),
@@ -1984,7 +2025,8 @@ class GymAgent(PokemonAgent):
         self._note_interaction_repeat(record)
 
     def _note_interaction_repeat(self, record: dict[str, Any]) -> None:
-        key = _interaction_key(record.get("map_id"), str(record.get("target") or ""))
+        ident = str(record.get("target_id") or record.get("target") or "")
+        key = _interaction_key(record.get("map_id"), ident)
         total = int(self._interaction_totals.get(key, 0)) + 1
         self._interaction_totals[key] = total
         if record.get("empty"):
@@ -1993,6 +2035,7 @@ class GymAgent(PokemonAgent):
             if streak >= 2:
                 self._interaction_repeat_note = {
                     "target": record["target"],
+                    "target_id": ident,
                     "map_id": record.get("map_id"),
                     "streak": streak,
                     "total": total,
@@ -2013,7 +2056,10 @@ class GymAgent(PokemonAgent):
             return
         self._interaction_empty_streaks[key] = 0
         note = self._interaction_repeat_note
-        if note and note.get("target") == record.get("target") and note.get("map_id") == record.get("map_id"):
+        note_id = ""
+        if note:
+            note_id = str(note.get("target_id") or note.get("target") or "")
+        if note and note_id == ident and note.get("map_id") == record.get("map_id"):
             self._interaction_repeat_note = None
 
     def _update_interaction(
@@ -2044,9 +2090,13 @@ class GymAgent(PokemonAgent):
         if not opened:
             return
         tx, ty = _in_front_tile(target)
+        target_id = before.get("in_front_id")
+        if not isinstance(target_id, str) or not target_id.strip():
+            target_id = _target_identity(target)
         bag = before.get("bag") if isinstance(before.get("bag"), dict) else {}
         self._open_interaction = {
             "target": target,
+            "target_id": target_id,
             "map_id": before.get("map_id"),
             "map_name": before.get("map_name") if isinstance(before.get("map_name"), str) else "",
             "tx": tx,
@@ -2111,11 +2161,33 @@ class GymAgent(PokemonAgent):
             lines.append(repeat)
         return lines
 
-    def _last_empty_interaction_matches(self, map_id: Any, tx: int, ty: int) -> bool:
+    def _identity_at_tile(self, status: dict[str, Any], tx: int, ty: int) -> str:
+        objects = status.get("objects") if isinstance(status.get("objects"), list) else []
+        bg_objects = (
+            status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
+        )
+        for obj in objects:
+            if obj.get("x") == tx and obj.get("y") == ty:
+                slot = obj.get("slot")
+                if isinstance(slot, int):
+                    return f"slot:{slot}"
+                return f"tile:{tx},{ty}"
+        for obj in bg_objects:
+            if obj.get("x") == tx and obj.get("y") == ty:
+                kind = obj.get("kind") if isinstance(obj.get("kind"), str) else "bg"
+                return f"{kind}:{tx},{ty}"
+        return f"tile:{tx},{ty}"
+
+    def _last_empty_interaction_matches(
+        self, map_id: Any, tx: int, ty: int, target_id: str = ""
+    ) -> bool:
         for record in reversed(self._recent_interactions):
             if record.get("map_id") != map_id:
                 continue
-            if record.get("tx") == tx and record.get("ty") == ty:
+            record_id = record.get("target_id")
+            same_id = bool(target_id) and record_id == target_id
+            same_tile = record.get("tx") == tx and record.get("ty") == ty
+            if same_id or same_tile:
                 return bool(record.get("empty"))
         return False
 
@@ -3915,7 +3987,9 @@ class GymAgent(PokemonAgent):
         if arrived_adjacent:
             result["arrived_adjacent"] = True
             result["facing_target"] = facing_target
-            drop_nudge = self._last_empty_interaction_matches(before_map, tx, ty)
+            drop_nudge = self._last_empty_interaction_matches(
+                before_map, tx, ty, self._identity_at_tile(after, tx, ty)
+            )
             if drop_nudge:
                 result["message"] = (
                     "arrived adjacent and facing the target"
@@ -4656,6 +4730,11 @@ class GymAgent(PokemonAgent):
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         start_map = self._status().get("map_id")
         for button in buttons[:6]:
+            before_snap = None
+            try:
+                before_snap = self._perception_snapshot()
+            except Exception:
+                before_snap = None
             try:
                 status_before = self._snapshot_status()
                 before_map = status_before.get("map_id")
@@ -4706,6 +4785,16 @@ class GymAgent(PokemonAgent):
                     )
             finally:
                 self._record_tile_visit()
+                if before_snap is not None:
+                    try:
+                        self._update_interaction(
+                            "press",
+                            {"buttons": [button]},
+                            before_snap,
+                            self._perception_snapshot(),
+                        )
+                    except Exception:
+                        pass
         after = self._status()
         self._record_tile_visit(after)
         x, y = self._position(after)
@@ -5758,7 +5847,9 @@ class GymAgent(PokemonAgent):
     def _legacy_note_mentions_completed(self, text: str, completed_keys: set[str]) -> bool:
         blob = str(text or "")
         for key in completed_keys:
-            if re.search(rf"\b{re.escape(key)}\b", blob, re.IGNORECASE):
+            # Bare keys such as "house" or "bill" are ordinary words. Only a
+            # hyphenated key or the full objective title is unambiguous.
+            if "-" in key and re.search(rf"\b{re.escape(key)}\b", blob, re.IGNORECASE):
                 return True
             step = STEPS.get(key)
             title = step.title if step is not None else ""
@@ -6019,12 +6110,14 @@ class GymAgent(PokemonAgent):
                         before,
                         after,
                     )
-                    self._update_interaction(
-                        name,
-                        args if isinstance(args, dict) else {},
-                        before,
-                        after,
-                    )
+                    # Press sequences are tracked per button in `_tool_press`.
+                    if name != "press":
+                        self._update_interaction(
+                            name,
+                            args if isinstance(args, dict) else {},
+                            before,
+                            after,
+                        )
                 except Exception:
                     pass
             summary = self._history_action_summary(

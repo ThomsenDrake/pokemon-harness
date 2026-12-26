@@ -157,22 +157,41 @@ def test_legacy_notes_are_stamped_and_kept_for_the_current_objective() -> None:
 def test_legacy_notes_archive_when_mentioned_objective_is_complete() -> None:
     agent = make_agent()
     _pin_objective(agent, "house")
+    agent._memory_turn = 8
     agent._notes = (
+        "Help Bill and obtain the S.S. Ticket\n"
         "At Bill's house (4,2); interact with Bill below\n"
         "[HUMAN] keep talking to Bill\n"
         "exit is south"
     )
     text = _observe(agent)
     active = text.split("ARCHIVED NOTES:")[0]
-    assert "interact with Bill below" not in active
+    assert "Help Bill and obtain the S.S. Ticket" not in active
+    assert "interact with Bill below" in active
     assert "keep talking to Bill" not in text
     assert "exit is south" in active
     assert "ARCHIVED NOTES:" in text
-    # HUMAN lines were already archived; legacy Bill notes must not stay active
-    # ahead of them after the bill objective is complete.
-    archived = [item for item in agent._note_records if item.get("archived") or item.get("source") == "human"]
-    assert any("interact with Bill below" in str(item.get("text")) for item in archived)
+    archived = [
+        item
+        for item in agent._note_records
+        if item.get("archived") or item.get("source") == "human"
+    ]
+    assert any(
+        "Help Bill and obtain the S.S. Ticket" in str(item.get("text"))
+        for item in archived
+    )
     assert any(item.get("source") == "human" for item in agent._note_records)
+
+
+def test_legacy_house_note_stays_active_on_route5() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "route5")
+    agent._memory_turn = 20
+    agent._notes = "Follow the path behind the burgled house."
+    text = _observe(agent, _status(16, "Route 5"))
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "Follow the path behind the burgled house." in active
+    assert "(turn 20, obj route5," in text
 
 
 def test_legacy_notes_archive_on_objective_change() -> None:
