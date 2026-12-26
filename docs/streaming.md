@@ -121,10 +121,10 @@ RGBDS is only needed to **build** ROM+sym from source on dev machines. On t5600 
 export POKEMON_LLM_PROVIDER=mistral
 export MISTRAL_API_KEY=...
 export POKEMON_AGENT_MODEL=<mistral-model-id>   # Drake sets 5 Flash id here
-export POKEMON_LLM_MAX_TOKENS=512                 # default cap per completion
+export POKEMON_MAX_COMPLETION_TOKENS=1024         # default cap per completion
 ```
 
-Gym agent turn budget (see `harness.llm.gym_agent_llm_turn_budget()`): up to 10 history turns (text), **one PNG screenshot** per turn, tools attached, `max_tokens` default 512, `reasoning.effort=low` when supported.
+Gym agent turn budget (see `harness.llm.gym_agent_llm_turn_budget()`): up to 10 history turns (text), **one PNG screenshot** per turn, tools attached, `max_tokens` default 1024, `reasoning.effort=low` when supported.
 
 ## Headless gym agent (systemd / Chonk)
 

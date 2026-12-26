@@ -10,6 +10,7 @@ from harness.llm import (
     LLMCancelledError,
     LLMClient,
     LLMProviderConfig,
+    LLMResponse,
     LLMResponseParseError,
     OpenAIChatProvider,
     RetryPolicy,
@@ -17,8 +18,10 @@ from harness.llm import (
     estimate_cost_usd,
     extract_reasoning,
     extract_text,
+    completion_hit_cap,
     gym_completion_kwargs,
     gym_system_message,
+    max_completion_tokens_from_env,
 )
 
 
@@ -210,6 +213,44 @@ def test_llm_client_backs_off_across_rate_limited_turns() -> None:
     assert sleeps[0] == 5.0
     assert sleeps[-1] == 5.0
     assert len(provider.calls) == 3
+
+
+def test_completion_cap_defaults_to_1024_and_honors_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POKEMON_MAX_COMPLETION_TOKENS", raising=False)
+    monkeypatch.delenv("POKEMON_LLM_MAX_TOKENS", raising=False)
+    assert max_completion_tokens_from_env() == 1024
+    assert gym_completion_kwargs("mistral-5-flash")["max_tokens"] == 1024
+    monkeypatch.setenv("POKEMON_LLM_MAX_TOKENS", "768")
+    assert max_completion_tokens_from_env() == 768
+    monkeypatch.setenv("POKEMON_MAX_COMPLETION_TOKENS", "1536")
+    assert max_completion_tokens_from_env() == 1536
+
+
+def test_completion_hit_cap_reads_finish_reason_and_usage() -> None:
+    capped = LLMResponse(
+        provider="fake",
+        model="fake-model",
+        content="...",
+        reasoning=None,
+        usage={"prompt_tokens": 10, "completion_tokens": 1024, "total_tokens": 1034},
+        latency_ms=1,
+        attempts=1,
+        raw_response=None,
+        finish_reason="length",
+    )
+    assert completion_hit_cap(capped, 1024) is True
+    short = LLMResponse(
+        provider="fake",
+        model="fake-model",
+        content="goto",
+        reasoning=None,
+        usage={"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+        latency_ms=1,
+        attempts=1,
+        raw_response=None,
+        finish_reason="stop",
+    )
+    assert completion_hit_cap(short, 1024) is False
 
 
 def test_mistral_gym_payload_uses_plain_system_and_reasoning_effort(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -120,6 +120,7 @@ class LLMResponse:
     attempts: int
     raw_response: Any
     cost_usd: float = 0.0
+    finish_reason: str | None = None
 
 
 class LLMCancelledError(RuntimeError):
@@ -240,10 +241,36 @@ def provider_from_env(name: str | None = None) -> OpenAIChatProvider:
     return OpenAIChatProvider.from_env(config)
 
 
+DEFAULT_MAX_COMPLETION_TOKENS = 1024
+
+
+def max_completion_tokens_from_env() -> int:
+    """Per-call completion cap. New name first, then the older env alias."""
+    raw = (
+        os.environ.get("POKEMON_MAX_COMPLETION_TOKENS")
+        or os.environ.get("POKEMON_LLM_MAX_TOKENS")
+        or str(DEFAULT_MAX_COMPLETION_TOKENS)
+    )
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_COMPLETION_TOKENS
+    return value if value > 0 else DEFAULT_MAX_COMPLETION_TOKENS
+
+
 def chat_completion_caps_from_env() -> dict[str, Any]:
     """Sane per-call caps for long-running agents (override via env)."""
-    max_tokens = int(os.environ.get("POKEMON_LLM_MAX_TOKENS", "512"))
-    return {"max_tokens": max_tokens}
+    return {"max_tokens": max_completion_tokens_from_env()}
+
+
+def completion_hit_cap(response: LLMResponse, max_tokens: int | None = None) -> bool:
+    """True when the provider stopped because the completion cap was reached."""
+    cap = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else max_completion_tokens_from_env()
+    reason = (response.finish_reason or "").strip().lower()
+    if reason in {"length", "max_tokens"}:
+        return True
+    tokens = response.usage.get("completion_tokens") if isinstance(response.usage, dict) else None
+    return isinstance(tokens, int) and tokens >= cap
 
 
 def resolve_agent_model(explicit: str | None = None) -> str:
@@ -429,7 +456,7 @@ def gym_agent_llm_turn_budget() -> dict[str, Any]:
         "tools_in_request": True,
         "tool_choice": "auto",
         "max_tool_calls_per_turn": 6,
-        "max_tokens": int(os.environ.get("POKEMON_LLM_MAX_TOKENS", "512")),
+        "max_tokens": max_completion_tokens_from_env(),
         "reasoning": (
             {"reasoning_effort": "low"}
             if llm_provider_name_from_env() == "mistral"
@@ -497,6 +524,7 @@ class LLMClient:
             try:
                 content = extract_text(raw_response)
                 reasoning = extract_reasoning(raw_response)
+                finish_reason = finish_reason_from(raw_response)
             except Exception as exc:
                 raise LLMResponseParseError(
                     f"{self.provider.name} response parse failed: {exc}",
@@ -516,6 +544,7 @@ class LLMClient:
                 attempts=attempts,
                 raw_response=raw_response,
                 cost_usd=cost,
+                finish_reason=finish_reason,
             )
 
     def _raise_if_cancelled(self) -> None:
@@ -600,6 +629,17 @@ def extract_reasoning(response: Any) -> str | None:
         if match:
             return match.group(1).strip()
     return None
+
+
+def finish_reason_from(response: Any) -> str | None:
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        return None
+    reason = getattr(choices[0], "finish_reason", None)
+    if reason is None:
+        return None
+    text = str(reason).strip()
+    return text or None
 
 
 def extract_text(response: Any) -> str:

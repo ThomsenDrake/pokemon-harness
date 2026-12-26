@@ -63,9 +63,11 @@ from harness.llm import (
     LLMResponseParseError,
     budget_usd_for_models,
     assistant_content_present,
+    completion_hit_cap,
     gym_completion_kwargs,
     gym_history_assistant_message,
     gym_system_message,
+    max_completion_tokens_from_env,
     provider_from_env,
     resolve_agent_model,
     sanitize_chat_messages,
@@ -123,6 +125,8 @@ MAX_FAILED_GOTOS = 32
 MAX_FAILED_GOTO_LINES = 6
 MAX_RECENT_EVENTS = 8
 MAX_RECENT_EVENT_CHARS = 160
+RECENT_EVENT_RECENT_COUNT = 3
+TRUNCATION_RETRY_PROMPT = "The previous reply hit the length cap. Call exactly one tool now."
 MAX_RECENT_INTERACTIONS = 8
 MAX_SHOWN_INTERACTIONS = 4
 INTERACTION_REPEAT_TIERS = (2, 3, 5, 8)
@@ -1779,9 +1783,9 @@ class GymAgent(PokemonAgent):
         pending_goto = self._format_pending_goto(status, x, y)
         if pending_goto:
             lines.append(pending_goto)
-        if self._world:
-            visited = ", ".join(sorted({e.get("name", "?") for e in self._world.values()}))
-            lines.append(f"VISITED MAPS: {visited}")
+        visited_line = self._format_visited_maps(status)
+        if visited_line:
+            lines.append(visited_line)
         lines.extend(self._format_explored(status, x, y))
         walls = self._nearby_walls(status, map_id, x, y)
         if walls:
@@ -1804,7 +1808,7 @@ class GymAgent(PokemonAgent):
         route_loop_line = self._format_route_loop(status, x, y)
         if route_loop_line:
             lines.append(route_loop_line)
-        event_lines = self._format_recent_events()
+        event_lines = self._format_recent_events(status)
         if event_lines:
             lines.append("RECENT EVENTS:")
             lines.extend(event_lines)
@@ -1945,12 +1949,45 @@ class GymAgent(PokemonAgent):
             "objective_bits": objective_bits,
         }
 
+    def _last_input_result_bits(
+        self, name: str, result: dict[str, Any] | None
+    ) -> list[str]:
+        if not isinstance(result, dict):
+            return []
+        bits: list[str] = []
+        error = result.get("error")
+        if isinstance(error, str) and error.strip():
+            bits.append(error.strip())
+            return bits
+        if name == "goto":
+            outcome = self._goto_history_outcome(result)
+            if outcome:
+                bits.append(outcome)
+            message = result.get("message")
+            if isinstance(message, str) and message.strip() and message.strip() not in bits:
+                bits.append(message.strip())
+            blocked = result.get("blocked_by_object")
+            if blocked is not None:
+                bits.append(f"blocked by object {blocked}")
+        elif name == "move" and result.get("moved") is False:
+            bits.append("blocked")
+        interrupted = result.get("interrupted")
+        if (
+            isinstance(interrupted, str)
+            and interrupted.strip()
+            and interrupted.strip() not in bits
+            and not any(interrupted.strip() in bit for bit in bits)
+        ):
+            bits.append(interrupted.strip())
+        return bits
+
     def _record_last_input(
         self,
         name: str,
         args: dict[str, Any],
         before: dict[str, Any],
         after: dict[str, Any],
+        result: dict[str, Any] | None = None,
     ) -> None:
         call = f"{name}({json.dumps(args, separators=(',', ':'))[1:-1]})"
         effects: list[str] = []
@@ -2006,7 +2043,15 @@ class GymAgent(PokemonAgent):
         if before.get("facing") != after.get("facing") and before.get("facing") and after.get("facing"):
             if (before.get("x"), before.get("y")) == (after.get("x"), after.get("y")):
                 effects.append(f"facing {after.get('facing')}")
-        if not effects:
+        result_bits = self._last_input_result_bits(name, result)
+        if result_bits:
+            if not effects:
+                effects = list(result_bits)
+            else:
+                for bit in result_bits:
+                    if bit not in effects:
+                        effects.append(bit)
+        elif not effects:
             effects.append("nothing changed")
         self._last_input_line = f"LAST INPUT: {call} -> {', '.join(effects)}"
 
@@ -2401,13 +2446,29 @@ class GymAgent(PokemonAgent):
             lines.append(line)
         return lines
 
-    def _format_recent_events(self) -> list[str]:
-        lines = list(self._recent_events[-MAX_RECENT_EVENTS:])
-        won = int(self._wild_battles.get("won") or 0)
-        fled = int(self._wild_battles.get("fled") or 0)
-        if won or fled:
-            lines.append(f"Wild battles: {won} won, {fled} fled.")
-        return lines
+    def _event_mentions_map(self, line: str, status: dict[str, Any]) -> bool:
+        map_id = status.get("map_id")
+        if isinstance(map_id, int) and re.search(rf"\bmap {map_id}\b", line):
+            return True
+        map_name = status.get("map_name")
+        return isinstance(map_name, str) and bool(map_name) and map_name in line
+
+    def _format_recent_events(self, status: dict[str, Any] | None = None) -> list[str]:
+        status = status or {}
+        events = list(self._recent_events[-MAX_RECENT_EVENTS:])
+        if not events:
+            return []
+        recent = events[-RECENT_EVENT_RECENT_COUNT:]
+        older = [
+            line
+            for line in events[:-RECENT_EVENT_RECENT_COUNT]
+            if self._event_mentions_map(line, status)
+        ]
+        shown: list[str] = []
+        for line in older + recent:
+            if line not in shown:
+                shown.append(line)
+        return shown
 
     @staticmethod
     def _parse_recent_events(raw: Any) -> list[str]:
@@ -3177,6 +3238,37 @@ class GymAgent(PokemonAgent):
             entry["connections"].update(conns)
         self._durable_memory_dirty = True
 
+    def _format_visited_maps(self, status: dict[str, Any]) -> str:
+        if not self._world:
+            return ""
+        visited_names = {
+            str(entry.get("name") or "")
+            for entry in self._world.values()
+            if entry.get("name")
+        }
+        nearby: list[str] = []
+
+        def add(name: Any) -> None:
+            if isinstance(name, str) and name and name in visited_names and name not in nearby:
+                nearby.append(name)
+
+        add(status.get("map_name"))
+        map_id = status.get("map_id")
+        if isinstance(map_id, int) and map_id in self._world:
+            add(self._world[map_id].get("name"))
+            for dest in (self._world[map_id].get("connections") or {}).values():
+                add(dest)
+        for dest in (status.get("connections") or {}).values():
+            add(dest)
+        for exit_tile in status.get("exits") or []:
+            if isinstance(exit_tile, dict):
+                add(exit_tile.get("to"))
+        count = len(self._world)
+        noun = "map" if count == 1 else "maps"
+        if nearby:
+            return f"VISITED MAPS: {count} {noun}; nearby: {', '.join(nearby)}"
+        return f"VISITED MAPS: {count} {noun}"
+
     @staticmethod
     def _encode_tiles(tiles: dict[int, set[tuple[int, int]]]) -> dict[str, list[list[int]]]:
         encoded: dict[str, list[list[int]]] = {}
@@ -3343,6 +3435,22 @@ class GymAgent(PokemonAgent):
         # turn counter, so a new failure can have a smaller turn number.
         self._failed_gotos = self._failed_gotos[-MAX_FAILED_GOTOS:]
 
+    def _failed_goto_clock(self) -> int:
+        memory = int(self._memory_turn or 0)
+        if memory > 0:
+            return memory
+        return int(self._turn_counter or 0)
+
+    def _failed_goto_age(self, last_turn: int) -> str:
+        clock = self._failed_goto_clock()
+        if last_turn <= 0 or clock <= 0 or last_turn > clock:
+            return "earlier"
+        age = clock - last_turn
+        if age <= 0:
+            return "this turn"
+        unit = "turn" if age == 1 else "turns"
+        return f"{age} {unit} ago"
+
     def _record_failed_goto(
         self,
         map_id: Any,
@@ -3360,7 +3468,7 @@ class GymAgent(PokemonAgent):
             and y >= 0
         ):
             return
-        turn = int(self._turn_counter or 0)
+        turn = self._failed_goto_clock()
         for index, entry in enumerate(self._failed_gotos):
             if (
                 entry["map_id"] == map_id
@@ -3474,7 +3582,8 @@ class GymAgent(PokemonAgent):
             return ""
         others.sort(key=lambda entry: (-entry["count"], -entry["last_turn"], entry["ty"], entry["tx"]))
         parts = [
-            f"({entry['tx']},{entry['ty']}) failed {entry['count']}x (turn {entry['last_turn']})"
+            f"({entry['tx']},{entry['ty']}) failed {entry['count']}x "
+            f"({self._failed_goto_age(entry['last_turn'])})"
             for entry in others[:MAX_FAILED_GOTO_LINES]
         ]
         return "FAILED GOTOS: " + ", ".join(parts)
@@ -6522,6 +6631,7 @@ class GymAgent(PokemonAgent):
                         args if isinstance(args, dict) else {},
                         before,
                         after,
+                        result if isinstance(result, dict) else None,
                     )
                     # Press sequences are tracked per button in `_tool_press`.
                     if name != "press":
@@ -7919,6 +8029,8 @@ class GymAgent(PokemonAgent):
         actions: list[dict[str, Any]] = []
         last_response = None
         llm_failed = False
+        truncation_retried = False
+        completion_cap = max_completion_tokens_from_env()
         for _ in range(MAX_TOOL_CALLS_PER_TURN):
             if self.should_stop():
                 break
@@ -7985,6 +8097,32 @@ class GymAgent(PokemonAgent):
                     })
                 elif assistant_content_present(response.content):
                     messages.append({"role": "assistant", "content": response.content})
+                hit_cap = completion_hit_cap(response, completion_cap)
+                if hit_cap:
+                    self.emit(
+                        "llm_truncated",
+                        {
+                            "finish_reason": response.finish_reason,
+                            "completion_tokens": response.usage.get("completion_tokens"),
+                            "max_tokens": completion_cap,
+                            "had_tool_call": False,
+                        },
+                    )
+                if hit_cap and not truncation_retried:
+                    truncation_retried = True
+                    messages.append({
+                        "role": "user",
+                        "content": TRUNCATION_RETRY_PROMPT,
+                    })
+                    messages = sanitize_chat_messages(messages)
+                    self.emit(
+                        "llm_truncation_retry",
+                        {
+                            "max_tokens": completion_cap,
+                            "prompt": TRUNCATION_RETRY_PROMPT,
+                        },
+                    )
+                    continue
                 messages.append({
                     "role": "user",
                     "content": "Nothing happened — you must call exactly one tool.",

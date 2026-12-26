@@ -520,7 +520,63 @@ def test_observation_includes_steer_and_visited_maps() -> None:
 
     assert "HUMAN STEER" in text
     assert "go back south" in text
-    assert "VISITED MAPS: Pallet Town" in text
+    assert "VISITED MAPS: 1 map; nearby: Pallet Town" in text
+
+
+def test_visited_maps_line_is_count_plus_nearby() -> None:
+    agent = make_agent()
+    agent._world = {
+        i: {
+            "name": f"Far Map {i}",
+            "first_turn": i,
+            "visits": 1,
+            "connections": {},
+        }
+        for i in range(28)
+    }
+    agent._world[3] = {
+        "name": "Cerulean City",
+        "first_turn": 40,
+        "visits": 4,
+        "connections": {"north": "Route 24", "south": "Route 5"},
+    }
+    agent._world[35] = {
+        "name": "Route 24",
+        "first_turn": 41,
+        "visits": 1,
+        "connections": {},
+    }
+    agent._world[16] = {
+        "name": "Route 5",
+        "first_turn": 42,
+        "visits": 1,
+        "connections": {},
+    }
+    agent._world[65] = {
+        "name": "Cerulean Gym",
+        "first_turn": 43,
+        "visits": 1,
+        "connections": {},
+    }
+    status = {
+        "map_id": 3,
+        "map_name": "Cerulean City",
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "connections": {"north": "Route 24", "south": "Route 5"},
+        "exits": [{"x": 30, "y": 19, "to": "Cerulean Gym"}],
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 20, "y": 12}}):
+        text = agent._observation_text(status)
+    visited = next(line for line in text.splitlines() if line.startswith("VISITED MAPS:"))
+    assert visited.startswith("VISITED MAPS: 30 maps; nearby:")
+    assert "Cerulean City" in visited
+    assert "Route 24" in visited
+    assert "Route 5" in visited
+    assert "Cerulean Gym" in visited
+    assert "Far Map 0" not in visited
+    assert "Far Map 27" not in visited
 
 
 def _pregame_state(
@@ -2214,4 +2270,64 @@ def test_durable_restore_then_request_drops_empty_assistant_left_in_history() ->
     assert calls
     _assert_request_messages_are_sendable(calls[0])
     assert all(message.get("role") != "tool" for message in calls[0])
+
+
+def _truncated_response(content: str = "I should walk north and then") -> LLMResponse:
+    raw = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=content, tool_calls=None),
+                finish_reason="length",
+            )
+        ]
+    )
+    return LLMResponse(
+        provider="fake",
+        model="fake-model",
+        content=content,
+        reasoning=None,
+        usage={"prompt_tokens": 20, "completion_tokens": 1024, "total_tokens": 1044},
+        latency_ms=1,
+        attempts=1,
+        raw_response=raw,
+        finish_reason="length",
+    )
+
+
+def test_truncated_reply_without_tool_call_retries_once(monkeypatch) -> None:
+    monkeypatch.delenv("POKEMON_MAX_COMPLETION_TOKENS", raising=False)
+    monkeypatch.delenv("POKEMON_LLM_MAX_TOKENS", raising=False)
+    agent = make_agent()
+    agent._continue_boot_done = True
+    agent._history = [_cached("sys")]
+    live = _live_state(38, "Red's House 2F", 3, 6)
+    calls: list[list[dict]] = []
+    emitted: list[tuple[str, dict]] = []
+
+    def chat(messages: list[dict], **_: object) -> LLMResponse:
+        calls.append(copy.deepcopy(messages))
+        if len(calls) == 1:
+            return _truncated_response()
+        return _goto_response()
+
+    def capture(kind: str, payload: dict | None = None) -> None:
+        emitted.append((kind, payload or {}))
+
+    with _play_turn_stack(agent, live, chat):
+        agent.emit = capture  # type: ignore[method-assign]
+        assert agent._play_one_turn() is True
+
+    assert len(calls) == 2
+    retry_users = [
+        message.get("content")
+        for message in calls[1]
+        if message.get("role") == "user"
+    ]
+    assert any(
+        isinstance(content, str) and "Call exactly one tool now." in content
+        for content in retry_users
+    )
+    kinds = [kind for kind, _payload in emitted]
+    assert "llm_truncated" in kinds
+    assert "llm_truncation_retry" in kinds
 
