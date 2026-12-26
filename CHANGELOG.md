@@ -13,6 +13,7 @@
 - `harness/examples/gym_agent.py` — NOTES are numbered in the observation. The `note` tool keeps append and the 1200-character cap, and accepts `op` (`add`, `replace`, `delete`) plus `index` so a wrong or outdated note can be replaced or removed. Notes still persist as the existing memory-json string, so old saved notes load unchanged.
 
 ### Fixed
+- `harness/examples/gym_agent.py` — a `note` replace that would exceed the 1200-character cap is rejected without changing saved notes. Text-form `note(op=..., index=...)` calls, including replacement text with parentheses, are parsed as edits instead of being appended. Replace/delete indexes must be integers.
 - `env/bg_events_gen1.py` — leftover PC hidden events on walkable floor, such as Celadon Hotel `(13,3)`, are omitted. Drawn PCs on impassable tiles stay listed.
 - `harness/examples/gym_agent.py` — `goto` to a listed PC stands on the tile south of it and faces up, because the PC handlers open only from that side.
 - `harness/examples/gym_agent.py` — FAILED GOTOS entries are re-checked against the current `goto` planner when the observation is built. A record whose target is now reachable, including a solid object/sprite/impassable tile with a reachable adjacent approach, is dropped from the observation and from persisted memory. Entries that still have no path stay. `arrived_adjacent` / `facing_target` still clear the matching record and do not record a failure. Old memory files with the same `failed_gotos` tuples still load.

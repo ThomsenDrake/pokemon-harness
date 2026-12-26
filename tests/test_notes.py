@@ -6,7 +6,7 @@ from typing import Any
 from unittest.mock import patch
 
 from harness.durable_memory import atomic_write_json, load_memory_file
-from harness.examples.gym_agent import MAX_NOTES_CHARS, TOOLS
+from harness.examples.gym_agent import MAX_NOTES_CHARS, TOOLS, parse_text_tool_call
 from tests.test_gym_agent import make_agent
 
 
@@ -89,6 +89,74 @@ def test_out_of_range_index_returns_error_and_changes_nothing() -> None:
     empty_result = empty._execute_tool("note", {"op": "delete", "index": 1})
     assert empty_result == {"error": "note index 1 is out of range; there are 0 notes"}
     assert empty._notes == ""
+
+
+def test_invalid_indexes_leave_notes_unchanged() -> None:
+    agent = make_agent()
+    agent._notes = "first note\nsecond note"
+    before = agent._notes
+    agent._durable_memory_dirty = False
+
+    fractional = agent._execute_tool("note", {"op": "delete", "index": 1.9})
+    assert fractional == {"error": "note index must be an integer"}
+    assert agent._notes == before
+    assert agent._durable_memory_dirty is False
+
+    boolean = agent._execute_tool("note", {"op": "replace", "index": True, "text": "nope"})
+    assert boolean == {"error": "note index must be an integer"}
+    assert agent._notes == before
+    assert agent._durable_memory_dirty is False
+
+
+def test_over_cap_replace_is_rejected_for_first_and_later_index() -> None:
+    agent = make_agent()
+    first = "a" * 20
+    second = "b" * (MAX_NOTES_CHARS - 21)
+    agent._notes = f"{first}\n{second}"
+    assert len(agent._notes) == MAX_NOTES_CHARS
+    before = agent._notes
+    agent._durable_memory_dirty = False
+
+    later = agent._execute_tool(
+        "note",
+        {"op": "replace", "index": 2, "text": second + ("c" * 30)},
+    )
+    assert later == {
+        "error": f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
+    }
+    assert agent._notes == before
+    assert agent._durable_memory_dirty is False
+
+    head = agent._execute_tool(
+        "note",
+        {"op": "replace", "index": 1, "text": first + ("d" * 30)},
+    )
+    assert head == {
+        "error": f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
+    }
+    assert agent._notes == before
+    assert agent._durable_memory_dirty is False
+
+
+def test_parse_text_note_edits_and_parenthesized_replace_text() -> None:
+    assert parse_text_tool_call('note("found the exit")') == (
+        "note",
+        {"text": "found the exit"},
+    )
+    assert parse_text_tool_call('note(op="delete", index=2)') == (
+        "note",
+        {"op": "delete", "index": 2},
+    )
+    assert parse_text_tool_call(
+        'note("op":"replace","index":2,"text":"exit at (5,7)")'
+    ) == ("note", {"op": "replace", "index": 2, "text": "exit at (5,7)"})
+
+    agent = make_agent()
+    agent._notes = "keep me\nstale line"
+    parsed = parse_text_tool_call('note(op="delete", index=2)')
+    assert parsed is not None
+    assert agent._execute_tool(*parsed) == {"deleted": 2}
+    assert agent._notes == "keep me"
 
 
 def test_numbering_shown_in_the_observation() -> None:

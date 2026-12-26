@@ -403,7 +403,70 @@ _TEXT_TOOL_RE = re.compile(
     r"\b(move|goto|press|battle_move|run_away|note|take_starter)\s*\(([^)]*)\)",
     re.IGNORECASE,
 )
+_NOTE_CALL_RE = re.compile(r"\bnote\s*\(", re.IGNORECASE)
+_NOTE_KW_RE = re.compile(
+    r"""(?P<key>op|index|text)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>-?\d+|add|append|replace|delete))""",
+    re.IGNORECASE,
+)
 _BUTTON_RE = re.compile(r"START|SELECT|UP|DOWN|LEFT|RIGHT|A|B", re.IGNORECASE)
+
+
+def _paren_args_at(content: str, open_idx: int) -> str | None:
+    """Return the argument text inside a parenthesized call, respecting quotes."""
+    depth = 0
+    quote: str | None = None
+    escape = False
+    for i in range(open_idx, len(content)):
+        ch = content[i]
+        if quote is not None:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return content[open_idx + 1 : i]
+    return None
+
+
+def _parse_note_text_args(raw: str) -> dict[str, Any]:
+    """Parse a text-form note() call, including replace/delete kwargs."""
+    raw = raw.strip()
+    try:
+        obj = json.loads("{" + raw + "}")
+        if isinstance(obj, dict) and obj:
+            return obj
+    except (json.JSONDecodeError, ValueError):
+        pass
+    parsed: dict[str, Any] = {}
+    for match in _NOTE_KW_RE.finditer(raw):
+        key = match.group("key").lower()
+        if match.group("dq") is not None:
+            value: Any = match.group("dq")
+        elif match.group("sq") is not None:
+            value = match.group("sq")
+        else:
+            value = match.group("bare")
+        if key == "index" and isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+            value = int(value)
+        parsed[key] = value
+    if parsed:
+        return parsed
+    if re.search(r"\bop\b", raw, re.IGNORECASE):
+        return {"op": "invalid"}
+    return {"text": raw.strip("\"'")}
 
 
 def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | None:
@@ -423,6 +486,15 @@ def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | No
     name, raw = matches[-1]
     name = name.lower()
     raw = raw.strip()
+    if name == "note":
+        last_note = None
+        for match in _NOTE_CALL_RE.finditer(content):
+            last_note = match
+        if last_note is not None:
+            extracted = _paren_args_at(content, last_note.end() - 1)
+            if extracted is not None:
+                raw = extracted.strip()
+        return name, _parse_note_text_args(raw)
     if name in ("run_away", "take_starter"):
         return name, {}
     # Named-arg object first: move("direction":"UP","steps":2) -> {"direction":...}
@@ -449,8 +521,6 @@ def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | No
         buttons = [b.upper() for b in _BUTTON_RE.findall(raw)]
         if buttons:
             return name, {"buttons": buttons}
-    elif name == "note":
-        return name, {"text": raw.strip("\"'")}
     return None
 
 
@@ -4823,15 +4893,15 @@ class GymAgent(PokemonAgent):
         numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(entries, start=1))
         return "NOTES:\n" + numbered
 
-    def _write_note_entries(self, entries: list[str]) -> None:
-        joined = "\n".join(entries).strip()
-        self._notes = joined[-MAX_NOTES_CHARS:] if len(joined) > MAX_NOTES_CHARS else joined
+    def _joined_notes(self, entries: list[str]) -> str:
+        return "\n".join(entries).strip()
 
     def _note_index(self, raw: Any, count: int) -> tuple[int | None, dict[str, Any] | None]:
-        try:
-            index = int(raw)
-        except (TypeError, ValueError):
+        if raw is None:
             return None, {"error": "note index is required"}
+        if type(raw) is not int:
+            return None, {"error": "note index must be an integer"}
+        index = raw
         if index < 1 or index > count:
             noun = "note" if count == 1 else "notes"
             return None, {
@@ -4865,11 +4935,18 @@ class GymAgent(PokemonAgent):
                 if not text.strip():
                     return {"error": "replace requires text"}
                 entries[index - 1] = text
-                self._write_note_entries(entries)
+                joined = self._joined_notes(entries)
+                if len(joined) > MAX_NOTES_CHARS:
+                    return {
+                        "error": (
+                            f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
+                        )
+                    }
+                self._notes = joined
                 self._durable_memory_dirty = True
                 return {"replaced": index}
             del entries[index - 1]
-            self._write_note_entries(entries)
+            self._notes = self._joined_notes(entries)
             self._durable_memory_dirty = True
             return {"deleted": index}
 
