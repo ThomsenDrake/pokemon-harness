@@ -8,12 +8,14 @@ from harness.durable_memory import (
     DURABLE_KEYS,
     atomic_write_json,
     durable_payload,
+    geography_mismatch_reason,
     history_from_payload,
     identity_from_status,
     live_memory_path,
     load_memory_file,
     memory_mismatch_reason,
     memory_path_from_env,
+    merge_learned_warps,
 )
 from harness.examples.gym_agent import GymAgent
 
@@ -189,6 +191,31 @@ def test_mismatch_reason_detects_name_id_and_play_time() -> None:
     assert "player_id" in (memory_mismatch_reason(stored, {**stored, "player_id": 7}) or "")
     assert "player_name" in (memory_mismatch_reason(stored, {**stored, "player_name": "RED"}) or "")
     assert "rom" in (memory_mismatch_reason(stored, {**stored, "rom": "pokered"}) or "")
+
+
+def test_geography_mismatch_ignores_play_time_ahead_of_save() -> None:
+    stored = {
+        "player_name": "BLUE",
+        "player_id": 42,
+        "play_time": "8:00",
+        "play_minutes": 480,
+        "rom": "pokeblue",
+    }
+    current = {**stored, "play_minutes": 120, "play_time": "2:00"}
+    assert "ahead" in (memory_mismatch_reason(stored, current) or "")
+    assert geography_mismatch_reason(stored, current) is None
+    assert "player_id" in (geography_mismatch_reason(stored, {**current, "player_id": 7}) or "")
+
+
+def test_merge_learned_warps_adds_live_only_keys() -> None:
+    committed = {"3,9,9": {"map_id": 230, "x": 2, "y": 0, "name": "Badge House"}}
+    live = {
+        **committed,
+        "230,2,0": {"map_id": 3, "x": 9, "y": 9, "name": "Cerulean City"},
+    }
+    merged, added = merge_learned_warps(committed, live)
+    assert added == 1
+    assert set(merged) == {"3,9,9", "230,2,0"}
 
 
 def test_unsaved_play_time_does_not_erase_save_aligned_memory(

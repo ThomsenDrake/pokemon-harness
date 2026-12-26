@@ -205,7 +205,10 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   committed file is stamped with the last Continue/in-game save play time; live notes
   go to `<memory>.live` so unsaved turns cannot make Continue reject the snapshot.
   Load is deferred until WRAM identity is readable and is ignored when name/ID/play-time
-  show a different or later save. Resume/load_state sidecars skip that disk restore.
+  show a different or later save. Notes and other progress-tied fields restore from the
+  committed snapshot. Learned warps from `.live` are merged in even when that file is
+  ahead of the save, because destinations are ROM facts. Resume/load_state sidecars skip
+  that disk restore.
   A ROM stem that does not match the battery save uses `states/shared/agent-memory-<rom>.json`.
   The file must stay game memory only — never conversation history or env secrets.
 

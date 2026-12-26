@@ -50,6 +50,7 @@ from harness.durable_memory import (
     DEFAULT_MEMORY_INTERVAL_SEC,
     atomic_write_json,
     durable_payload,
+    geography_mismatch_reason,
     history_from_payload,
     identity_from_status,
     identity_ready,
@@ -57,6 +58,7 @@ from harness.durable_memory import (
     load_memory_file,
     memory_mismatch_reason,
     memory_path_from_env,
+    merge_learned_warps,
     play_time_minutes,
     rom_stem,
 )
@@ -1526,6 +1528,7 @@ class GymAgent(PokemonAgent):
             had_breaker and self._circuit_breaker_note is None
         )
         self._durable_memory_dirty = cleaned
+        self._merge_live_learned_warps(pending, identity, rom)
         self._set_durable_anchor(status)
         self._remember_durable_owner(status, rom)
         # Disk memory can claim deliver-parcel after a lab visit that never
@@ -1537,6 +1540,57 @@ class GymAgent(PokemonAgent):
             "lifecycle",
             {"status": "durable_memory_restored", "path": str(path)},
         )
+
+    def _merge_live_learned_warps(
+        self,
+        committed: dict[str, Any],
+        identity: dict[str, Any],
+        rom: str | None,
+    ) -> None:
+        """Keep warps learned after the last in-game save.
+
+        Notes and other progress-tied fields stay on the committed snapshot so
+        Continue can roll the cartridge back. Warp destinations are ROM facts,
+        so `.live`-only keys are merged even when that file is ahead of WRAM.
+        """
+        committed_raw = committed.get("warps") if isinstance(committed.get("warps"), dict) else {}
+        committed_kept = len(self._warps)
+        dropped = max(0, len(committed_raw) - committed_kept)
+
+        live_path = live_memory_path(self._committed_memory_path(rom))
+        live = load_memory_file(live_path)
+        live_raw = (
+            live.get("warps")
+            if isinstance(live, dict) and isinstance(live.get("warps"), dict)
+            else {}
+        )
+        live_parsed = self._parse_warps(live_raw)
+        dropped += max(0, len(live_raw) - len(live_parsed))
+
+        added = 0
+        live_skip = None
+        if live is None:
+            live_skip = "missing"
+        else:
+            live_skip = geography_mismatch_reason(live, identity)
+            if live_skip is None:
+                self._warps, added = merge_learned_warps(self._warps, live_parsed)
+            else:
+                dropped += sum(1 for key in live_parsed if key not in self._warps)
+
+        if added:
+            self._durable_memory_dirty = True
+        payload: dict[str, Any] = {
+            "status": "durable_warps_merged",
+            "committed": committed_kept,
+            "live": len(live_parsed),
+            "kept": len(self._warps),
+            "added_from_live": added,
+            "dropped": dropped,
+        }
+        if live_skip:
+            payload["live_skip"] = live_skip
+        self._emit_safe("lifecycle", payload)
 
     def _maybe_commit_boot_snapshot(self, state: dict[str, Any] | None = None) -> None:
         """Anchor the restart file to Continue play time without rewriting a later snapshot."""
