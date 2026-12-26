@@ -163,7 +163,9 @@ def test_numbering_shown_in_the_observation() -> None:
     agent = make_agent()
     agent._notes = "exit is south\n[HUMAN] check the mart"
     text = _observe(agent)
-    assert "NOTES:\n1. exit is south\n2. [HUMAN] check the mart" in text
+    assert "NOTES:\n1. (legacy, age unknown) exit is south" in text
+    assert "2. [HUMAN] check the mart" not in text
+    assert "ARCHIVED NOTES: 1 note" in text
     assert "NOTES: exit is south" not in text
 
 
@@ -216,7 +218,9 @@ def test_old_memory_json_loads_unnumbered_notes(monkeypatch, tmp_path: Path) -> 
     text = None
     with patch.object(agent, "state", return_value=state):
         text = agent._observation_text(state["status"])
-    assert "NOTES:\n1. ladders in Mt Moon\n2. [HUMAN] take the north ladder" in text
+    assert "NOTES:\n1. (legacy, age unknown) ladders in Mt Moon" in text
+    assert "2. [HUMAN] take the north ladder" not in text
+    assert "ARCHIVED NOTES: 1 note" in text
 
     snapshot = agent.serialize_history()
     assert snapshot["notes"] == "ladders in Mt Moon\n[HUMAN] take the north ladder"
