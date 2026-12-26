@@ -13,6 +13,7 @@
 
 ### Fixed
 - `harness/eval/replay.py`, `harness/eval/metrics.py` — replay now refuses a missing or incomplete `.sym` file, writes into a staging directory so a failed rerun cannot erase previous results, records every tool call in a turn, classifies dialogue from the observation the model saw, and counts post-action tile/map/objective progress on the last turn.
+- `harness/eval/replay.py`, `harness/examples/gym_agent.py` — an explicit replay `--memory` seed is force-loaded even when its play_time is ahead of the savestate. The live Continue guard is unchanged. Replay logs the seed note counts, writes `notes_active` / `notes_archived` at start into `metrics.json`, and exits non-zero if the seed had notes but none were loaded.
 
 ## 2026-12-25
 

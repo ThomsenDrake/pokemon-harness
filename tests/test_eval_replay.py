@@ -220,10 +220,14 @@ class _FakeLLM:
 
 
 # Fake RAM addresses used only by the eval tests. hWY must read as hidden
-# (0x90) or every fake turn looks like dialogue.
+# (0x90) or every fake turn looks like dialogue. Play time 75:28 matches the
+# t5600 savestate that sat one minute behind the memory file.
 _FAKE_FONT = 0xCFC4
 _FAKE_HWY = 0xFFB0
 _FAKE_FACING = 0xC109
+_FAKE_PLAY_HOURS = 0xDA40
+_FAKE_PLAY_MINUTES = 0xDA41
+_FAKE_PLAY_TIME = (75, 28)
 
 
 class EvalFakeEmulator(FakeEmulator):
@@ -232,12 +236,16 @@ class EvalFakeEmulator(FakeEmulator):
         self.memory[_FAKE_FONT] = 0
         self.memory[_FAKE_HWY] = 0x90
         self.memory[_FAKE_FACING] = 0x04
+        self.memory[_FAKE_PLAY_HOURS] = _FAKE_PLAY_TIME[0]
+        self.memory[_FAKE_PLAY_MINUTES] = _FAKE_PLAY_TIME[1]
 
     def _sync_memory(self) -> None:
         super()._sync_memory()
         self.memory[_FAKE_FONT] = 0
         self.memory[_FAKE_HWY] = 0x90
         self.memory[_FAKE_FACING] = 0x04
+        self.memory[_FAKE_PLAY_HOURS] = _FAKE_PLAY_TIME[0]
+        self.memory[_FAKE_PLAY_MINUTES] = _FAKE_PLAY_TIME[1]
 
 
 def _write_eval_sym(path: Path, base: Path) -> None:
@@ -249,6 +257,8 @@ def _write_eval_sym(path: Path, base: Path) -> None:
                 f"00:{_FAKE_FONT:04X} wFontLoaded",
                 f"00:{_FAKE_HWY:04X} hWY",
                 f"00:{_FAKE_FACING:04X} wSpritePlayerStateData1FacingDirection",
+                f"00:{_FAKE_PLAY_HOURS:04X} wPlayTimeHours",
+                f"00:{_FAKE_PLAY_MINUTES:04X} wPlayTimeMinutes",
                 "",
             ]
         ),
@@ -373,3 +383,112 @@ def test_replay_rejects_missing_labels_and_keeps_previous_results(
             sym_path=fake_sym,
         )
     assert previous.read_text(encoding="utf-8") == '{"turns": 9}\n'
+
+
+def test_replay_force_loads_memory_seed_ahead_of_savestate_play_time(
+    tmp_path: Path,
+    fake_rom: Path,
+    fake_sym: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    _write_eval_sym(tmp_path / "pokered.sym", fake_sym)
+    state_path = tmp_path / "bill.state"
+    seed_emu = EvalFakeEmulator(rom)
+    seed_emu.map_id = 88
+    seed_emu.x = 4
+    seed_emu.y = 5
+    seed_emu._sync_memory()
+    seed_emu.save_state(state_path)
+
+    seed_memory = tmp_path / "ahead.memory.json"
+    seed_memory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rom": "pokered",
+                "play_time": "75:29",
+                "play_minutes": 75 * 60 + 29,
+                "notes": "interact with Bill below\ngot the ticket",
+                "note_records": [
+                    {
+                        "text": "interact with Bill below",
+                        "turn": 10,
+                        "objective": "ss-ticket",
+                        "archived": False,
+                        "source": "agent",
+                    },
+                    {
+                        "text": "got the ticket",
+                        "turn": 8,
+                        "objective": "ss-ticket",
+                        "archived": True,
+                        "source": "agent",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "openrouter")
+    out_dir = tmp_path / "eval-out"
+    metrics = run_replay(
+        state_path=state_path,
+        rom_path=rom,
+        out_dir=out_dir,
+        turns=1,
+        memory_path=seed_memory,
+        emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+        llm=_FakeLLM(),
+        sym_path=tmp_path / "pokered.sym",
+    )
+
+    assert metrics["notes_active"] == 1
+    assert metrics["notes_archived"] == 1
+    saved = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert saved["notes_active"] == 1
+    assert saved["notes_archived"] == 1
+    logged = capsys.readouterr().out
+    assert "FORCE-LOADED replay memory seed: 1 active notes, 1 archived notes" in logged
+    assert "ahead of save" in logged
+    harness_text = (out_dir / "harness.jsonl").read_text(encoding="utf-8")
+    assert "eval_memory_seed_force_loaded" in harness_text
+    assert "interact with Bill below" in harness_text
+
+
+def test_replay_fails_when_memory_seed_notes_are_not_loaded(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    _write_eval_sym(tmp_path / "pokered.sym", fake_sym)
+    state_path = tmp_path / "bill.state"
+    EvalFakeEmulator(rom).save_state(state_path)
+    seed_memory = tmp_path / "wrong-rom.memory.json"
+    seed_memory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rom": "pokeblue",
+                "play_time": "75:28",
+                "notes": "interact with Bill below",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    with pytest.raises(SystemExit, match="loaded 0 active\\+archived notes"):
+        run_replay(
+            state_path=state_path,
+            rom_path=rom,
+            out_dir=tmp_path / "eval-out",
+            turns=1,
+            memory_path=seed_memory,
+            emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+            llm=_FakeLLM(),
+            sym_path=tmp_path / "pokered.sym",
+        )

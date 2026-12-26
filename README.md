@@ -140,7 +140,9 @@ Replay the production Gym Agent from a PyBoy save-state without attaching to a
 live harness, stream, or API server. The tool writes its own jsonl, a memory
 copy, and `metrics.json` under `--out`. `--turns` defaults to 150 and cannot
 exceed 500. Seed stale notes with `--memory` when you want the same scratchpad
-the live run had. Replay needs the matching `.sym` labels file (beside the ROM,
+the live run had. An explicit `--memory` seed is force-loaded even when its
+play_time is a minute ahead of the savestate; live Continue still rejects that.
+Replay needs the matching `.sym` labels file (beside the ROM,
 or `--sym`); a missing file or missing RAM labels stops before any previous
 `--out` results are replaced.
 

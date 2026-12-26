@@ -26,6 +26,7 @@ from harness.eval.metrics import (
     interaction_target,
     text_box_holds_control,
 )
+from harness.durable_memory import load_memory_file, memory_mismatch_reason
 from harness.examples.gym_agent import GymAgent
 from harness.llm import resolve_agent_model
 
@@ -69,6 +70,60 @@ class EvalGymAgent(GymAgent):
         self._until_map: int | None = None
         self._until_objective: str | None = None
         self._target_hit = False
+        self.force_memory_seed = False
+        self.eval_notes_active_start: int | None = None
+        self.eval_notes_archived_start: int | None = None
+        self._eval_memory_play_time_bypass: str | None = None
+        self._eval_memory_seed_logged = False
+
+    def _durable_memory_mismatch_reason(
+        self, stored: dict[str, Any], current: dict[str, Any]
+    ) -> str | None:
+        reason = memory_mismatch_reason(stored, current)
+        # Savestate snapshots are often a minute behind the last memory write.
+        # An explicit --memory seed is the scratchpad under test, so replay
+        # loads it anyway. Live Continue still uses the play_time guard.
+        if (
+            self.force_memory_seed
+            and isinstance(reason, str)
+            and "ahead of save" in reason
+        ):
+            self._eval_memory_play_time_bypass = reason
+            return None
+        return reason
+
+    def _maybe_restore_durable_memory(self, state: dict[str, Any] | None = None) -> None:
+        was_applied = self._durable_memory_applied
+        super()._maybe_restore_durable_memory(state)
+        if was_applied or not self._durable_memory_applied:
+            return
+        if self.eval_notes_active_start is None:
+            self.eval_notes_active_start = len(self._active_note_records())
+            self.eval_notes_archived_start = self._archived_note_count()
+        if self.force_memory_seed and not self._eval_memory_seed_logged:
+            self._log_forced_memory_seed()
+
+    def _log_forced_memory_seed(self) -> None:
+        active = self.eval_notes_active_start or 0
+        archived = self.eval_notes_archived_start or 0
+        bypass = self._eval_memory_play_time_bypass
+        detail = f" ({bypass}; live play_time guard bypassed)" if bypass else ""
+        message = (
+            f"FORCE-LOADED replay memory seed: {active} active notes, "
+            f"{archived} archived notes{detail}"
+        )
+        print(message, flush=True)
+        self._emit_safe(
+            "lifecycle",
+            {
+                "status": "eval_memory_seed_force_loaded",
+                "notes_active": active,
+                "notes_archived": archived,
+                "play_time_bypass": bypass,
+                "message": message,
+            },
+        )
+        self._eval_memory_seed_logged = True
 
     def screenshot_bytes(self) -> bytes:
         getter = getattr(self._client, "get_screenshot_bytes", None)
@@ -268,6 +323,36 @@ def resolve_eval_sym(rom_path: Path, sym_path: Path | None) -> Path:
     return resolved
 
 
+def note_counts_from_memory(payload: dict[str, Any] | None) -> tuple[int, int]:
+    """Count active and archived notes in a durable-memory seed."""
+    payload = payload or {}
+    records = payload.get("note_records")
+    active = 0
+    archived = 0
+    if isinstance(records, list) and records:
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            text = " ".join(str(item.get("text") or "").split())
+            if not text:
+                continue
+            if item.get("archived") or item.get("source") == "human":
+                archived += 1
+            else:
+                active += 1
+        if active or archived:
+            return active, archived
+    for line in str(payload.get("notes") or "").splitlines():
+        text = line.strip()
+        if not text or text.startswith("CIRCUIT BREAKER:"):
+            continue
+        if text.startswith("[HUMAN]"):
+            archived += 1
+        else:
+            active += 1
+    return active, archived
+
+
 def _publish_staging(staging: Path, out_dir: Path) -> None:
     for name in PUBLISH_NAMES:
         dest = out_dir / name
@@ -361,10 +446,13 @@ def run_replay(
                 raise SystemExit(f"missing API key env var: {exc}") from None
             agent._until_map = until_map
             agent._until_objective = until_objective
+            agent.force_memory_seed = memory_path is not None
             if llm is not None:
                 agent._llm = llm
             start = agent._eval_snapshot()
             if agent._eval_target_reached(start):
+                agent._prepare_durable_memory()
+                agent._maybe_restore_durable_memory()
                 metrics = compute_metrics(
                     [],
                     until_map=until_map,
@@ -384,6 +472,22 @@ def run_replay(
                     prompt_tokens=agent.eval_prompt_tokens,
                     completion_tokens=agent.eval_completion_tokens,
                 )
+            if agent.eval_notes_active_start is None:
+                agent._prepare_durable_memory()
+                agent._maybe_restore_durable_memory()
+            notes_active = int(agent.eval_notes_active_start or 0)
+            notes_archived = int(agent.eval_notes_archived_start or 0)
+            if memory_path is not None:
+                seed_payload = load_memory_file(eval_memory) or {}
+                seed_active, seed_archived = note_counts_from_memory(seed_payload)
+                if seed_active + seed_archived > 0 and notes_active + notes_archived == 0:
+                    raise SystemExit(
+                        "--memory seed had "
+                        f"{seed_active + seed_archived} notes/records but replay "
+                        "loaded 0 active+archived notes"
+                    )
+            metrics["notes_active"] = notes_active
+            metrics["notes_archived"] = notes_archived
             metrics["model"] = chosen_model
             metrics["turns_requested"] = turns
             (staging / "metrics.json").write_text(
