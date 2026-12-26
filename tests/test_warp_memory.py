@@ -5,7 +5,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from harness.durable_memory import atomic_write_json, load_memory_file
+from harness.durable_memory import (
+    atomic_write_json,
+    durable_payload,
+    live_memory_path,
+    load_memory_file,
+)
 from harness.examples.gym_agent import BIT_ON_DUNGEON_WARP
 from tests.test_exit_reachability import _observe, _split_map
 from tests.test_gym_agent import make_agent
@@ -419,3 +424,172 @@ def test_old_memory_file_without_warps_loads(monkeypatch, tmp_path: Path) -> Non
     assert restarted._notes == "ladders in Mt Moon"
     assert restarted._walls == {59: {"5,6,RIGHT"}}
     assert restarted._warps == {}
+
+
+def _restart_state(*, play_time: str = "3:10") -> dict[str, Any]:
+    return {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {"x": 9, "y": 9},
+        "status": {
+            "game_started": True,
+            "player_name": "BLUE",
+            "player_id": 42,
+            "play_time": play_time,
+            "map_id": 3,
+            "map_name": "Cerulean City",
+            "party": [],
+            "badges": [],
+            "money": 0,
+        },
+    }
+
+
+def _identity(*, play_time: str, play_minutes: int) -> dict[str, Any]:
+    return {
+        "player_name": "BLUE",
+        "player_id": 42,
+        "play_time": play_time,
+        "play_minutes": play_minutes,
+        "rom": "pokeblue",
+    }
+
+
+def _filler_warps(count: int) -> dict[str, dict[str, Any]]:
+    return {
+        f"1,{index},0": {
+            "map_id": 2,
+            "x": index,
+            "y": 1,
+            "name": "filler",
+        }
+        for index in range(count)
+    }
+
+
+_LIVE_ONLY_WARPS = {
+    "230,2,0": {"map_id": 3, "x": 9, "y": 9, "name": "Cerulean City"},
+    "3,9,9": {"map_id": 230, "x": 2, "y": 0, "name": "Cerulean Badge House"},
+    "63,3,7": {"map_id": 3, "x": 13, "y": 16, "name": "Cerulean City"},
+}
+
+
+def test_restart_keeps_live_only_warps_and_rolls_back_notes(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Committed snapshot has 39 warps; `.live` has 42. Restart must keep 42."""
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    committed_warps = _filler_warps(39)
+    live_warps = {**committed_warps, **_LIVE_ONLY_WARPS}
+    assert len(committed_warps) == 39
+    assert len(live_warps) == 42
+
+    atomic_write_json(
+        path,
+        durable_payload(
+            {
+                "notes": "notes from the last in-game save",
+                "warps": committed_warps,
+                "last_ingame_save_unix": 1_700_000_000.0,
+            },
+            identity=_identity(play_time="3:10", play_minutes=190),
+            goal="Reach Cerulean City",
+        ),
+    )
+    atomic_write_json(
+        live_memory_path(path),
+        durable_payload(
+            {
+                "notes": "notes written after the last in-game save",
+                "warps": live_warps,
+                "last_ingame_save_unix": 1_700_000_000.0,
+            },
+            identity=_identity(play_time="3:11", play_minutes=191),
+            goal="Reach Cerulean City",
+        ),
+    )
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    restarted = make_agent()
+    restarted._prepare_durable_memory()
+    state = _restart_state(play_time="3:10")
+    with patch.object(restarted, "state", return_value=state), patch.object(
+        restarted, "emit", side_effect=lambda kind, payload, **_: events.append((kind, payload))
+    ), patch.object(restarted, "save_state", return_value={}):
+        restarted._maybe_restore_durable_memory(state)
+
+    assert len(restarted._warps) == 42
+    for key, dest in _LIVE_ONLY_WARPS.items():
+        assert restarted._warps[key] == dest
+    assert restarted._notes == "notes from the last in-game save"
+    assert restarted._last_ingame_save_unix == 1_700_000_000.0
+
+    warp_events = [
+        payload
+        for kind, payload in events
+        if kind == "lifecycle" and payload.get("status") == "durable_warps_merged"
+    ]
+    assert warp_events == [
+        {
+            "status": "durable_warps_merged",
+            "committed": 39,
+            "live": 42,
+            "kept": 42,
+            "added_from_live": 3,
+            "dropped": 0,
+        }
+    ]
+
+
+def test_restart_drops_live_warps_from_a_different_trainer(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    committed_warps = _filler_warps(39)
+    atomic_write_json(
+        path,
+        durable_payload(
+            {"notes": "saved", "warps": committed_warps},
+            identity=_identity(play_time="3:10", play_minutes=190),
+            goal="Reach Cerulean City",
+        ),
+    )
+    atomic_write_json(
+        live_memory_path(path),
+        durable_payload(
+            {"notes": "other trainer", "warps": {**committed_warps, **_LIVE_ONLY_WARPS}},
+            identity={
+                "player_name": "RED",
+                "player_id": 99,
+                "play_time": "3:11",
+                "play_minutes": 191,
+                "rom": "pokeblue",
+            },
+            goal="Reach Cerulean City",
+        ),
+    )
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    restarted = make_agent()
+    restarted._prepare_durable_memory()
+    state = _restart_state()
+    with patch.object(restarted, "state", return_value=state), patch.object(
+        restarted, "emit", side_effect=lambda kind, payload, **_: events.append((kind, payload))
+    ), patch.object(restarted, "save_state", return_value={}):
+        restarted._maybe_restore_durable_memory(state)
+
+    assert len(restarted._warps) == 39
+    assert "230,2,0" not in restarted._warps
+    warp_events = [
+        payload
+        for kind, payload in events
+        if kind == "lifecycle" and payload.get("status") == "durable_warps_merged"
+    ]
+    assert len(warp_events) == 1
+    assert warp_events[0]["committed"] == 39
+    assert warp_events[0]["live"] == 42
+    assert warp_events[0]["kept"] == 39
+    assert warp_events[0]["added_from_live"] == 0
+    assert warp_events[0]["dropped"] == 3
+    assert "player_id" in str(warp_events[0].get("live_skip"))
