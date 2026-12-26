@@ -1,0 +1,369 @@
+"""Offline Gym Agent replay and stuck-loop eval CLI.
+
+    python -m harness.eval.replay --state <path.state> --rom <rom> --turns N --model <id> --out <dir>
+    python -m harness.eval.replay --compare a.json b.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shutil
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from env.emulator import PyBoyEmulator
+from env.paths import PROJECT_ROOT, resolve_sym_path
+from env.symbols import parse_sym_file
+from harness.eval.local_env import LocalEnvClient
+from harness.eval.metrics import (
+    compute_metrics,
+    facing_name,
+    format_compare_table,
+    interaction_target,
+    text_box_holds_control,
+)
+from harness.examples.gym_agent import GymAgent
+from harness.llm import resolve_agent_model
+
+DEFAULT_TURNS = 150
+HARD_MAX_TURNS = 500
+LIVE_PATH_ENV = (
+    "POKEMON_SAV_PATH",
+    "POKEMON_SAV_WRITEBACK_PATH",
+    "POKEMON_AGENT_MEMORY_PATH",
+    "POKEMON_STREAM_STATUS_PATH",
+    "POKEMON_FRAME_SINK",
+)
+
+
+class EvalGymAgent(GymAgent):
+    """Gym Agent that records per-turn snapshots and can stop on an eval target."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.eval_turns: list[dict[str, Any]] = []
+        self.eval_prompt_tokens = 0
+        self.eval_completion_tokens = 0
+        self._eval_action_tool: str | None = None
+        self._eval_action_args: dict[str, Any] | None = None
+        self._until_map: int | None = None
+        self._until_objective: str | None = None
+        self._target_hit = False
+
+    def screenshot_bytes(self) -> bytes:
+        getter = getattr(self._client, "get_screenshot_bytes", None)
+        if callable(getter):
+            png = getter()
+            if isinstance(png, bytes):
+                return png
+        return super().screenshot_bytes()
+
+    def emit(self, event_type: str, payload: dict[str, Any], **kwargs: Any) -> None:
+        super().emit(event_type, payload, **kwargs)
+        if event_type == "actions":
+            calls = payload.get("tool_calls") or []
+            if calls:
+                last = calls[-1]
+                self._eval_action_tool = last.get("tool")
+                args = last.get("args")
+                self._eval_action_args = args if isinstance(args, dict) else {}
+        elif event_type == "llm_call":
+            usage = payload.get("usage") or {}
+            prompt = usage.get("prompt_tokens")
+            completion = usage.get("completion_tokens")
+            if isinstance(prompt, int):
+                self.eval_prompt_tokens += prompt
+            if isinstance(completion, int):
+                self.eval_completion_tokens += completion
+
+    def _play_one_turn(self) -> bool:
+        before = self._eval_snapshot()
+        self._eval_action_tool = None
+        self._eval_action_args = None
+        counted = super()._play_one_turn()
+        after = self._eval_snapshot()
+        record = dict(before)
+        record["turn"] = self._turn_counter
+        record["action_tool"] = self._eval_action_tool
+        record["action_args"] = self._eval_action_args
+        # Objective can change during the turn (item pickup, flag). Keep the
+        # post-action key so --until-objective sees the new goal.
+        record["objective"] = before.get("objective")
+        record["after_map_id"] = after.get("map_id")
+        record["after_objective"] = after.get("objective")
+        self.eval_turns.append(record)
+        if self._eval_target_reached(after):
+            self._target_hit = True
+            self._stop_event.set()
+        return counted
+
+    def _eval_snapshot(self) -> dict[str, Any]:
+        state = self.state()
+        status = state.get("status") or {}
+        pokemon = state.get("pokemon") or {}
+        facing = facing_name(pokemon)
+        x, y = pokemon.get("x"), pokemon.get("y")
+        objective = None
+        try:
+            current = self._meta.objective(status, set(self._world))
+            objective = current.key if current is not None else self._meta.guidance.key
+        except Exception:
+            objective = self._meta.guidance.key
+        return {
+            "map_id": status.get("map_id"),
+            "x": x,
+            "y": y,
+            "in_dialogue": text_box_holds_control(pokemon),
+            "objective": objective,
+            "facing": facing,
+            "target": interaction_target(
+                x=x,
+                y=y,
+                facing=facing,
+                objects=status.get("objects") if isinstance(status.get("objects"), list) else [],
+                bg_objects=status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else [],
+            ),
+            "exits": status.get("exits") if isinstance(status.get("exits"), list) else [],
+        }
+
+    def _eval_target_reached(self, snapshot: dict[str, Any]) -> bool:
+        if self._until_map is not None and snapshot.get("map_id") == self._until_map:
+            return True
+        if self._until_objective is not None and snapshot.get("objective") == self._until_objective:
+            return True
+        return False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Replay the Gym Agent offline from a save-state and write stuck-loop metrics.",
+    )
+    parser.add_argument("--compare", nargs=2, metavar=("A", "B"), help="Print a metrics table for two metrics.json files")
+    parser.add_argument("--state", type=Path, help="PyBoy save-state to load")
+    parser.add_argument("--rom", type=Path, help="Game Boy ROM path")
+    parser.add_argument("--sym", type=Path, help="Optional .sym labels file")
+    parser.add_argument("--turns", type=int, default=DEFAULT_TURNS, help=f"Turn cap (default {DEFAULT_TURNS}, max {HARD_MAX_TURNS})")
+    parser.add_argument("--model", help="Model id; defaults to POKEMON_AGENT_MODEL / provider default")
+    parser.add_argument("--out", type=Path, help="Output directory for jsonl, memory copy, and metrics.json")
+    parser.add_argument("--seed", type=int, help="Optional RNG seed")
+    parser.add_argument("--memory", type=Path, help="Optional notes/memory json to seed the replay")
+    parser.add_argument("--until-map", type=int, dest="until_map", help="Stop when this map id is reached")
+    parser.add_argument("--until-objective", dest="until_objective", help="Stop when this objective key is reached")
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.compare:
+        return args
+    missing = [name for name in ("state", "rom", "out") if getattr(args, name) is None]
+    if missing:
+        parser.error("replay requires --" + ", --".join(missing))
+    if args.turns < 1:
+        parser.error("--turns must be >= 1")
+    if args.turns > HARD_MAX_TURNS:
+        parser.error(f"--turns cannot exceed {HARD_MAX_TURNS}")
+    if args.until_map is not None and args.until_objective is not None:
+        parser.error("use only one of --until-map or --until-objective")
+    return args
+
+
+def compare_metrics(left_path: Path, right_path: Path) -> str:
+    left = json.loads(left_path.read_text(encoding="utf-8"))
+    right = json.loads(right_path.read_text(encoding="utf-8"))
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        raise ValueError("metrics files must contain JSON objects")
+    return format_compare_table(left, right)
+
+
+@contextmanager
+def isolated_eval_env(*, memory_path: Path, model: str | None, turns: int) -> Iterator[None]:
+    """Point durable memory at the eval copy and hide live save/stream paths."""
+    saved = {key: os.environ.get(key) for key in (
+        *LIVE_PATH_ENV,
+        "POKEMON_AGENT_MODEL",
+        "POKEMON_MAX_TURNS",
+        "POKEMON_STALL_TURNS",
+    )}
+    try:
+        for key in LIVE_PATH_ENV:
+            os.environ.pop(key, None)
+        os.environ["POKEMON_AGENT_MEMORY_PATH"] = str(memory_path)
+        os.environ["POKEMON_MAX_TURNS"] = str(turns)
+        os.environ.pop("POKEMON_STALL_TURNS", None)
+        if model:
+            os.environ["POKEMON_AGENT_MODEL"] = model
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _refuse_live_out_dir(out_dir: Path) -> None:
+    resolved = out_dir.resolve()
+    live_roots = [
+        (PROJECT_ROOT / "runs").resolve(),
+        (PROJECT_ROOT / "states").resolve(),
+    ]
+    for root in live_roots:
+        if resolved == root or root in resolved.parents:
+            raise SystemExit(f"--out must not be inside {root}")
+
+
+def run_replay(
+    *,
+    state_path: Path,
+    rom_path: Path,
+    out_dir: Path,
+    turns: int = DEFAULT_TURNS,
+    model: str | None = None,
+    seed: int | None = None,
+    memory_path: Path | None = None,
+    until_map: int | None = None,
+    until_objective: str | None = None,
+    sym_path: Path | None = None,
+    emulator_factory: Callable[[Path, Path | None], Any] | None = None,
+    llm: Any | None = None,
+) -> dict[str, Any]:
+    if rom_path.suffix.lower() == ".gba":
+        raise SystemExit("offline eval currently supports PyBoy Gen 1 ROMs only")
+    if not state_path.is_file():
+        raise SystemExit(f"save-state not found: {state_path}")
+    if not rom_path.is_file():
+        raise SystemExit(f"ROM not found: {rom_path}")
+    if turns < 1 or turns > HARD_MAX_TURNS:
+        raise SystemExit(f"--turns must be between 1 and {HARD_MAX_TURNS}")
+
+    out_dir = out_dir.resolve()
+    _refuse_live_out_dir(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in ("harness.jsonl", "env.jsonl", "metrics.json"):
+        target = out_dir / stale
+        if target.exists():
+            target.unlink()
+
+    eval_memory = out_dir / "memory.json"
+    if memory_path is not None:
+        if not memory_path.is_file():
+            raise SystemExit(f"memory file not found: {memory_path}")
+        shutil.copyfile(memory_path, eval_memory)
+    elif eval_memory.exists():
+        eval_memory.unlink()
+
+    if seed is not None:
+        random.seed(seed)
+
+    resolved_sym = sym_path if sym_path is not None else resolve_sym_path(rom_path)
+    symbols = parse_sym_file(resolved_sym)
+    chosen_model = resolve_agent_model(model)
+
+    emulator = None
+    client: LocalEnvClient | None = None
+    try:
+        with isolated_eval_env(memory_path=eval_memory, model=model, turns=turns):
+            factory = emulator_factory or (lambda rom, sym: PyBoyEmulator(rom, sym))
+            emulator = factory(rom_path, resolved_sym)
+            if seed is not None:
+                pyboy = getattr(emulator, "pyboy", None)
+                setter = getattr(pyboy, "set_seed", None) if pyboy is not None else None
+                if callable(setter):
+                    setter(seed)
+            client = LocalEnvClient(
+                emulator=emulator,
+                rom_path=rom_path,
+                symbols=symbols,
+                out_dir=out_dir,
+                sym_path=resolved_sym,
+            )
+            client.load_state_file(state_path)
+
+            def client_factory(_base_url: str) -> LocalEnvClient:
+                assert client is not None
+                return client
+
+            try:
+                agent = EvalGymAgent(base_url="local://eval", load_state=None, client_factory=client_factory)
+            except KeyError as exc:
+                raise SystemExit(f"missing API key env var: {exc}") from None
+            agent._until_map = until_map
+            agent._until_objective = until_objective
+            if llm is not None:
+                agent._llm = llm
+            start = agent._eval_snapshot()
+            if agent._eval_target_reached(start):
+                metrics = compute_metrics(
+                    [],
+                    until_map=until_map,
+                    until_objective=until_objective,
+                )
+                metrics["target_reached"] = True
+                metrics["target_reached_turn"] = 0
+                if metrics.get("target"):
+                    metrics["target"]["reached"] = True
+                    metrics["target"]["turn"] = 0
+            else:
+                agent.run()
+                metrics = compute_metrics(
+                    agent.eval_turns,
+                    until_map=until_map,
+                    until_objective=until_objective,
+                    prompt_tokens=agent.eval_prompt_tokens,
+                    completion_tokens=agent.eval_completion_tokens,
+                )
+            metrics["model"] = chosen_model
+            metrics["turns_requested"] = turns
+            metrics_path = out_dir / "metrics.json"
+            metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            (out_dir / "turns.json").write_text(
+                json.dumps(agent.eval_turns, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            return metrics
+    finally:
+        if emulator is not None:
+            try:
+                emulator.stop()
+            except Exception:
+                pass
+        if client is not None:
+            client.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.compare:
+        print(compare_metrics(Path(args.compare[0]), Path(args.compare[1])))
+        return 0
+    metrics = run_replay(
+        state_path=args.state,
+        rom_path=args.rom,
+        out_dir=args.out,
+        turns=args.turns,
+        model=args.model,
+        seed=args.seed,
+        memory_path=args.memory,
+        until_map=args.until_map,
+        until_objective=args.until_objective,
+        sym_path=args.sym,
+    )
+    print(f"turns: {metrics['turns']}")
+    print(
+        "tokens: "
+        f"prompt={metrics['prompt_tokens']} "
+        f"completion={metrics['completion_tokens']} "
+        f"total={metrics['total_tokens']}"
+    )
+    print(f"metrics: {Path(args.out) / 'metrics.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

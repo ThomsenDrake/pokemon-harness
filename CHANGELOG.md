@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-26
+
+### Added
+- `harness/eval/replay.py`, `harness/eval/local_env.py`, `harness/eval/metrics.py` — offline Gym Agent replay from a PyBoy save-state. The CLI loads a fresh headless emulator, runs the production agent loop for a capped number of turns, and writes harness-style jsonl plus `metrics.json` (single-A presses, identical-action streaks, tiles, map/objective changes, dialogue vs overworld turns, voluntary interaction restarts, dialogue vs free goto/exit attempts, optional `--until-map` / `--until-objective`). `--memory` seeds a private notes copy; live save, memory, and `runs/` stay untouched. `--compare` prints a small metrics table. `--turns` defaults to 150 with a hard max of 500.
+- `tests/test_eval_replay.py` — metrics definitions, CLI arg handling, and a fake-LLM / fake-emulator replay that does not touch live files or the network.
+
 ## 2026-12-25
 
 ### Added
