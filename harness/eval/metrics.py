@@ -3,7 +3,7 @@
 Definitions follow the Bill's House diagnosis:
 - single-A: a press whose buttons list is exactly ["A"]
 - identical-action streak: same tool and arguments on consecutive turns
-- dialogue: the same Gen 1 text-box detector the Gym Agent already uses
+- dialogue: CONTROL: DIALOGUE when the snapshot has it, otherwise the Gen 1 text-box detector
 - voluntary restart: dialogue starts again for the same target at the same tile
 - exit/goto: goto calls, split by whether a text box held control
 """
@@ -46,6 +46,19 @@ def text_box_holds_control(pokemon: dict[str, Any] | None) -> bool:
     if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
         return True
     return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
+
+
+def turn_in_dialogue(turn: dict[str, Any]) -> bool:
+    """Prefer CONTROL: DIALOGUE when the replay snapshot recorded it.
+
+    MENU and BATTLE also open a text box, so the font/window detector over-counts
+    those turns as dialogue. Older snapshots without CONTROL keep the previous
+    in_dialogue flag.
+    """
+    control = turn.get("control")
+    if isinstance(control, str) and control:
+        return control == "DIALOGUE"
+    return bool(turn.get("in_dialogue"))
 
 
 def facing_name(pokemon: dict[str, Any] | None) -> str | None:
@@ -164,7 +177,7 @@ def compute_metrics(
         map_id = turn.get("map_id")
         x, y = turn.get("x"), turn.get("y")
         tiles.add((map_id, x, y))
-        in_dialogue = bool(turn.get("in_dialogue"))
+        in_dialogue = turn_in_dialogue(turn)
         if in_dialogue:
             dialogue_turns += 1
         else:
