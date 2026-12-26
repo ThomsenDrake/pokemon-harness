@@ -142,13 +142,49 @@ def test_new_notes_are_stamped_and_archived_when_objective_changes() -> None:
     )
 
 
-def test_legacy_notes_render_with_unknown_age_and_are_kept() -> None:
+def test_legacy_notes_are_stamped_and_kept_for_the_current_objective() -> None:
     agent = make_agent()
     _pin_objective(agent, "bill")
+    agent._memory_turn = 12
     agent._notes = "At Bill's house (4,2); interact with Bill below"
     text = _observe(agent)
-    assert "1. (legacy, age unknown) At Bill's house (4,2); interact with Bill below" in text
+    assert "At Bill's house (4,2); interact with Bill below" in text
+    assert "(legacy, age unknown)" not in text
+    assert "(turn 12, obj bill," in text
     assert agent._notes == "At Bill's house (4,2); interact with Bill below"
+
+
+def test_legacy_notes_archive_when_mentioned_objective_is_complete() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "house")
+    agent._notes = (
+        "At Bill's house (4,2); interact with Bill below\n"
+        "[HUMAN] keep talking to Bill\n"
+        "exit is south"
+    )
+    text = _observe(agent)
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "interact with Bill below" not in active
+    assert "keep talking to Bill" not in text
+    assert "exit is south" in active
+    assert "ARCHIVED NOTES:" in text
+    # HUMAN lines were already archived; legacy Bill notes must not stay active
+    # ahead of them after the bill objective is complete.
+    archived = [item for item in agent._note_records if item.get("archived") or item.get("source") == "human"]
+    assert any("interact with Bill below" in str(item.get("text")) for item in archived)
+    assert any(item.get("source") == "human" for item in agent._note_records)
+
+
+def test_legacy_notes_archive_on_objective_change() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._notes = "keep the cottage plan"
+    _observe(agent)
+    agent._sync_memory_lifecycle("house")
+    _pin_objective(agent, "house")
+    text = _observe(agent)
+    assert "keep the cottage plan" not in text.split("ARCHIVED NOTES:")[0]
+    assert "ARCHIVED NOTES:" in text
 
 
 def test_replace_and_delete_use_active_indexes() -> None:
@@ -244,7 +280,8 @@ def test_old_format_notes_file_loads_and_hides_human_lines(monkeypatch, tmp_path
     assert "At Bill's house (4,2); interact with Bill below" in agent._notes
     assert "[HUMAN] I have already received ticket" in agent._notes
     text = _observe(agent)
-    assert "(legacy, age unknown) At Bill's house (4,2); interact with Bill below" in text
+    assert "At Bill's house (4,2); interact with Bill below" in text
+    assert "(legacy, age unknown)" not in text
     assert "Must do exactly. Press A." not in text
     assert "ARCHIVED NOTES: 1 note" in text
 

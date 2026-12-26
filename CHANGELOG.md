@@ -3,6 +3,8 @@
 ## 2026-12-26
 
 ### Added
+- `harness/examples/gym_agent.py`, `harness/durable_memory.py` — Gym Agent records each overworld interaction that starts by pressing A on a faced NPC, object, or sign (`FACING` / `IN FRONT` + `CONTROL`). The record keeps target label and tile, map, start/end turn, and inventory, objective, and event-flag deltas when dialogue closes. The last 8 persist with checkpoint and save-keyed memory; old memory files still load. Repeating the same target with no meaningful delta adds escalating factual `INTERACTION REPEAT` lines at 2/3/5/8 completions and logs `interaction_repeat` to `harness.jsonl`. Advancing dialogue inside one open interaction is not counted. `goto` omits the `press A to interact` nudge when the previous identical interaction produced nothing. Unstamped legacy notes are stamped with the current objective so they age, archive on objective change, and archive when the note mentions a completed objective key. `[HUMAN]` lines stay archived.
+- `tests/test_interactions.py`, `tests/test_memory_lifecycle.py`, `tests/test_notes.py` — interaction records and deltas, dialogue-advance is not a repeat, escalating repeat feedback and jsonl events, goto nudge drop, memory round-trip and old-file load, and legacy-note stamp/archive.
 - `env/text_gen1.py`, `env/runtime.py`, `harness/eval/local_env.py`, `harness/examples/gym_agent.py` — Gen 1 observations now include compact RAM facts the model was missing in dialogue loops: `CONTROL: OVERWORLD|DIALOGUE|MENU|BATTLE` from `wFontLoaded`/`hWY`/battle/menu bytes, `FACING` plus the labeled tile or object in front, and `ON-SCREEN TEXT` decoded from `wTileMap` through the pret charmap while a text box is open. After each game action the next observation adds `LAST INPUT:` with the call and the measured effect (position/map change, dialogue opened/advanced/closed, text/menu/battle change, facing, or nothing changed). The same fields are logged on the `observation` event in `harness.jsonl`. Fire Red snapshots without those labels omit the new lines. Battle-strategy prompt text is unchanged.
 - `tests/test_text_gen1.py` — charmap decode of a fixture text box, closed-box skip, control classification (overworld/dialogue/YES-NO/START/shop/battle/unlabeled), leftover START bytes after close and during later dialogue, `$54` scenery vs drawn `POKé` letters, facing and in-front labels, observation rendering, LAST INPUT transitions including shop cursor and battle HP/PP, and replay metrics that treat `CONTROL: MENU` as not dialogue.
 - `harness/eval/metrics.py`, `harness/eval/replay.py` — stuck-loop dialogue counts prefer `CONTROL: DIALOGUE` when the snapshot has it, so START/YES-NO menus and battles are not scored as dialogue. Older turns without `control` still use `in_dialogue`.
@@ -12,6 +14,7 @@
 - `tests/test_eval_replay.py` — metrics definitions, CLI arg handling, and a fake-LLM / fake-emulator replay that does not touch live files or the network.
 
 ### Changed
+- `tests/test_notes.py`, `tests/test_memory_lifecycle.py` — unstamped notes now stamp and age with the current objective instead of rendering `(legacy, age unknown)`.
 - `tests/test_notes.py`, `tests/test_circuit_breaker.py`, `tests/test_durable_memory.py` — NOTES assertions follow the stamped/legacy rendering and archived `[HUMAN]` lines.
 
 ### Fixed

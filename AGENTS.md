@@ -169,7 +169,8 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   the scoped circuit-breaker observation (`_circuit_breaker_note`), the rolling
   map-transition history (`_map_transitions`) and latched `ROUTE LOOP` fact
   (`_route_loop_note`), recent factual events (`_recent_events`, `_wild_battles`),
-  the `note()` scratchpad, stamped note records, and the aged steer hint ride in
+  the `note()` scratchpad, stamped note records, the aged steer hint, and recent
+  interaction records ride in
   `serialize_history()`; anything you add
   there must be added to `restore_history()` too or it silently won't rewind
   with checkpoints. The route-loop line is a fact about repeated map crossings
@@ -210,8 +211,10 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   agent, call `take_steering()` at the top of the turn — guidance left undrained accumulates.
 - Gym Agent notes are stamped with creation turn and objective key. When the objective
   changes, notes tied to the old key move to an archived store: still saved, shown only
-  as `ARCHIVED NOTES: N`. Unstamped notes from old saves render as `(legacy, age unknown)`
-  and are not deleted. `note` replace/delete indexes address the active list only.
+  as `ARCHIVED NOTES: N`. Unstamped notes from old saves are stamped with the current
+  objective so they can age, archive on the next objective change, and archive sooner
+  when the note mentions a completed objective key. `[HUMAN]` lines stay archived.
+  `note` replace/delete indexes address the active list only.
   Note records, the steer hint, the rewindable memory clock, and breaker evidence
   ride in `serialize_history()` and the save-keyed memory file; old files without
   those fields still load. Ages use that clock so a checkpoint resume does not
