@@ -74,6 +74,7 @@ from harness.meta import (
     MetaHarness,
     default_escalation_model,
 )
+from harness.objectives import STEPS
 
 load_dotenv()
 
@@ -119,6 +120,12 @@ MAX_FAILED_GOTOS = 32
 MAX_FAILED_GOTO_LINES = 6
 MAX_RECENT_EVENTS = 8
 MAX_RECENT_EVENT_CHARS = 160
+MAX_RECENT_INTERACTIONS = 8
+MAX_SHOWN_INTERACTIONS = 4
+INTERACTION_REPEAT_TIERS = (2, 3, 5, 8)
+_TILE_IN_FRONT = re.compile(r"^tile \(\d+,\d+\)$")
+_IN_FRONT_AT = re.compile(r"^(.*) at \((-?\d+),(-?\d+)\)$")
+_OBJECTIVE_KEY_ORDER = tuple(STEPS)
 CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
 # Same Manhattan radius `_is_looping` uses for "still at this spot".
 CIRCUIT_BREAKER_NEIGHBORHOOD = 2
@@ -813,6 +820,83 @@ def _format_bag_line(status: dict[str, Any]) -> str | None:
     return line
 
 
+def _bag_counts(status: dict[str, Any]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    bag = status.get("bag")
+    if isinstance(bag, list):
+        for item in bag:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("id") or "?")
+            quantity = item.get("quantity")
+            qty = quantity if isinstance(quantity, int) else 1
+            counts[name] = counts.get(name, 0) + qty
+        return counts
+    for name in status.get("key_items") or []:
+        counts[str(name)] = counts.get(str(name), 0) + 1
+    return counts
+
+
+def _named_in_front(label: Any) -> str | None:
+    if not isinstance(label, str):
+        return None
+    text = label.strip()
+    if not text or _TILE_IN_FRONT.match(text):
+        return None
+    return text
+
+
+def _in_front_tile(label: str) -> tuple[int | None, int | None]:
+    match = _IN_FRONT_AT.match(label)
+    if not match:
+        return None, None
+    return int(match.group(2)), int(match.group(3))
+
+
+def _target_identity(
+    label: Any,
+    objects: list[dict[str, Any]] | None = None,
+    bg_objects: list[dict[str, Any]] | None = None,
+) -> str:
+    named = _named_in_front(label)
+    if named is None:
+        return ""
+    tx, ty = _in_front_tile(named)
+    if tx is None or ty is None:
+        return named
+    for obj in objects or []:
+        if obj.get("x") == tx and obj.get("y") == ty:
+            slot = obj.get("slot")
+            if isinstance(slot, int):
+                return f"slot:{slot}"
+            return f"tile:{tx},{ty}"
+    for obj in bg_objects or []:
+        if obj.get("x") == tx and obj.get("y") == ty:
+            kind = obj.get("kind") if isinstance(obj.get("kind"), str) else "bg"
+            return f"{kind}:{tx},{ty}"
+    return f"tile:{tx},{ty}"
+
+
+def _interaction_key(map_id: Any, target: str) -> str:
+    return f"{map_id}|{target}"
+
+
+def _overworld_control(snapshot: dict[str, Any]) -> bool:
+    control = snapshot.get("control")
+    if control:
+        return control == "OVERWORLD"
+    return not (
+        snapshot.get("dialogue") or snapshot.get("menu") or snapshot.get("battle")
+    )
+
+
+def _interaction_held(snapshot: dict[str, Any]) -> bool:
+    control = snapshot.get("control")
+    if control in {"DIALOGUE", "MENU"}:
+        return True
+    return bool(snapshot.get("dialogue") or snapshot.get("menu"))
+
+
 def _replay_assistant_content(content: Any) -> Any:
     """Keep Mistral thinking chunks replayable; coerce SDK objects to plain data."""
     if content is None or isinstance(content, str):
@@ -880,6 +964,12 @@ class GymAgent(PokemonAgent):
         self._last_tool: dict[str, Any] | None = None
         # Compact outcome of the previous game action, shown as LAST INPUT.
         self._last_input_line: str | None = None
+        # Open and recently completed overworld interactions (A on a faced target).
+        self._open_interaction: dict[str, Any] | None = None
+        self._recent_interactions: list[dict[str, Any]] = []
+        self._interaction_empty_streaks: dict[str, int] = {}
+        self._interaction_totals: dict[str, int] = {}
+        self._interaction_repeat_note: dict[str, Any] | None = None
         # Bounded factual RAM-transition log shown as RECENT EVENTS.
         self._recent_events: list[str] = []
         self._wild_battles: dict[str, int] = {"won": 0, "fled": 0}
@@ -981,6 +1071,19 @@ class GymAgent(PokemonAgent):
                 "route_loop": self._encode_route_loop(),
                 "recent_events": list(self._recent_events),
                 "wild_battles": dict(self._wild_battles),
+                "recent_interactions": [
+                    dict(item) for item in self._recent_interactions
+                ],
+                "open_interaction": (
+                    dict(self._open_interaction) if self._open_interaction else None
+                ),
+                "interaction_empty_streaks": dict(self._interaction_empty_streaks),
+                "interaction_totals": dict(self._interaction_totals),
+                "interaction_repeat": (
+                    dict(self._interaction_repeat_note)
+                    if self._interaction_repeat_note
+                    else None
+                ),
                 "meta": self._meta.serialize(),
             }
 
@@ -1059,6 +1162,21 @@ class GymAgent(PokemonAgent):
             self._route_crossed = False
             self._recent_events = self._parse_recent_events(data.get("recent_events"))
             self._wild_battles = self._parse_wild_battles(data.get("wild_battles"))
+            self._recent_interactions = self._parse_recent_interactions(
+                data.get("recent_interactions")
+            )
+            self._open_interaction = self._parse_open_interaction(
+                data.get("open_interaction")
+            )
+            self._interaction_empty_streaks = self._parse_count_map(
+                data.get("interaction_empty_streaks")
+            )
+            self._interaction_totals = self._parse_count_map(
+                data.get("interaction_totals")
+            )
+            self._interaction_repeat_note = self._parse_interaction_repeat(
+                data.get("interaction_repeat")
+            )
             self._event_prev = None
             self._meta.restore(data.get("meta") or {})
             self._durable_memory_dirty = True
@@ -1197,6 +1315,11 @@ class GymAgent(PokemonAgent):
             self._circuit_breaker_note = None
             self._last_tool = None
             self._last_input_line = None
+            self._open_interaction = None
+            self._recent_interactions = []
+            self._interaction_empty_streaks = {}
+            self._interaction_totals = {}
+            self._interaction_repeat_note = None
             self._recent_positions = []
             self._loop_streak = 0
             self._map_transitions = []
@@ -1438,7 +1561,7 @@ class GymAgent(PokemonAgent):
             if current_objective is not None
             else self._current_objective_key(status)
         )
-        self._sync_memory_lifecycle(objective_key)
+        self._sync_memory_lifecycle(objective_key, status, current_objective)
         steer_line = self._format_steer_observation(steer)
         if steer_line:
             lines.append(steer_line)
@@ -1580,6 +1703,7 @@ class GymAgent(PokemonAgent):
             lines.append(f'ON-SCREEN TEXT: "{screen_text.strip()}"')
         if self._last_input_line:
             lines.append(self._last_input_line)
+        lines.extend(self._format_interaction_lines())
         return lines
 
     def _perception_log_fields(self, status: dict[str, Any]) -> dict[str, Any]:
@@ -1621,12 +1745,42 @@ class GymAgent(PokemonAgent):
             for entry in moves
             if isinstance(entry, dict)
         )
+        facing = facing_name(pokemon.get("facing"))
+        front = status.get("in_front") if isinstance(status.get("in_front"), str) else None
+        objects = status.get("objects") if isinstance(status.get("objects"), list) else []
+        bg_objects = status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
+        if not front:
+            front = in_front_target(
+                x=pokemon.get("x"),
+                y=pokemon.get("y"),
+                facing=facing,
+                objects=objects,
+                bg_objects=bg_objects,
+            )
+        front_id = status.get("in_front_id") if isinstance(status.get("in_front_id"), str) else ""
+        if not front_id:
+            front_id = _target_identity(front, objects, bg_objects)
+        objective_key = ""
+        objective_bits = 0
+        try:
+            objective = self._meta.objective(status, set(self._world))
+        except Exception:
+            objective = None
+        if objective is not None:
+            objective_key = str(getattr(objective, "key", "") or "")
+            bits = getattr(objective, "bits", 0)
+            objective_bits = bits if isinstance(bits, int) else 0
+        elif self._notes_objective_key:
+            objective_key = self._notes_objective_key
+        event_bits = status.get("event_bits")
         return {
             "map_id": status.get("map_id", pokemon.get("map_id")),
             "map_name": status.get("map_name"),
             "x": pokemon.get("x"),
             "y": pokemon.get("y"),
-            "facing": facing_name(pokemon.get("facing")),
+            "facing": facing,
+            "in_front": front if isinstance(front, str) else "",
+            "in_front_id": front_id,
             "control": control,
             "dialogue": (control == "DIALOGUE") if control else text_box_open(pokemon),
             "menu": control == "MENU",
@@ -1635,6 +1789,10 @@ class GymAgent(PokemonAgent):
             "enemy_hp": battle.get("enemy_hp"),
             "my_hp": mine.get("hp"),
             "move_pp": move_pp,
+            "bag": _bag_counts(status),
+            "event_bits": event_bits if isinstance(event_bits, str) else "",
+            "objective_key": objective_key,
+            "objective_bits": objective_bits,
         }
 
     def _record_last_input(
@@ -1701,6 +1859,337 @@ class GymAgent(PokemonAgent):
         if not effects:
             effects.append("nothing changed")
         self._last_input_line = f"LAST INPUT: {call} -> {', '.join(effects)}"
+
+    def _parse_count_map(self, raw: Any) -> dict[str, int]:
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[str, int] = {}
+        for key, value in raw.items():
+            if isinstance(key, str) and isinstance(value, int) and value >= 0:
+                parsed[key] = value
+        return parsed
+
+    def _parse_recent_interactions(self, raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        parsed: list[dict[str, Any]] = []
+        for item in raw:
+            record = self._parse_interaction_record(item)
+            if record is not None:
+                parsed.append(record)
+        return parsed[-MAX_RECENT_INTERACTIONS:]
+
+    def _parse_interaction_record(self, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        target = raw.get("target")
+        if not isinstance(target, str) or not target.strip():
+            return None
+        inventory = raw.get("inventory")
+        target_id = raw.get("target_id")
+        return {
+            "target": target.strip(),
+            "target_id": target_id.strip() if isinstance(target_id, str) and target_id.strip() else target.strip(),
+            "map_id": raw.get("map_id"),
+            "map_name": raw.get("map_name") if isinstance(raw.get("map_name"), str) else "",
+            "tx": raw.get("tx") if isinstance(raw.get("tx"), int) else None,
+            "ty": raw.get("ty") if isinstance(raw.get("ty"), int) else None,
+            "start_turn": raw.get("start_turn") if isinstance(raw.get("start_turn"), int) else 0,
+            "end_turn": raw.get("end_turn") if isinstance(raw.get("end_turn"), int) else 0,
+            "inventory": [str(item) for item in inventory] if isinstance(inventory, list) else [],
+            "objective": raw.get("objective") if isinstance(raw.get("objective"), str) else "",
+            "events": bool(raw.get("events")),
+            "empty": bool(raw.get("empty")),
+        }
+
+    def _parse_open_interaction(self, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        target = raw.get("target")
+        if not isinstance(target, str) or not target.strip():
+            return None
+        bag = raw.get("start_bag")
+        target_id = raw.get("target_id")
+        return {
+            "target": target.strip(),
+            "target_id": target_id.strip() if isinstance(target_id, str) and target_id.strip() else target.strip(),
+            "map_id": raw.get("map_id"),
+            "map_name": raw.get("map_name") if isinstance(raw.get("map_name"), str) else "",
+            "tx": raw.get("tx") if isinstance(raw.get("tx"), int) else None,
+            "ty": raw.get("ty") if isinstance(raw.get("ty"), int) else None,
+            "start_turn": raw.get("start_turn") if isinstance(raw.get("start_turn"), int) else 0,
+            "start_bag": dict(bag) if isinstance(bag, dict) else {},
+            "start_events": raw.get("start_events") if isinstance(raw.get("start_events"), str) else "",
+            "start_objective": (
+                raw.get("start_objective") if isinstance(raw.get("start_objective"), str) else ""
+            ),
+            "start_bits": raw.get("start_bits") if isinstance(raw.get("start_bits"), int) else 0,
+            "bag": dict(raw["bag"]) if isinstance(raw.get("bag"), dict) else {},
+            "events": raw.get("events") if isinstance(raw.get("events"), str) else "",
+            "objective": raw.get("objective") if isinstance(raw.get("objective"), str) else "",
+            "bits": raw.get("bits") if isinstance(raw.get("bits"), int) else 0,
+        }
+
+    def _parse_interaction_repeat(self, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        target = raw.get("target")
+        streak = raw.get("streak")
+        total = raw.get("total")
+        if not isinstance(target, str) or not target.strip():
+            return None
+        if not isinstance(streak, int) or streak < 2:
+            return None
+        target_id = raw.get("target_id")
+        return {
+            "target": target.strip(),
+            "target_id": (
+                target_id.strip()
+                if isinstance(target_id, str) and target_id.strip()
+                else target.strip()
+            ),
+            "map_id": raw.get("map_id"),
+            "streak": streak,
+            "total": total if isinstance(total, int) and total >= streak else streak,
+        }
+
+    def _inventory_delta(self, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+        start = before if isinstance(before, dict) else {}
+        end = after if isinstance(after, dict) else {}
+        names = sorted(set(start) | set(end))
+        changed: list[str] = []
+        for name in names:
+            old = start.get(name, 0) if isinstance(start.get(name, 0), int) else 0
+            new = end.get(name, 0) if isinstance(end.get(name, 0), int) else 0
+            if new > old:
+                changed.append(str(name) if new - old == 1 else f"{name} x{new - old}")
+            elif new < old:
+                lost = old - new
+                changed.append(f"-{name}" if lost == 1 else f"-{name} x{lost}")
+        return changed
+
+    def _objective_delta(self, opened: dict[str, Any]) -> str:
+        start_key = str(opened.get("start_objective") or "")
+        end_key = str(opened.get("objective") or "")
+        start_bits = opened.get("start_bits") if isinstance(opened.get("start_bits"), int) else 0
+        end_bits = opened.get("bits") if isinstance(opened.get("bits"), int) else 0
+        if start_key and end_key and start_key != end_key:
+            return f"{start_key} -> {end_key}"
+        if start_bits != end_bits:
+            return "bits changed"
+        return ""
+
+    def _refresh_open_interaction(self, snapshot: dict[str, Any]) -> None:
+        opened = self._open_interaction
+        if opened is None:
+            return
+        bag = snapshot.get("bag")
+        if isinstance(bag, dict):
+            opened["bag"] = dict(bag)
+        events = snapshot.get("event_bits")
+        if isinstance(events, str):
+            opened["events"] = events
+        objective = snapshot.get("objective_key")
+        if isinstance(objective, str) and objective:
+            opened["objective"] = objective
+        bits = snapshot.get("objective_bits")
+        if isinstance(bits, int):
+            opened["bits"] = bits
+
+    def _complete_open_interaction(self) -> None:
+        opened = self._open_interaction
+        if opened is None:
+            return
+        inventory = self._inventory_delta(opened.get("start_bag") or {}, opened.get("bag") or {})
+        objective = self._objective_delta(opened)
+        events = (opened.get("start_events") or "") != (opened.get("events") or "")
+        empty = not inventory and not objective and not events
+        record = {
+            "target": opened["target"],
+            "target_id": opened.get("target_id") or opened["target"],
+            "map_id": opened.get("map_id"),
+            "map_name": opened.get("map_name") or "",
+            "tx": opened.get("tx"),
+            "ty": opened.get("ty"),
+            "start_turn": opened.get("start_turn") or 0,
+            "end_turn": int(self._turn_counter or 0),
+            "inventory": inventory,
+            "objective": objective,
+            "events": events,
+            "empty": empty,
+        }
+        self._recent_interactions.append(record)
+        self._recent_interactions = self._recent_interactions[-MAX_RECENT_INTERACTIONS:]
+        self._open_interaction = None
+        self._durable_memory_dirty = True
+        self._note_interaction_repeat(record)
+
+    def _note_interaction_repeat(self, record: dict[str, Any]) -> None:
+        ident = str(record.get("target_id") or record.get("target") or "")
+        key = _interaction_key(record.get("map_id"), ident)
+        total = int(self._interaction_totals.get(key, 0)) + 1
+        self._interaction_totals[key] = total
+        if record.get("empty"):
+            streak = int(self._interaction_empty_streaks.get(key, 0)) + 1
+            self._interaction_empty_streaks[key] = streak
+            if streak >= 2:
+                self._interaction_repeat_note = {
+                    "target": record["target"],
+                    "target_id": ident,
+                    "map_id": record.get("map_id"),
+                    "streak": streak,
+                    "total": total,
+                }
+                if streak in INTERACTION_REPEAT_TIERS or streak > 8:
+                    self._emit_safe(
+                        "interaction_repeat",
+                        {
+                            "target": record["target"],
+                            "map_id": record.get("map_id"),
+                            "tx": record.get("tx"),
+                            "ty": record.get("ty"),
+                            "streak": streak,
+                            "total": total,
+                            "tier": max(tier for tier in INTERACTION_REPEAT_TIERS if streak >= tier),
+                        },
+                    )
+            return
+        self._interaction_empty_streaks[key] = 0
+        note = self._interaction_repeat_note
+        note_id = ""
+        if note:
+            note_id = str(note.get("target_id") or note.get("target") or "")
+        if note and note_id == ident and note.get("map_id") == record.get("map_id"):
+            self._interaction_repeat_note = None
+
+    def _update_interaction(
+        self,
+        name: str,
+        args: dict[str, Any],
+        before: dict[str, Any],
+        after: dict[str, Any],
+    ) -> None:
+        if self._open_interaction is not None:
+            self._refresh_open_interaction(after)
+            held = _interaction_held(after)
+            battle = bool(after.get("battle"))
+            map_changed = before.get("map_id") != after.get("map_id")
+            if not held or battle or map_changed:
+                self._complete_open_interaction()
+            return
+        buttons = args.get("buttons") if isinstance(args, dict) else None
+        pressed_a = name == "press" and isinstance(buttons, list) and "A" in buttons
+        if not pressed_a or not _overworld_control(before):
+            return
+        target = _named_in_front(before.get("in_front"))
+        if target is None:
+            return
+        opened = _interaction_held(after) or (
+            bool(after.get("screen_text")) and not bool(before.get("screen_text"))
+        )
+        if not opened:
+            return
+        tx, ty = _in_front_tile(target)
+        target_id = before.get("in_front_id")
+        if not isinstance(target_id, str) or not target_id.strip():
+            target_id = _target_identity(target)
+        bag = before.get("bag") if isinstance(before.get("bag"), dict) else {}
+        self._open_interaction = {
+            "target": target,
+            "target_id": target_id,
+            "map_id": before.get("map_id"),
+            "map_name": before.get("map_name") if isinstance(before.get("map_name"), str) else "",
+            "tx": tx,
+            "ty": ty,
+            "start_turn": int(self._turn_counter or 0),
+            "start_bag": dict(bag),
+            "start_events": before.get("event_bits") if isinstance(before.get("event_bits"), str) else "",
+            "start_objective": (
+                before.get("objective_key") if isinstance(before.get("objective_key"), str) else ""
+            ),
+            "start_bits": before.get("objective_bits") if isinstance(before.get("objective_bits"), int) else 0,
+            "bag": dict(after.get("bag") if isinstance(after.get("bag"), dict) else bag),
+            "events": after.get("event_bits") if isinstance(after.get("event_bits"), str) else "",
+            "objective": (
+                after.get("objective_key") if isinstance(after.get("objective_key"), str) else ""
+            ),
+            "bits": after.get("objective_bits") if isinstance(after.get("objective_bits"), int) else 0,
+        }
+        self._durable_memory_dirty = True
+        if not _interaction_held(after) and not after.get("battle"):
+            self._complete_open_interaction()
+
+    def _format_interaction_record(self, record: dict[str, Any]) -> str:
+        where = record.get("map_name") or f"map {record.get('map_id')}"
+        inventory = record.get("inventory") or []
+        inv = ", ".join(str(item) for item in inventory) if inventory else "none"
+        objective = record.get("objective") or "none"
+        events = "changed" if record.get("events") else "none"
+        return (
+            f"- {record.get('target')} {where} turns {record.get('start_turn')}-"
+            f"{record.get('end_turn')}; inventory: {inv}; objective: {objective}; "
+            f"events: {events}"
+        )
+
+    def _format_interaction_repeat(self) -> str:
+        note = self._interaction_repeat_note
+        if not note:
+            return ""
+        streak = int(note.get("streak") or 0)
+        total = int(note.get("total") or streak)
+        target = note.get("target")
+        line = (
+            f"INTERACTION REPEAT: You have interacted with {target} {total} times; "
+            f"last {streak} produced no inventory/objective/event change."
+        )
+        if streak >= 3:
+            line += " Last outcome: inventory none, objective none, events none."
+        if streak >= 5:
+            line += " This interaction has repeated without a new recorded outcome."
+        if streak >= 8:
+            line += f" Repeated {streak} times with no inventory, objective, or event change."
+        return line
+
+    def _format_interaction_lines(self) -> list[str]:
+        lines: list[str] = []
+        recent = self._recent_interactions[-MAX_SHOWN_INTERACTIONS:]
+        if recent:
+            lines.append("RECENT INTERACTIONS:")
+            lines.extend(self._format_interaction_record(item) for item in recent)
+        repeat = self._format_interaction_repeat()
+        if repeat:
+            lines.append(repeat)
+        return lines
+
+    def _identity_at_tile(self, status: dict[str, Any], tx: int, ty: int) -> str:
+        objects = status.get("objects") if isinstance(status.get("objects"), list) else []
+        bg_objects = (
+            status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
+        )
+        for obj in objects:
+            if obj.get("x") == tx and obj.get("y") == ty:
+                slot = obj.get("slot")
+                if isinstance(slot, int):
+                    return f"slot:{slot}"
+                return f"tile:{tx},{ty}"
+        for obj in bg_objects:
+            if obj.get("x") == tx and obj.get("y") == ty:
+                kind = obj.get("kind") if isinstance(obj.get("kind"), str) else "bg"
+                return f"{kind}:{tx},{ty}"
+        return f"tile:{tx},{ty}"
+
+    def _last_empty_interaction_matches(
+        self, map_id: Any, tx: int, ty: int, target_id: str = ""
+    ) -> bool:
+        for record in reversed(self._recent_interactions):
+            if record.get("map_id") != map_id:
+                continue
+            record_id = record.get("target_id")
+            same_id = bool(target_id) and record_id == target_id
+            same_tile = record.get("tx") == tx and record.get("ty") == ty
+            if same_id or same_tile:
+                return bool(record.get("empty"))
+        return False
 
     def _format_visible_objects(
         self, status: dict[str, Any], x: Any, y: Any
@@ -3498,11 +3987,21 @@ class GymAgent(PokemonAgent):
         if arrived_adjacent:
             result["arrived_adjacent"] = True
             result["facing_target"] = facing_target
-            result["message"] = (
-                "arrived adjacent and facing the target; press A to interact"
-                if facing_target
-                else "arrived adjacent to the target; face it and press A to interact"
+            drop_nudge = self._last_empty_interaction_matches(
+                before_map, tx, ty, self._identity_at_tile(after, tx, ty)
             )
+            if drop_nudge:
+                result["message"] = (
+                    "arrived adjacent and facing the target"
+                    if facing_target
+                    else "arrived adjacent to the target"
+                )
+            else:
+                result["message"] = (
+                    "arrived adjacent and facing the target; press A to interact"
+                    if facing_target
+                    else "arrived adjacent to the target; face it and press A to interact"
+                )
         if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
             if not no_path:
                 # Re-check with the latest learned walls so a blocked approach
@@ -4242,6 +4741,11 @@ class GymAgent(PokemonAgent):
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         start_map = self._status().get("map_id")
         for button in buttons[:6]:
+            before_snap = None
+            try:
+                before_snap = self._perception_snapshot()
+            except Exception:
+                before_snap = None
             try:
                 status_before = self._snapshot_status()
                 before_map = status_before.get("map_id")
@@ -4292,6 +4796,16 @@ class GymAgent(PokemonAgent):
                     )
             finally:
                 self._record_tile_visit()
+                if before_snap is not None:
+                    try:
+                        self._update_interaction(
+                            "press",
+                            {"buttons": [button]},
+                            before_snap,
+                            self._perception_snapshot(),
+                        )
+                    except Exception:
+                        pass
         after = self._status()
         self._record_tile_visit(after)
         x, y = self._position(after)
@@ -5329,6 +5843,74 @@ class GymAgent(PokemonAgent):
             "source": "agent",
         }
 
+    def _objective_key_order(self) -> tuple[str, ...]:
+        milestones = getattr(self._meta, "milestones", None)
+        if milestones is FRLG_MILESTONES:
+            return tuple(str(item.key) for item in milestones)
+        return _OBJECTIVE_KEY_ORDER
+
+    def _completed_objective_keys(self, current_key: str) -> set[str]:
+        order = self._objective_key_order()
+        if current_key not in order:
+            return set()
+        return set(order[: order.index(current_key)])
+
+    def _legacy_note_mentions_completed(self, text: str, completed_keys: set[str]) -> bool:
+        blob = str(text or "")
+        for key in completed_keys:
+            # Bare keys such as "house" or "bill" are ordinary words. Only a
+            # hyphenated key or the full objective title is unambiguous.
+            if "-" in key and re.search(rf"\b{re.escape(key)}\b", blob, re.IGNORECASE):
+                return True
+            step = STEPS.get(key)
+            title = step.title if step is not None else ""
+            if title and title.lower() in blob.lower():
+                return True
+        return False
+
+    def _stamp_or_archive_legacy_notes(
+        self, objective_key: str, completed_keys: set[str]
+    ) -> None:
+        if not objective_key and not completed_keys:
+            return
+        self._sync_records_from_notes()
+        changed = False
+        archived = 0
+        for item in self._note_records:
+            if self._record_is_archived(item):
+                continue
+            stamped = isinstance(item.get("objective"), str) and bool(item.get("objective"))
+            if stamped:
+                if item.get("objective") in completed_keys:
+                    item["archived"] = True
+                    archived += 1
+                    changed = True
+                continue
+            if completed_keys and self._legacy_note_mentions_completed(
+                str(item.get("text") or ""), completed_keys
+            ):
+                item["archived"] = True
+                archived += 1
+                changed = True
+                continue
+            if objective_key:
+                if not isinstance(item.get("turn"), int):
+                    item["turn"] = int(self._memory_turn or 0)
+                item["objective"] = objective_key
+                changed = True
+        if archived:
+            self._emit_safe(
+                "lifecycle",
+                {
+                    "status": "notes_archived",
+                    "count": archived,
+                    "objective": objective_key,
+                    "reason": "legacy",
+                },
+            )
+        if changed:
+            self._durable_memory_dirty = True
+
     def _archive_notes_for_objective(self, old_key: str, new_key: str) -> int:
         self._sync_records_from_notes()
         archived = 0
@@ -5336,7 +5918,7 @@ class GymAgent(PokemonAgent):
             if self._record_is_archived(item):
                 continue
             objective = item.get("objective")
-            if isinstance(objective, str) and objective and objective == old_key:
+            if not objective or objective == old_key:
                 item["archived"] = True
                 archived += 1
         if archived:
@@ -5403,7 +5985,12 @@ class GymAgent(PokemonAgent):
         }
         self._durable_memory_dirty = True
 
-    def _sync_memory_lifecycle(self, objective_key: str) -> None:
+    def _sync_memory_lifecycle(
+        self,
+        objective_key: str,
+        status: dict[str, Any] | None = None,
+        objective: Any = None,
+    ) -> None:
         key = objective_key or self._current_objective_key()
         previous = self._notes_objective_key
         if previous and key and key != previous:
@@ -5413,6 +6000,7 @@ class GymAgent(PokemonAgent):
                 self._expire_steer("objective")
         if key:
             self._notes_objective_key = key
+        self._stamp_or_archive_legacy_notes(key, self._completed_objective_keys(key))
         hint = self._steer_hint
         if hint is None:
             return
@@ -5526,12 +6114,21 @@ class GymAgent(PokemonAgent):
             }
             if before is not None:
                 try:
+                    after = self._perception_snapshot()
                     self._record_last_input(
                         name,
                         args if isinstance(args, dict) else {},
                         before,
-                        self._perception_snapshot(),
+                        after,
                     )
+                    # Press sequences are tracked per button in `_tool_press`.
+                    if name != "press":
+                        self._update_interaction(
+                            name,
+                            args if isinstance(args, dict) else {},
+                            before,
+                            after,
+                        )
                 except Exception:
                     pass
             summary = self._history_action_summary(
@@ -6846,7 +7443,7 @@ class GymAgent(PokemonAgent):
         self._record_tile_visit(status)
         self._tick_objective(status, state.get("pokemon") or {})
         objective_key = self._current_objective_key(status)
-        self._sync_memory_lifecycle(objective_key)
+        self._sync_memory_lifecycle(objective_key, status)
         if steer:
             self._accept_steer(steer, objective_key)
         observation = self._observation_text(status, steer=steer)

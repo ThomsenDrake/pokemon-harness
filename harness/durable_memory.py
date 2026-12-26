@@ -1,7 +1,7 @@
 """Save-keyed Gym Agent memory that survives process restarts.
 
 The live game resumes from the battery save; this file keeps notes, stamped
-note records, an aged human steer hint, walls,
+note records, an aged human steer hint, recent interaction records, walls,
 visited maps, stood-on tiles, failed goto targets, the last interrupted goto,
 the scoped circuit-breaker observation, recent factual events, learned warp
 transitions, the rolling map-transition history, and milestone progress beside
@@ -46,6 +46,11 @@ DURABLE_KEYS = (
     "route_loop",
     "recent_events",
     "wild_battles",
+    "recent_interactions",
+    "open_interaction",
+    "interaction_empty_streaks",
+    "interaction_totals",
+    "interaction_repeat",
     "meta",
     "goal",
 )
@@ -256,6 +261,31 @@ def durable_payload(
         "wild_battles": (
             history.get("wild_battles") if isinstance(history.get("wild_battles"), dict) else {}
         ),
+        "recent_interactions": (
+            history.get("recent_interactions")
+            if isinstance(history.get("recent_interactions"), list)
+            else []
+        ),
+        "open_interaction": (
+            history.get("open_interaction")
+            if isinstance(history.get("open_interaction"), dict)
+            else None
+        ),
+        "interaction_empty_streaks": (
+            history.get("interaction_empty_streaks")
+            if isinstance(history.get("interaction_empty_streaks"), dict)
+            else {}
+        ),
+        "interaction_totals": (
+            history.get("interaction_totals")
+            if isinstance(history.get("interaction_totals"), dict)
+            else {}
+        ),
+        "interaction_repeat": (
+            history.get("interaction_repeat")
+            if isinstance(history.get("interaction_repeat"), dict)
+            else None
+        ),
         "meta": history.get("meta") if isinstance(history.get("meta"), dict) else {},
         "goal": goal or "",
     }
@@ -330,6 +360,31 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         "wild_battles": (
             payload.get("wild_battles") if isinstance(payload.get("wild_battles"), dict) else {}
+        ),
+        "recent_interactions": (
+            payload.get("recent_interactions")
+            if isinstance(payload.get("recent_interactions"), list)
+            else []
+        ),
+        "open_interaction": (
+            payload.get("open_interaction")
+            if isinstance(payload.get("open_interaction"), dict)
+            else None
+        ),
+        "interaction_empty_streaks": (
+            payload.get("interaction_empty_streaks")
+            if isinstance(payload.get("interaction_empty_streaks"), dict)
+            else {}
+        ),
+        "interaction_totals": (
+            payload.get("interaction_totals")
+            if isinstance(payload.get("interaction_totals"), dict)
+            else {}
+        ),
+        "interaction_repeat": (
+            payload.get("interaction_repeat")
+            if isinstance(payload.get("interaction_repeat"), dict)
+            else None
         ),
         "meta": payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
     }
