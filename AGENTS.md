@@ -211,9 +211,12 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   agent, call `take_steering()` at the top of the turn — guidance left undrained accumulates.
 - Gym Agent notes are stamped with creation turn and objective key. When the objective
   changes, notes tied to the old key move to an archived store: still saved, shown only
-  as `ARCHIVED NOTES: N`. Unstamped notes from old saves are stamped with the current
-  objective so they can age, archive on the next objective change, and archive sooner
-  when the note mentions a completed objective key. `[HUMAN]` lines stay archived.
+  as `ARCHIVED NOTES: N`. Unstamped notes from old saves stay `(legacy, age unknown)`
+  and are never given a fabricated turn/objective. A legacy note archives when its text
+  matches a completed objective's key, title, or distinctive title phrases derived from
+  `STEPS` / milestone labels. Notes that PR 53 restamped (`source=legacy` plus a turn
+  and objective, or several non-agent notes sharing one stamp) are reverted to legacy
+  on load, then that archive rule runs. `[HUMAN]` lines stay archived.
   `note` replace/delete indexes address the active list only.
   Note records, the steer hint, the rewindable memory clock, and breaker evidence
   ride in `serialize_history()` and the save-keyed memory file; old files without

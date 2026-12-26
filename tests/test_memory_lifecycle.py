@@ -142,16 +142,18 @@ def test_new_notes_are_stamped_and_archived_when_objective_changes() -> None:
     )
 
 
-def test_legacy_notes_are_stamped_and_kept_for_the_current_objective() -> None:
+def test_legacy_notes_stay_unstamped_and_are_kept_for_the_current_objective() -> None:
     agent = make_agent()
     _pin_objective(agent, "bill")
     agent._memory_turn = 12
     agent._notes = "At Bill's house (4,2); interact with Bill below"
     text = _observe(agent)
     assert "At Bill's house (4,2); interact with Bill below" in text
-    assert "(legacy, age unknown)" not in text
-    assert "(turn 12, obj bill," in text
+    assert "(legacy, age unknown)" in text
+    assert "(turn 12, obj bill," not in text
     assert agent._notes == "At Bill's house (4,2); interact with Bill below"
+    assert all(item.get("source") == "legacy" for item in agent._note_records)
+    assert all(item.get("turn") is None and not item.get("objective") for item in agent._note_records)
 
 
 def test_legacy_notes_archive_when_mentioned_objective_is_complete() -> None:
@@ -160,6 +162,7 @@ def test_legacy_notes_archive_when_mentioned_objective_is_complete() -> None:
     agent._memory_turn = 8
     agent._notes = (
         "Help Bill and obtain the S.S. Ticket\n"
+        "Current objective: help Bill and obtain S.S. Ticket\n"
         "At Bill's house (4,2); interact with Bill below\n"
         "[HUMAN] keep talking to Bill\n"
         "exit is south"
@@ -167,9 +170,11 @@ def test_legacy_notes_archive_when_mentioned_objective_is_complete() -> None:
     text = _observe(agent)
     active = text.split("ARCHIVED NOTES:")[0]
     assert "Help Bill and obtain the S.S. Ticket" not in active
-    assert "interact with Bill below" in active
+    assert "help Bill and obtain S.S. Ticket" not in active
+    assert "interact with Bill below" not in active
     assert "keep talking to Bill" not in text
     assert "exit is south" in active
+    assert "(legacy, age unknown)" in active
     assert "ARCHIVED NOTES:" in text
     archived = [
         item
@@ -191,19 +196,22 @@ def test_legacy_house_note_stays_active_on_route5() -> None:
     text = _observe(agent, _status(16, "Route 5"))
     active = text.split("ARCHIVED NOTES:")[0]
     assert "Follow the path behind the burgled house." in active
-    assert "(turn 20, obj route5," in text
+    assert "(legacy, age unknown)" in text
+    assert "(turn 20, obj route5," not in text
 
 
-def test_legacy_notes_archive_on_objective_change() -> None:
+def test_legacy_notes_stay_legacy_across_objective_change() -> None:
     agent = make_agent()
     _pin_objective(agent, "bill")
     agent._notes = "keep the cottage plan"
-    _observe(agent)
+    first = _observe(agent)
+    assert "(legacy, age unknown)" in first
     agent._sync_memory_lifecycle("house")
     _pin_objective(agent, "house")
     text = _observe(agent)
-    assert "keep the cottage plan" not in text.split("ARCHIVED NOTES:")[0]
-    assert "ARCHIVED NOTES:" in text
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "keep the cottage plan" in active
+    assert "(legacy, age unknown)" in active
 
 
 def test_replace_and_delete_use_active_indexes() -> None:
@@ -300,7 +308,7 @@ def test_old_format_notes_file_loads_and_hides_human_lines(monkeypatch, tmp_path
     assert "[HUMAN] I have already received ticket" in agent._notes
     text = _observe(agent)
     assert "At Bill's house (4,2); interact with Bill below" in text
-    assert "(legacy, age unknown)" not in text
+    assert "(legacy, age unknown)" in text
     assert "Must do exactly. Press A." not in text
     assert "ARCHIVED NOTES: 1 note" in text
 
@@ -392,3 +400,137 @@ def test_multiline_notes_keep_stamps_and_archives() -> None:
     assert "Leave west Use the door" in later
     assert "ARCHIVED NOTES: 1 note" in later
     assert "old bill plan" not in later.split("ARCHIVED NOTES:")[0]
+
+
+def _damaged_pr53_memory() -> dict[str, Any]:
+    stamp = {"turn": 32, "objective": "route5", "archived": False, "source": "legacy"}
+    records = [
+        {
+            **stamp,
+            "text": (
+                "Current objective: help Bill and obtain S.S. Ticket. At Bill's house "
+                "(4,2); interact with Bill below, then use exit (3,7) if done."
+            ),
+        },
+        {**stamp, "text": "Follow the path behind the burgled house."},
+        {**stamp, "text": "Keep a Potion for the next trainer."},
+        {**stamp, "text": "Gate south leads onward."},
+        {**stamp, "text": "Check the bag before the next fight."},
+        {
+            "text": "[HUMAN] I have already received ticket. Must do exactly. Press A.",
+            "turn": 20,
+            "objective": "bill",
+            "archived": True,
+            "source": "human",
+        },
+        {
+            "text": "Route 5 gate is south of Cerulean.",
+            "turn": 40,
+            "objective": "route5",
+            "archived": False,
+            "source": "agent",
+        },
+    ]
+    return {
+        "notes": "\n".join(item["text"] for item in records),
+        "note_records": records,
+        "notes_objective_key": "route5",
+        "memory_turn": 44,
+        "last_completed_objective": "house",
+    }
+
+
+def test_pr53_restamped_legacy_notes_are_repaired_then_archived() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "route5")
+    events: list[tuple[str, dict[str, Any]]] = []
+    with patch.object(
+        agent, "emit", side_effect=lambda kind, payload, **_: events.append((kind, payload))
+    ):
+        agent.restore_history(_damaged_pr53_memory())
+        text = _observe(agent, _status(16, "Route 5"))
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "help Bill and obtain S.S. Ticket" not in active
+    assert "Follow the path behind the burgled house." in active
+    assert "Keep a Potion for the next trainer." in active
+    assert "(legacy, age unknown)" in active
+    assert "(turn 32, obj route5," not in text
+    assert "(turn 40, obj route5," in active
+    assert "Must do exactly. Press A." not in text
+    archived_texts = [
+        item["text"] for item in agent._note_records if item.get("archived") or item.get("source") == "human"
+    ]
+    assert any("S.S. Ticket" in text for text in archived_texts)
+    assert any(item.get("source") == "human" for item in agent._note_records)
+    repaired = [
+        item
+        for item in agent._note_records
+        if item.get("source") == "legacy"
+    ]
+    assert repaired
+    assert all(item.get("turn") is None and not item.get("objective") for item in repaired)
+    agent_note = next(
+        item for item in agent._note_records if item["text"] == "Route 5 gate is south of Cerulean."
+    )
+    assert agent_note["source"] == "agent"
+    assert agent_note["turn"] == 40
+    assert agent_note["objective"] == "route5"
+    assert any(payload.get("status") == "notes_legacy_repaired" for _kind, payload in events)
+    assert any(
+        payload.get("status") == "notes_archived" and payload.get("reason") == "legacy"
+        for _kind, payload in events
+    )
+
+    snapshot = agent.serialize_history()
+    again = make_agent()
+    _pin_objective(again, "route5")
+    again.restore_history(snapshot)
+    later = _observe(again, _status(16, "Route 5"))
+    assert "help Bill and obtain S.S. Ticket" not in later.split("ARCHIVED NOTES:")[0]
+    assert "Follow the path behind the burgled house." in later
+    assert [
+        item["text"] for item in again._note_records
+    ] == [item["text"] for item in agent._note_records]
+
+
+def test_damaged_memory_file_shaped_like_live_load(monkeypatch, tmp_path: Path) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    payload = {
+        "version": 1,
+        "player_name": "BLUE",
+        "player_id": 42,
+        "play_time": "3:10",
+        "play_minutes": 190,
+        "rom": "pokeblue",
+        **_damaged_pr53_memory(),
+        "walls": {},
+        "world": {},
+        "meta": {"reached": ["get-starter"]},
+        "goal": "Reach Route 5",
+    }
+    atomic_write_json(path, payload)
+    state = {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {"x": 4, "y": 5},
+        "status": {
+            **_status(16, "Route 5"),
+            "player_name": "BLUE",
+            "player_id": 42,
+            "play_time": "3:10",
+        },
+    }
+    agent = make_agent()
+    _pin_objective(agent, "route5")
+    agent._prepare_durable_memory()
+    with patch.object(agent, "state", return_value=state), patch.object(
+        agent, "emit"
+    ), patch.object(agent, "save_state", return_value={}):
+        agent._maybe_restore_durable_memory(state)
+    text = _observe(agent, state["status"])
+    active = text.split("ARCHIVED NOTES:")[0]
+    assert "S.S. Ticket" not in active
+    assert "(turn 32, obj route5," not in text
+    assert "(legacy, age unknown)" in active
+    assert "Follow the path behind the burgled house." in active
+    assert any(item.get("source") == "human" and item.get("archived") for item in agent._note_records)

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from env.symbols import parse_sym_file, read_pokemon_labels
-from harness.durable_memory import history_from_payload
+from harness.durable_memory import durable_payload, history_from_payload, identity_from_status
 from harness.examples.gym_agent import (
     AUTO_SAVE_HINT,
     BIT_STANDING_ON_DOOR,
@@ -1564,6 +1566,117 @@ def test_failed_save_retries_later_instead_of_dropping_the_event(monkeypatch) ->
     assert game.fingerprint == "after-save"
     assert game.phase == "overworld"
     assert agent._pending_event_save is False
+
+
+def test_successful_ingame_save_persists_unix_time(monkeypatch, tmp_path) -> None:
+    path = tmp_path / "pokeblue.sav.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(tmp_path / "pokeblue.sav"))
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    agent._durable_memory_applied = True
+    game = FakeIngameSaveGame(start_cursor=3)
+    before = 1_700_000_000.0
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent, "_status", side_effect=lambda: game.state()["status"]), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=10_000.0), \
+         patch("harness.examples.gym_agent.time.time", return_value=before):
+        agent._ingame_save_clock = 0.0
+        assert agent._autoplay_ingame_save() is True
+    assert agent._last_ingame_save_unix == before
+    history = agent.serialize_history()
+    assert history["last_ingame_save_unix"] == before
+    saved = durable_payload(
+        history,
+        identity=identity_from_status(
+            {"player_name": "BLUE", "player_id": 42, "play_time": "3:10"},
+            "pokeblue.gb",
+        ),
+        goal="Reach Route 5",
+    )
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    assert json.loads(path.read_text(encoding="utf-8"))["last_ingame_save_unix"] == before
+    restored = make_agent()
+    restored.restore_history(history_from_payload(saved))
+    assert restored._last_ingame_save_unix == before
+
+
+def test_ingame_save_after_restart_uses_persisted_time(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+    now = 1_700_003_000.0
+    agent.restore_history({"last_ingame_save_unix": now - 2700.0, "notes": ""})
+    events: list[dict] = []
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit", side_effect=lambda kind, payload, **_: events.append(payload)), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent, "_status", side_effect=lambda: game.state()["status"]), \
+         patch.object(agent, "_commit_durable_memory"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=50.0), \
+         patch("harness.examples.gym_agent.time.time", return_value=now):
+        assert agent._ingame_save_clock is None
+        assert agent._autoplay_ingame_save() is True
+    assert any(
+        payload.get("status") == "ingame_save"
+        and payload.get("result") == "scheduled"
+        and payload.get("reason") == "overdue"
+        and payload.get("source") == "memory"
+        for payload in events
+    )
+
+
+def test_ingame_save_after_restart_waits_out_remaining_interval(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_SAV_PATH", "/tmp/pokeblue.sav")
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+    now = 1_700_000_600.0
+    agent.restore_history({"last_ingame_save_unix": now - 600.0, "notes": ""})
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "emit"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=50.0), \
+         patch("harness.examples.gym_agent.time.time", return_value=now):
+        assert agent._autoplay_ingame_save() is False
+    assert game.presses == []
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence"), \
+         patch.object(agent, "emit"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=50.0 + 1199.0), \
+         patch("harness.examples.gym_agent.time.time", return_value=now + 1199.0):
+        assert agent._autoplay_ingame_save() is False
+    assert game.presses == []
+
+
+def test_ingame_save_uses_sav_mtime_when_memory_has_no_timestamp(monkeypatch, tmp_path) -> None:
+    sav = tmp_path / "pokeblue.sav"
+    sav.write_bytes(b"save")
+    old = 1_700_000_000.0
+    os.utime(sav, (old, old))
+    monkeypatch.setenv("POKEMON_SAV_PATH", str(sav))
+    monkeypatch.setenv("POKEMON_INGAME_SAVE_INTERVAL_SEC", "1800")
+    agent = make_agent()
+    game = FakeIngameSaveGame(start_cursor=3)
+    with patch.object(agent, "state", side_effect=game.state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence), \
+         patch.object(agent, "emit"), \
+         patch.object(agent, "should_stop", return_value=False), \
+         patch.object(agent, "_commit_durable_memory"), \
+         patch("harness.examples.gym_agent.time.monotonic", return_value=50.0), \
+         patch("harness.examples.gym_agent.time.time", return_value=old + 2000.0):
+        assert agent._last_ingame_save_unix is None
+        assert agent._autoplay_ingame_save() is True
 
 
 def test_move_tool_does_not_run_ingame_save(monkeypatch) -> None:
