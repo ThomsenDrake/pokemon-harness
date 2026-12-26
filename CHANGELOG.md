@@ -2,6 +2,9 @@
 
 ## 2026-12-26
 
+### Fixed
+- `harness/examples/gym_agent.py` — `_migrate_object_walls` now builds `_collision_constraints` once per call and looks up ledge hops through the same helper `_move_destination` uses, instead of rebuilding the 40x36 collision grid for every learned wall. Observation text and migrated walls/blockers stay the same; Cerulean-sized maps no longer spend tens of seconds in that rebuild during `_pathing_walls`.
+
 ### Added
 - `env/text_gen1.py`, `env/runtime.py`, `harness/eval/local_env.py`, `harness/examples/gym_agent.py` — Gen 1 observations now include compact RAM facts the model was missing in dialogue loops: `CONTROL: OVERWORLD|DIALOGUE|MENU|BATTLE` from `wFontLoaded`/`hWY`/battle/menu bytes, `FACING` plus the labeled tile or object in front, and `ON-SCREEN TEXT` decoded from `wTileMap` through the pret charmap while a text box is open. After each game action the next observation adds `LAST INPUT:` with the call and the measured effect (position/map change, dialogue opened/advanced/closed, text/menu/battle change, facing, or nothing changed). The same fields are logged on the `observation` event in `harness.jsonl`. Fire Red snapshots without those labels omit the new lines. Battle-strategy prompt text is unchanged.
 - `tests/test_text_gen1.py` — charmap decode of a fixture text box, closed-box skip, control classification (overworld/dialogue/YES-NO/START/shop/battle/unlabeled), leftover START bytes after close and during later dialogue, `$54` scenery vs drawn `POKé` letters, facing and in-front labels, observation rendering, LAST INPUT transitions including shop cursor and battle HP/PP, and replay metrics that treat `CONTROL: MENU` as not dialogue.

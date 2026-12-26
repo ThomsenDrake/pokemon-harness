@@ -381,3 +381,118 @@ def test_object_blockers_round_trip_in_history() -> None:
     restored = make_agent()
     restored.restore_history(payload)
     assert restored._object_blockers == {61: [{"x": 12, "y": 6, "slot": 1}]}
+
+
+def _legacy_migrate_object_walls(
+    agent, status: dict[str, Any], map_id: int, objects: list[dict[str, Any]]
+) -> None:
+    """Pre-change migrate: rebuild collision once per learned wall."""
+    walls = agent._walls.get(map_id)
+    if not walls:
+        return
+    occupied = {
+        (int(obj["x"]), int(obj["y"])): obj
+        for obj in objects
+    }
+    changed = False
+    for entry in list(walls):
+        try:
+            ex, ey, direction = entry.split(",")
+            x, y = int(ex), int(ey)
+            _terrain, hops, _bounds = agent._collision_constraints(status)
+            land = hops.get((x, y, direction))
+            dest = land if land is not None else agent._step_destination(x, y, direction)
+        except ValueError:
+            continue
+        occupant = occupied.get(dest) if dest is not None else None
+        if occupant is None or dest is None:
+            continue
+        walls.discard(entry)
+        agent._record_object_blocker(map_id, dest[0], dest[1], occupant)
+        changed = True
+    if changed:
+        if not walls:
+            agent._walls.pop(map_id, None)
+        agent._durable_memory_dirty = True
+
+
+def _ledge_migrate_fixture() -> tuple[Any, dict[str, Any], set[str]]:
+    blocked = {(x, y) for x in range(8) for y in range(8) if x in (0, 7) or y in (0, 7)}
+    game = SpriteGrid(
+        8,
+        8,
+        start=(2, 2),
+        blocked=blocked,
+        ledges={(2, 3): "DOWN", (3, 3): "DOWN", (4, 3): "DOWN"},
+        objects=[
+            {"x": 3, "y": 4, "stationary": True, "slot": 1},
+            {"x": 5, "y": 2, "stationary": True, "slot": 2},
+        ],
+    )
+    walls = {
+        "3,2,DOWN",  # hop takeoff; landing holds slot 1
+        "4,2,RIGHT",  # step onto slot 2
+        "1,1,UP",  # terrain, no object
+        "3,4,UP",  # step onto the ledge tile, not a hop
+        "6,2,LEFT",
+        "not-a-wall",
+    }
+    return game, game.state()["status"], walls
+
+
+def test_migrate_object_walls_matches_legacy_path_with_ledges() -> None:
+    game, status, walls = _ledge_migrate_fixture()
+    objects = status["objects"]
+
+    old = make_agent()
+    new = make_agent()
+    old._walls[_MAP_ID] = set(walls)
+    new._walls[_MAP_ID] = set(walls)
+    _legacy_migrate_object_walls(old, status, _MAP_ID, objects)
+    new._migrate_object_walls(status, _MAP_ID, objects)
+
+    assert new._walls.get(_MAP_ID, set()) == old._walls.get(_MAP_ID, set())
+    assert new._object_blockers == old._object_blockers
+    assert new._durable_memory_dirty == old._durable_memory_dirty
+    assert "3,2,DOWN" not in new._walls.get(_MAP_ID, set())
+    assert "4,2,RIGHT" not in new._walls.get(_MAP_ID, set())
+    assert "1,1,UP" in new._walls.get(_MAP_ID, set())
+    assert _blocker_tiles(new, _MAP_ID) == {(3, 4), (5, 2)}
+
+    old_obs = make_agent()
+    new_obs = make_agent()
+    old_obs._walls[_MAP_ID] = set(walls)
+    new_obs._walls[_MAP_ID] = set(walls)
+    with patch.object(old_obs, "state", side_effect=game.state), patch.object(
+        old_obs,
+        "_migrate_object_walls",
+        side_effect=lambda st, map_id, objs: _legacy_migrate_object_walls(
+            old_obs, st, map_id, objs
+        ),
+    ):
+        old_text = old_obs._observation_text(status)
+    with patch.object(new_obs, "state", side_effect=game.state):
+        new_text = new_obs._observation_text(status)
+    assert new_text == old_text
+    assert new_obs._walls.get(_MAP_ID, set()) == old_obs._walls.get(_MAP_ID, set())
+    assert new_obs._object_blockers == old_obs._object_blockers
+
+
+def test_migrate_object_walls_builds_collision_constraints_once() -> None:
+    _game, status, walls = _ledge_migrate_fixture()
+    agent = make_agent()
+    agent._walls[_MAP_ID] = set(walls)
+    calls = {"n": 0}
+    original = agent._collision_constraints
+
+    def counted(payload: dict[str, Any]):
+        calls["n"] += 1
+        return original(payload)
+
+    with patch.object(agent, "_collision_constraints", side_effect=counted):
+        agent._migrate_object_walls(status, _MAP_ID, status["objects"])
+    assert calls["n"] == 1
+    assert len(walls) > 1
+    hops = agent._collision_constraints(status)[1]
+    assert agent._move_destination(status, 3, 2, "DOWN") == (3, 4)
+    assert agent._destination_from_hops(hops, 3, 2, "DOWN") == (3, 4)
