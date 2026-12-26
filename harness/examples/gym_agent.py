@@ -30,7 +30,13 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from env.nav_graph import door_for_tile, format_label, query_reachability
+from env.nav_graph import (
+    describe_outside_warp,
+    door_for_tile,
+    format_label,
+    format_outside_warp,
+    query_reachability,
+)
 from env.pokered_names import MOVE_NAMES
 from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction, sprite_label
 from env.text_gen1 import (
@@ -2338,7 +2344,7 @@ class GymAgent(PokemonAgent):
             bg_objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
         for obj in bg_objects[:MAX_VISIBLE_OBJECTS]:
             kind = obj.get("kind")
-            if kind not in {"sign", "PC/computer", "bookshelf", "interactable"}:
+            if kind not in {"sign", "PC/computer", "bookshelf", "interactable", "exit"}:
                 kind = "interactable"
             line = f"- {kind} at ({obj['x']},{obj['y']})"
             direction = adjacent_direction(x, y, int(obj["x"]), int(obj["y"]))
@@ -4467,9 +4473,33 @@ class GymAgent(PokemonAgent):
                         )
         parts: list[str] = []
         suppress_untaken = self._objective_targets_current_map(status)
+        map_id = status.get("map_id")
+        geography = status.get("geography")
+        entry = self._outside_entry(map_id)
         for exit_tile in exits[:10]:
-            item = f"({exit_tile['x']},{exit_tile['y']}) -> {exit_tile['to']}"
+            dest = exit_tile["to"]
             ex, ey = exit_tile.get("x"), exit_tile.get("y")
+            described = None
+            learned = (
+                self._warps.get(f"{map_id},{ex},{ey}")
+                if isinstance(map_id, int) and isinstance(ex, int) and isinstance(ey, int)
+                else None
+            )
+            # Used warps keep the recorded landing. Unused LAST_MAP exits take
+            # the ROM destination so a back door is not just "outside".
+            if (
+                dest == "outside"
+                and not learned
+                and isinstance(geography, dict)
+                and isinstance(map_id, int)
+                and isinstance(ex, int)
+                and isinstance(ey, int)
+            ):
+                described = describe_outside_warp(
+                    geography, map_id=map_id, x=ex, y=ey, entry=entry
+                )
+                dest = format_outside_warp(described)
+            item = f"({exit_tile['x']},{exit_tile['y']}) -> {dest}"
             if isinstance(ex, int) and isinstance(ey, int):
                 if nav is not None and (ex, ey) in (nav.get("exits") or {}):
                     item += format_label(nav["exits"][(ex, ey)])
@@ -4481,10 +4511,25 @@ class GymAgent(PokemonAgent):
                     )
                 item += self._failed_goto_tag(status, x, y, ex, ey)
                 item += self._warp_memory_tag(
-                    status.get("map_id"), ex, ey, suppress_untaken=suppress_untaken
+                    map_id, ex, ey, suppress_untaken=suppress_untaken
                 )
+                from_there = (described or {}).get("from_there") if described else ""
+                if from_there:
+                    item += f"; from there: {from_there}"
             parts.append(item)
         return parts
+
+    def _outside_entry(self, map_id: Any) -> tuple[int, int, int] | None:
+        if not isinstance(map_id, int):
+            return None
+        for item in reversed(self._map_transitions):
+            if item.get("to_map") != map_id:
+                continue
+            from_map, from_x, from_y = item.get("from_map"), item.get("from_x"), item.get("from_y")
+            if isinstance(from_map, int) and isinstance(from_x, int) and isinstance(from_y, int):
+                return from_map, from_x, from_y
+            return None
+        return None
 
     def _connection_edge_tiles(
         self,

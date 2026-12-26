@@ -216,12 +216,12 @@ def test_one_way_warp_does_not_open_the_return_pocket() -> None:
     text_a = _observe(agent, from_a, 1, 1)
     exits_a = _line(text_a, "EXITS on this map:")
     assert "(1,1) -> Drop House reachable" in exits_a
-    assert "(5,1) -> outside reachable via (1,1) -> Drop House -> exit (5,1)" in exits_a
+    assert "(5,1) -> outside (unknown) reachable via (1,1) -> Drop House -> exit (5,1)" in exits_a
 
     from_b = dict(from_a)
     text_b = _observe(make_agent(), from_b, 5, 1)
     exits_b = _line(text_b, "EXITS on this map:")
-    assert "(5,1) -> outside reachable" in exits_b
+    assert "(5,1) -> outside (unknown) reachable" in exits_b
     assert "(1,1) -> Drop House not reachable from here" in exits_b
 
 
@@ -472,3 +472,287 @@ def test_replay_client_attaches_cached_rom_geography(tmp_path) -> None:
         {"map_id": 0, "x": 5, "y": 5}
     ]
     assert client._cached_geography() is geography
+
+
+def _split_town_geography() -> dict[str, Any]:
+    # Front landing (1,1) walks the west pocket. Back landing (5,1) walks the
+    # east pocket, which is the only side that reaches the east connection.
+    return _fixture_geography(
+        {
+            3: {
+                "name": "Split Town",
+                "width": 7,
+                "height": 3,
+                "warps": [
+                    {"x": 1, "y": 1, "landings": [{"map_id": 62, "x": 1, "y": 1}]},
+                    {"x": 5, "y": 1, "landings": [{"map_id": 62, "x": 5, "y": 1}]},
+                ],
+                "connections": {
+                    "west": {
+                        "dest": 15,
+                        "edges": [{"x": 0, "y": 1, "land_x": 6, "land_y": 1}],
+                    },
+                    "east": {
+                        "dest": 20,
+                        "edges": [{"x": 6, "y": 1, "land_x": 0, "land_y": 1}],
+                    },
+                    "south": {
+                        "dest": 16,
+                        "edges": [{"x": 5, "y": 2, "land_x": 5, "land_y": 0}],
+                    },
+                },
+                "links": {
+                    "0": [0, 2],
+                    "1": [1, 3, 4],
+                    "2": [0, 2],
+                    "3": [1, 3, 4],
+                    "4": [1, 3, 4],
+                },
+            },
+            15: {"name": "Route 4", "width": 7, "height": 3, "warps": [], "links": {}},
+            16: {"name": "Route 5", "width": 7, "height": 3, "warps": [], "links": {}},
+            20: {"name": "Route 9", "width": 7, "height": 3, "warps": [], "links": {}},
+            62: {
+                "name": "Two Door House",
+                "width": 7,
+                "height": 3,
+                "warps": [
+                    {"x": 1, "y": 1, "landings": [{"map_id": 3, "x": 1, "y": 1}]},
+                    {"x": 5, "y": 1, "landings": [{"map_id": 3, "x": 5, "y": 1}]},
+                ],
+                "links": {"0": [0, 1], "1": [0, 1]},
+            },
+        }
+    )
+
+
+def _interior_status(
+    geography: dict[str, Any],
+    *,
+    map_id: int,
+    map_name: str,
+    exits: list[dict[str, Any]],
+    width: int = 7,
+    height: int = 3,
+) -> dict[str, Any]:
+    return {
+        "game_started": True,
+        "battle": None,
+        "map_id": map_id,
+        "map_name": map_name,
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "exits": exits,
+        "connections": {},
+        "collision": {
+            "width": width,
+            "height": height,
+            "impassable": [],
+            "hops": [],
+            "pair_edges": [],
+        },
+        "geography": geography,
+    }
+
+
+def test_unused_back_exit_names_the_other_outdoor_component() -> None:
+    geography = _split_town_geography()
+    status = _interior_status(
+        geography,
+        map_id=62,
+        map_name="Two Door House",
+        exits=[
+            {"x": 1, "y": 1, "to": "outside"},
+            {"x": 5, "y": 1, "to": "outside"},
+        ],
+    )
+    agent = make_agent()
+    agent._warps["62,1,1"] = {
+        "map_id": 3,
+        "x": 1,
+        "y": 2,
+        "name": "Split Town",
+    }
+    agent._map_transitions = [
+        {
+            "from_map": 3,
+            "from_x": 1,
+            "from_y": 1,
+            "to_map": 62,
+            "to_x": 1,
+            "to_y": 1,
+        }
+    ]
+    text = _observe(agent, status, 1, 1)
+    exits = _line(text, "EXITS on this map:")
+    assert "(1,1) -> outside reachable used, leads to Split Town (1,2)" in exits
+    assert (
+        "(5,1) -> Split Town (5,1) reachable not taken yet; "
+        "from there: south -> Route 5, east -> Route 9"
+    ) in exits
+
+
+def test_ambiguous_last_map_does_not_pick_a_landing() -> None:
+    geography = _fixture_geography(
+        {
+            33: {
+                "name": "Route 22",
+                "width": 5,
+                "height": 5,
+                "warps": [{"x": 2, "y": 1, "landings": [{"map_id": 193, "x": 2, "y": 3}]}],
+                "links": {"0": [0]},
+            },
+            34: {
+                "name": "Route 23",
+                "width": 5,
+                "height": 5,
+                "warps": [{"x": 2, "y": 3, "landings": [{"map_id": 193, "x": 2, "y": 1}]}],
+                "links": {"0": [0]},
+            },
+            193: {
+                "name": "Route 22 Gate",
+                "width": 5,
+                "height": 5,
+                "warps": [
+                    {
+                        "x": 2,
+                        "y": 3,
+                        "landings": [
+                            {"map_id": 33, "x": 2, "y": 1},
+                            {"map_id": 34, "x": 2, "y": 3},
+                        ],
+                    }
+                ],
+                "links": {"0": [0]},
+            },
+        }
+    )
+    status = _interior_status(
+        geography,
+        map_id=193,
+        map_name="Route 22 Gate",
+        exits=[{"x": 2, "y": 3, "to": "outside"}],
+        width=5,
+        height=5,
+    )
+    unknown = _observe(make_agent(), status, 2, 2)
+    assert "(2,3) -> outside (ambiguous) reachable not taken yet" in unknown
+
+    entered = make_agent()
+    entered._map_transitions = [
+        {
+            "from_map": 33,
+            "from_x": 2,
+            "from_y": 1,
+            "to_map": 193,
+            "to_x": 2,
+            "to_y": 3,
+        }
+    ]
+    resolved = _observe(entered, status, 2, 2)
+    assert "(2,3) -> Route 22 (2,1) reachable not taken yet" in resolved
+    assert "ambiguous" not in resolved
+
+
+def test_unknown_last_map_says_so() -> None:
+    geography = _fixture_geography(
+        {
+            69: {
+                "name": "Copy House",
+                "width": 5,
+                "height": 5,
+                "warps": [{"x": 2, "y": 3, "landings": []}],
+                "links": {"0": [0]},
+            }
+        }
+    )
+    status = _interior_status(
+        geography,
+        map_id=69,
+        map_name="Copy House",
+        exits=[{"x": 2, "y": 3, "to": "outside"}],
+        width=5,
+        height=5,
+    )
+    text = _observe(make_agent(), status, 2, 2)
+    assert "(2,3) -> outside (unknown) reachable not taken yet" in text
+
+
+@pytest.mark.skipif(not ROM_PATH.exists() or not SYM_PATH.exists(), reason="roms/pokered.gbc is built locally")
+def test_cerulean_trashed_house_back_exit_names_route_5() -> None:
+    status, _geography = _rom_status(62)
+    agent = make_agent()
+    agent._warps["62,2,7"] = {
+        "map_id": 3,
+        "x": 27,
+        "y": 12,
+        "name": "Cerulean City",
+    }
+    agent._map_transitions = [
+        {
+            "from_map": 3,
+            "from_x": 27,
+            "from_y": 11,
+            "to_map": 62,
+            "to_x": 2,
+            "to_y": 7,
+        }
+    ]
+    text = _observe(agent, status, 2, 6)
+    exits = _line(text, "EXITS on this map:")
+    assert "(2,7) -> outside reachable used, leads to Cerulean City (27,12)" in exits
+    assert "(3,7) -> Cerulean City (27,11) reachable not taken yet" in exits
+    assert (
+        "(3,0) -> Cerulean City (27,9) reachable not taken yet; "
+        "from there: south -> Route 5, east -> Route 9"
+    ) in exits
+
+
+@pytest.mark.skipif(not ROM_PATH.exists() or not SYM_PATH.exists(), reason="roms/pokered.gbc is built locally")
+def test_cerulean_badge_house_back_exit_names_its_landing() -> None:
+    status, _geography = _rom_status(230)
+    agent = make_agent()
+    agent._warps["230,2,7"] = {
+        "map_id": 3,
+        "x": 9,
+        "y": 12,
+        "name": "Cerulean City",
+    }
+    agent._map_transitions = [
+        {
+            "from_map": 3,
+            "from_x": 9,
+            "from_y": 11,
+            "to_map": 230,
+            "to_x": 2,
+            "to_y": 7,
+        }
+    ]
+    text = _observe(agent, status, 2, 6)
+    exits = _line(text, "EXITS on this map:")
+    assert "(2,7) -> outside reachable used, leads to Cerulean City (9,12)" in exits
+    assert "(3,7) -> Cerulean City (9,11) reachable not taken yet" in exits
+    assert "(2,0) -> Cerulean City (9,9) reachable not taken yet" in exits
+
+
+@pytest.mark.skipif(not ROM_PATH.exists() or not SYM_PATH.exists(), reason="roms/pokered.gbc is built locally")
+def test_route_22_gate_last_map_is_ambiguous_without_the_entry() -> None:
+    status, _geography = _rom_status(193)
+    text = _observe(make_agent(), status, 4, 4)
+    exits = _line(text, "EXITS on this map:")
+    assert "(4,7) -> outside (ambiguous)" in exits
+    entered = make_agent()
+    entered._map_transitions = [
+        {
+            "from_map": 33,
+            "from_x": 8,
+            "from_y": 5,
+            "to_map": 193,
+            "to_x": 4,
+            "to_y": 7,
+        }
+    ]
+    resolved = _line(_observe(entered, status, 4, 4), "EXITS on this map:")
+    assert "(4,7) -> Route 22 (8,5)" in resolved
+    assert "(5,0) -> Route 23 (8,139)" in resolved
