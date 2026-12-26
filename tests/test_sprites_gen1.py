@@ -11,6 +11,7 @@ from env.sprites_gen1 import (
     SPRITE_MAP_COORD_OFFSET,
     SPRITE_SLOT_SIZE,
     read_map_objects,
+    sprite_label,
 )
 from env.symbols import SymbolMap
 from tests.test_gym_agent import make_agent
@@ -63,6 +64,24 @@ def _read(memory: dict[int, int], labels: dict[str, int] | None = None) -> list[
     return read_map_objects(symbols, lambda address: memory.get(address, 0))
 
 
+def _object(
+    x: int,
+    y: int,
+    *,
+    slot: int = 1,
+    picture_id: int = 1,
+    stationary: bool = True,
+) -> dict[str, Any]:
+    return {
+        "x": x,
+        "y": y,
+        "stationary": stationary,
+        "slot": slot,
+        "sprite_id": picture_id,
+        "sprite_name": sprite_label(picture_id),
+    }
+
+
 def test_empty_slots_are_skipped() -> None:
     memory = _memory()
     _place(memory, 1, x=12, y=6)
@@ -73,7 +92,7 @@ def test_empty_slots_are_skipped() -> None:
     memory[0xD4E1] = 2
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
+    assert objects == [_object(12, 6)]
 
 
 def test_map_coordinates_subtract_sprite_offset() -> None:
@@ -86,7 +105,7 @@ def test_map_coordinates_subtract_sprite_offset() -> None:
     memory[0xD4E1] = 1
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
+    assert objects == [_object(12, 6, picture_id=0x3D)]
 
 
 def test_stationary_and_moving_from_movement_byte() -> None:
@@ -110,7 +129,7 @@ def test_hidden_missable_objects_are_skipped() -> None:
     memory[0xD5A6 + (9 >> 3)] = 1 << (9 & 7)
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
+    assert objects == [_object(12, 6)]
 
 
 def test_legacy_missable_labels_hide_removed_objects() -> None:
@@ -144,7 +163,7 @@ def test_off_map_objects_are_skipped() -> None:
     memory[0xD4E1] = 3
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
+    assert objects == [_object(12, 6)]
 
 
 def test_uncapped_read_returns_every_on_map_object() -> None:
@@ -189,13 +208,54 @@ def test_player_slot_is_not_listed() -> None:
     _place(memory, 1, x=12, y=6)
 
     objects = _read(memory)
-    assert objects == [{"x": 12, "y": 6, "stationary": True, "slot": 1}]
+    assert objects == [_object(12, 6)]
 
 
-def test_observation_lists_visible_objects_without_identities() -> None:
+def test_read_map_objects_includes_picture_id_and_label() -> None:
     memory = _memory()
-    _place(memory, 1, x=12, y=6, movement=MOVEMENT_STAY)
-    _place(memory, 2, x=13, y=6, movement=MOVEMENT_STAY)
+    _place(memory, 1, x=4, y=4, picture_id=0x0C)  # SPRITE_SUPER_NERD
+    _place(memory, 2, x=5, y=4, picture_id=0x29)  # SPRITE_NURSE
+    _place(memory, 3, x=6, y=4, picture_id=0x3D)  # SPRITE_POKE_BALL
+    _place(memory, 4, x=7, y=4, picture_id=0x3F)  # SPRITE_BOULDER
+    memory[0xD4E1] = 4
+
+    objects = {(obj["x"], obj["y"]): obj for obj in _read(memory)}
+    assert objects[(4, 4)]["sprite_id"] == 0x0C
+    assert objects[(4, 4)]["sprite_name"] == "super nerd"
+    assert objects[(5, 4)]["sprite_name"] == "nurse"
+    assert objects[(6, 4)]["sprite_name"] == "item ball"
+    assert objects[(7, 4)]["sprite_name"] == "boulder"
+
+
+def test_sprite_label_matches_pokered_constants() -> None:
+    assert sprite_label(0x01) == "Red"
+    assert sprite_label(0x02) == "Blue"
+    assert sprite_label(0x03) == "Oak"
+    assert sprite_label(0x0A) == "man"
+    assert sprite_label(0x0C) == "super nerd"
+    assert sprite_label(0x26) == "clerk"
+    assert sprite_label(0x29) == "nurse"
+    assert sprite_label(0x3D) == "item ball"
+    assert sprite_label(0x3F) == "boulder"
+    assert sprite_label(0x05) == "monster"
+
+
+def test_unknown_sprite_ids_fall_back() -> None:
+    assert sprite_label(0x1F) == "person"  # unused walking sprite
+    assert sprite_label(0x00) == "person"
+    assert sprite_label(0x44) == "object"  # unused still sprite
+    assert sprite_label(0x99) == "object"
+    memory = _memory()
+    _place(memory, 1, x=12, y=6, picture_id=0x99)
+    objects = _read(memory)
+    assert objects[0]["sprite_id"] == 0x99
+    assert objects[0]["sprite_name"] == "object"
+
+
+def test_observation_lists_visible_objects_with_sprite_labels() -> None:
+    memory = _memory()
+    _place(memory, 1, x=12, y=6, picture_id=0x0C, movement=MOVEMENT_STAY)
+    _place(memory, 2, x=13, y=6, picture_id=0x29, movement=MOVEMENT_STAY)
     objects = _read(memory)
 
     agent = make_agent()
@@ -211,11 +271,10 @@ def test_observation_lists_visible_objects_without_identities() -> None:
         text = agent._observation_text(status)
 
     assert "VISIBLE OBJECTS:" in text
-    assert "- object at (13,6), stationary, adjacent UP" in text
-    assert "- object at (12,6), stationary" in text
-    lowered = text.lower()
-    for banned in ("fossil", "item ball", "trainer", "npc", "boulder"):
-        assert banned not in lowered.split("visible objects:", 1)[1].split("campaign:", 1)[0]
+    assert "- nurse at (13,6), stationary, adjacent UP" in text
+    assert "- super nerd at (12,6), stationary" in text
+    visible = text.lower().split("visible objects:", 1)[1].split("campaign:", 1)[0]
+    assert "bill" not in visible
 
 
 def test_observation_omits_section_when_no_objects() -> None:
@@ -249,6 +308,21 @@ def test_observation_marks_moving_and_other_adjacency() -> None:
     assert "- object at (11,10), stationary, adjacent RIGHT" in text
 
 
+def test_observation_uses_sprite_id_when_name_missing() -> None:
+    agent = make_agent()
+    status = {
+        "map_id": 1,
+        "map_name": "Viridian City",
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "objects": [{"x": 10, "y": 9, "stationary": True, "sprite_id": 0x3D}],
+    }
+    with patch.object(agent, "state", return_value={"pokemon": {"x": 10, "y": 10}}):
+        text = agent._observation_text(status)
+    assert "- item ball at (10,9), stationary, adjacent UP" in text
+
+
 def test_read_game_status_includes_map_objects() -> None:
     memory = _memory()
     memory[0xD35E] = 38
@@ -264,4 +338,4 @@ def test_read_game_status_includes_map_objects() -> None:
     }
     status = read_game_status(SymbolMap(labels=labels), lambda address: memory.get(address, 0))
     assert status["game_started"] is True
-    assert status["objects"] == [{"x": 4, "y": 5, "stationary": True, "slot": 1}]
+    assert status["objects"] == [_object(4, 5)]

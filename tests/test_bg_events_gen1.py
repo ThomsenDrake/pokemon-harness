@@ -298,12 +298,12 @@ def test_observation_keeps_sprites_and_bg_interactables() -> None:
         "party": [],
         "badges": [],
         "money": 0,
-        "objects": [{"x": 3, "y": 5, "stationary": True}],
+        "objects": [{"x": 3, "y": 5, "stationary": True, "sprite_name": "nurse"}],
         "bg_objects": [{"x": 13, "y": 3, "kind": "PC/computer"}],
     }
     with patch.object(agent, "state", return_value={"pokemon": {"x": 13, "y": 4}}):
         text = agent._observation_text(status)
-    assert "- object at (3,5), stationary" in text
+    assert "- nurse at (3,5), stationary" in text
     assert "- PC/computer at (13,3), adjacent UP" in text
 
 
