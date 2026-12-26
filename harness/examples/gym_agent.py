@@ -86,6 +86,17 @@ BUDGET_USD = _gym_budget_usd()
 def _stop_after_badge_enabled() -> bool:
     raw = os.environ.get("POKEMON_STOP_AFTER_BADGE", "").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def _steer_max_turns() -> int:
+    raw = os.environ.get("POKEMON_STEER_MAX_TURNS", "").strip()
+    if not raw:
+        return DEFAULT_STEER_MAX_TURNS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_STEER_MAX_TURNS
+    return value if value > 0 else DEFAULT_STEER_MAX_TURNS
 # A Gen 1 step takes ~16 frames AFTER the input registers, and pressing a
 # direction you are not facing spends ~8 frames just turning. Read position
 # only after the step animation has fully committed.
@@ -93,6 +104,9 @@ MOVE_SETTLE_FRAMES = 24
 # Turn in place without the 16-frame walk hold, which can hop a ledge after the turn.
 TURN_FRAMES = 8
 MAX_NOTES_CHARS = 1200
+DEFAULT_STEER_MAX_TURNS = 20
+MAX_RECENT_ACTIONS = 20
+HUMAN_NOTE_PREFIX = "[HUMAN]"
 MAX_WALLS_PER_MAP = 200
 MAX_UNEXPLORED_EDGES = 8
 MAX_FAILED_GOTOS = 32
@@ -271,7 +285,8 @@ INGAME_SAVE_REQUIRED_LABELS = (
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
 Red/Blue or Pokemon Fire Red; trust the LOCATION, EXITS, CONNECTIONS, battle state, \
-and CURRENT OBJECTIVE (or GOAL) in each observation. Prefer it over outdated NOTES.
+and CURRENT OBJECTIVE (or GOAL) in each observation. Prefer it over outdated NOTES. \
+NOTES show the turn and objective they were written for; archived notes are omitted.
 
 How the world works:
 - The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
@@ -290,6 +305,8 @@ to it, move INTO it to face it, then call take_starter() — it handles the "Do 
 X?" and nickname prompts for you. Do not mash A through that dialogue.
 - If a HUMAN STEER line is present, a person is actively watching: do exactly what it \
 says THIS turn, even if it differs from the GOAL.
+- A HUMAN HINT is earlier steering with its age. Weigh it against the current \
+objective; it expires when the objective changes or after a bounded number of turns.
 - In battle, use battle_move(slot). Pick the strongest damaging move (Bubble/Water Gun \
 vs Rock; Tackle/Scratch otherwise). Status moves like Tail Whip/Growl are usually a \
 waste. After "X fainted!" keep pressing A through the messages.
@@ -384,7 +401,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note",
-            "description": "Save a short note to your persistent scratchpad (shown every turn, survives checkpoints). Use for discoveries, plans, and reminders. Notes are yours; replace or delete ones that are wrong or outdated.",
+            "description": "Save a short note to your persistent scratchpad (shown every turn, survives checkpoints). Use for discoveries, plans, and reminders. Notes are stamped with the current turn and objective. Notes are yours; replace or delete ones that are wrong or outdated. Indexes refer to the active NOTES list.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -817,6 +834,15 @@ class GymAgent(PokemonAgent):
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._notes: str = ""
+        # Structured note records (text, turn, objective, archived). `_notes` stays
+        # the joined text blob so old memory files keep loading.
+        self._note_records: list[dict[str, Any]] = []
+        self._notes_objective_key: str = ""
+        self._last_completed_objective: str = ""
+        # Active human steer/hint. Not copied into NOTES.
+        self._steer_hint: dict[str, Any] | None = None
+        self._recent_actions: list[str] = []
+        self._breaker_evidence: str = ""
         # walls[map_id] = set of "x,y,DIR" strings that failed to move.
         self._walls: dict[int, set[str]] = {}
         # object_blockers[map_id] = tiles occupied by a live sprite when a step
@@ -918,9 +944,15 @@ class GymAgent(PokemonAgent):
 
     def serialize_history(self) -> dict[str, Any]:
         with self._lock:
+            self._sync_records_from_notes()
             return {
                 "history": sanitize_chat_messages(list(self._history)),
                 "notes": self._notes,
+                "note_records": [dict(item) for item in self._note_records],
+                "notes_objective_key": self._notes_objective_key,
+                "last_completed_objective": self._last_completed_objective,
+                "steer_hint": dict(self._steer_hint) if self._steer_hint else None,
+                "breaker_evidence": self._breaker_evidence,
                 "walls": {str(k): sorted(v) for k, v in self._walls.items()},
                 "object_blockers": self._encode_object_blockers(self._object_blockers),
                 "world": {str(k): v for k, v in self._world.items()},
@@ -946,6 +978,20 @@ class GymAgent(PokemonAgent):
             if isinstance(history, list):
                 self._history = sanitize_chat_messages(list(history))
             self._notes = str(data.get("notes") or "")
+            self._note_records = self._parse_note_records(
+                data.get("note_records"), self._notes
+            )
+            self._sync_records_from_notes()
+            key = data.get("notes_objective_key")
+            self._notes_objective_key = key if isinstance(key, str) else ""
+            completed = data.get("last_completed_objective")
+            self._last_completed_objective = (
+                completed if isinstance(completed, str) else ""
+            )
+            self._steer_hint = self._parse_steer_hint(data.get("steer_hint"))
+            evidence = data.get("breaker_evidence")
+            self._breaker_evidence = evidence if isinstance(evidence, str) else ""
+            self._recent_actions = []
             walls = data.get("walls")
             if isinstance(walls, dict):
                 self._walls = {
@@ -1110,6 +1156,12 @@ class GymAgent(PokemonAgent):
     def _clear_durable_fields(self) -> None:
         with self._lock:
             self._notes = ""
+            self._note_records = []
+            self._notes_objective_key = ""
+            self._last_completed_objective = ""
+            self._steer_hint = None
+            self._recent_actions = []
+            self._breaker_evidence = ""
             self._walls = {}
             self._object_blockers = {}
             self._world = {}
@@ -1347,11 +1399,16 @@ class GymAgent(PokemonAgent):
         lines = [
             f"LOCATION: {status.get('map_name') or f'map {map_id}'} (map {map_id}), position ({x},{y})",
         ]
-        if steer:
-            lines.append(
-                "!! HUMAN STEER (a person is watching — follow this instruction NOW, "
-                "above the GOAL): " + " | ".join(steer)
-            )
+        current_objective = self._meta.objective(status, set(self._world))
+        objective_key = (
+            current_objective.key
+            if current_objective is not None
+            else self._current_objective_key()
+        )
+        self._sync_memory_lifecycle(objective_key)
+        steer_line = self._format_steer_observation(steer)
+        if steer_line:
+            lines.append(steer_line)
         party = status.get("party") or []
         if party:
             for mon in party:
@@ -1436,6 +1493,8 @@ class GymAgent(PokemonAgent):
         breaker_line = self._format_circuit_breaker(status, x, y)
         if breaker_line:
             lines.append(breaker_line)
+            if self._breaker_evidence:
+                lines.append(self._breaker_evidence)
         route_loop_line = self._format_route_loop(status, x, y)
         if route_loop_line:
             lines.append(route_loop_line)
@@ -1446,7 +1505,7 @@ class GymAgent(PokemonAgent):
         notes_block = self._format_notes()
         if notes_block:
             lines.append(notes_block)
-        objective = self._meta.objective(status, set(self._world))
+        objective = current_objective
         guidance = self._meta.guidance
         if objective is None:
             goal = "Beat the Champion" if guidance.error else self._meta.goal(status)
@@ -4883,18 +4942,279 @@ class GymAgent(PokemonAgent):
             "outcome": outcome,
         }
 
+    def _current_objective_key(self) -> str:
+        key = str(getattr(self._meta.guidance, "key", "") or "")
+        if key:
+            return key
+        last = self._meta.guidance.last_objective
+        last_key = getattr(last, "key", None) if last is not None else None
+        if isinstance(last_key, str) and last_key:
+            return last_key
+        return "goal"
+
+    def _parse_note_records(self, raw: Any, blob: str) -> list[dict[str, Any]]:
+        parsed: list[dict[str, Any]] = []
+        if isinstance(raw, list):
+            for item in raw:
+                record = self._parse_one_note_record(item)
+                if record is not None:
+                    parsed.append(record)
+        if parsed:
+            return parsed
+        return self._records_from_notes_blob(blob)
+
+    def _parse_one_note_record(self, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            return None
+        turn = raw.get("turn")
+        objective = raw.get("objective")
+        source = raw.get("source")
+        if source not in {"agent", "human", "legacy"}:
+            if text.startswith(HUMAN_NOTE_PREFIX):
+                source = "human"
+            elif isinstance(turn, int):
+                source = "agent"
+            else:
+                source = "legacy"
+        archived = bool(raw.get("archived")) or source == "human"
+        return {
+            "text": text,
+            "turn": turn if isinstance(turn, int) and turn >= 0 else None,
+            "objective": objective if isinstance(objective, str) and objective else None,
+            "archived": archived,
+            "source": source,
+        }
+
+    def _records_from_notes_blob(self, blob: str) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for line in str(blob or "").splitlines():
+            text = line.strip()
+            if not text or text.startswith(CIRCUIT_BREAKER_PREFIX):
+                continue
+            human = text.startswith(HUMAN_NOTE_PREFIX)
+            records.append(
+                {
+                    "text": text,
+                    "turn": None,
+                    "objective": None,
+                    "archived": human,
+                    "source": "human" if human else "legacy",
+                }
+            )
+        return records
+
+    def _record_texts(self) -> list[str]:
+        return [str(item.get("text") or "") for item in self._note_records]
+
+    def _sync_records_from_notes(self) -> None:
+        blob_lines = [
+            line.strip()
+            for line in str(self._notes or "").splitlines()
+            if line.strip() and not line.strip().startswith(CIRCUIT_BREAKER_PREFIX)
+        ]
+        if blob_lines == self._record_texts():
+            return
+        self._note_records = self._records_from_notes_blob(self._notes)
+
+    def _commit_note_records(self) -> None:
+        self._notes = "\n".join(self._record_texts()).strip()
+
+    def _realign_records_to_blob(self, previous: list[dict[str, Any]]) -> None:
+        lines = [
+            line.strip()
+            for line in str(self._notes or "").splitlines()
+            if line.strip()
+        ]
+        unused = list(previous)
+        aligned: list[dict[str, Any]] = []
+        for line in lines:
+            match_at = next(
+                (i for i, item in enumerate(unused) if item.get("text") == line),
+                None,
+            )
+            if match_at is None:
+                aligned.append(
+                    {
+                        "text": line,
+                        "turn": None,
+                        "objective": None,
+                        "archived": line.startswith(HUMAN_NOTE_PREFIX),
+                        "source": (
+                            "human" if line.startswith(HUMAN_NOTE_PREFIX) else "legacy"
+                        ),
+                    }
+                )
+                continue
+            aligned.append(unused.pop(match_at))
+        self._note_records = aligned
+
+    def _active_note_records(self) -> list[dict[str, Any]]:
+        self._sync_records_from_notes()
+        return [
+            item
+            for item in self._note_records
+            if not item.get("archived") and item.get("source") != "human"
+        ]
+
+    def _archived_note_count(self) -> int:
+        self._sync_records_from_notes()
+        return sum(
+            1
+            for item in self._note_records
+            if item.get("archived") or item.get("source") == "human"
+        )
+
+    def _note_age_label(self, record: dict[str, Any]) -> str:
+        turn = record.get("turn")
+        objective = record.get("objective")
+        if not isinstance(turn, int) or not objective:
+            return "(legacy, age unknown)"
+        age = max(0, int(self._turn_counter or 0) - turn)
+        unit = "turn" if age == 1 else "turns"
+        return f"(turn {turn}, obj {objective}, {age} {unit} ago)"
+
     def _note_entries(self) -> list[str]:
-        return [line for line in str(self._notes or "").splitlines() if line.strip()]
+        return [str(item.get("text") or "") for item in self._active_note_records()]
 
     def _format_notes(self) -> str:
-        entries = self._note_entries()
-        if not entries:
+        active = self._active_note_records()
+        archived = self._archived_note_count()
+        if not active and not archived:
             return ""
-        numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(entries, start=1))
-        return "NOTES:\n" + numbered
+        lines: list[str] = []
+        if active:
+            numbered = "\n".join(
+                f"{i}. {self._note_age_label(item)} {item['text']}"
+                for i, item in enumerate(active, start=1)
+            )
+            lines.append("NOTES:\n" + numbered)
+        if archived:
+            noun = "note" if archived == 1 else "notes"
+            lines.append(f"ARCHIVED NOTES: {archived} {noun}")
+        return "\n".join(lines)
 
-    def _joined_notes(self, entries: list[str]) -> str:
-        return "\n".join(entries).strip()
+    def _new_note_record(self, text: str) -> dict[str, Any]:
+        return {
+            "text": text,
+            "turn": int(self._turn_counter or 0),
+            "objective": self._notes_objective_key or self._current_objective_key(),
+            "archived": False,
+            "source": "agent",
+        }
+
+    def _archive_notes_for_objective(self, old_key: str, new_key: str) -> int:
+        self._sync_records_from_notes()
+        archived = 0
+        for item in self._note_records:
+            if item.get("archived") or item.get("source") == "human":
+                continue
+            objective = item.get("objective")
+            if isinstance(objective, str) and objective and objective == old_key:
+                item["archived"] = True
+                archived += 1
+        if archived:
+            self._durable_memory_dirty = True
+            self._emit_safe(
+                "lifecycle",
+                {
+                    "status": "notes_archived",
+                    "count": archived,
+                    "objective": old_key,
+                    "next_objective": new_key,
+                },
+            )
+        return archived
+
+    def _parse_steer_hint(self, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            return None
+        turn = raw.get("turn")
+        objective = raw.get("objective")
+        return {
+            "text": text,
+            "turn": turn if isinstance(turn, int) and turn >= 0 else 0,
+            "objective": objective if isinstance(objective, str) else "",
+        }
+
+    def _steer_age(self, hint: dict[str, Any]) -> int:
+        created = hint.get("turn")
+        if not isinstance(created, int):
+            created = 0
+        return max(0, int(self._turn_counter or 0) - created)
+
+    def _expire_steer(self, reason: str) -> None:
+        hint = self._steer_hint
+        if hint is None:
+            return
+        self._emit_safe(
+            "lifecycle",
+            {
+                "status": "steer_expired",
+                "reason": reason,
+                "age": self._steer_age(hint),
+                "text": str(hint.get("text") or "")[:160],
+            },
+        )
+        self._steer_hint = None
+        self._durable_memory_dirty = True
+
+    def _accept_steer(self, messages: list[str], objective_key: str) -> None:
+        text = " | ".join(item.strip() for item in messages if str(item).strip())
+        if not text:
+            return
+        if self._steer_hint is not None:
+            self._expire_steer("replaced")
+        self._steer_hint = {
+            "text": text,
+            "turn": int(self._turn_counter or 0),
+            "objective": objective_key,
+        }
+        self._durable_memory_dirty = True
+
+    def _sync_memory_lifecycle(self, objective_key: str) -> None:
+        key = objective_key or self._current_objective_key()
+        previous = self._notes_objective_key
+        if previous and key and key != previous:
+            self._last_completed_objective = previous
+            self._archive_notes_for_objective(previous, key)
+            if self._steer_hint is not None:
+                self._expire_steer("objective")
+        if key:
+            self._notes_objective_key = key
+        hint = self._steer_hint
+        if hint is None:
+            return
+        hint_key = str(hint.get("objective") or "")
+        if hint_key and key and hint_key != key:
+            self._expire_steer("objective")
+            return
+        if self._steer_age(hint) >= _steer_max_turns():
+            self._expire_steer("turns")
+
+    def _format_steer_observation(self, steer: list[str] | None) -> str:
+        if steer:
+            return (
+                "!! HUMAN STEER (a person is watching — follow this instruction NOW, "
+                "above the GOAL): " + " | ".join(steer)
+            )
+        hint = self._steer_hint
+        if hint is None:
+            return ""
+        text = str(hint.get("text") or "")
+        age = self._steer_age(hint)
+        if age <= 0:
+            return (
+                "!! HUMAN STEER (a person is watching — follow this instruction NOW, "
+                "above the GOAL): " + text
+            )
+        unit = "turn" if age == 1 else "turns"
+        return f"HUMAN HINT ({age} {unit} ago, human steer): {text}"
 
     def _note_index(self, raw: Any, count: int) -> tuple[int | None, dict[str, Any] | None]:
         if raw is None:
@@ -4919,34 +5239,49 @@ class GymAgent(PokemonAgent):
             op = "add"
         text = str(args.get("text") or "")
         with self._lock:
+            self._sync_records_from_notes()
             if op == "add":
-                combined = (self._notes + "\n" + text).strip() if self._notes else text
+                previous = [dict(item) for item in self._note_records]
+                if text.strip():
+                    self._note_records.append(self._new_note_record(text.strip()))
+                combined = (
+                    (self._notes + "\n" + text).strip() if self._notes else text
+                )
                 # Keep the newest content when over budget.
                 self._notes = combined[-MAX_NOTES_CHARS:]
+                self._realign_records_to_blob(previous + (
+                    [self._note_records[-1]] if text.strip() else []
+                ))
                 self._durable_memory_dirty = True
                 return {"saved": True}
             if op not in {"replace", "delete"}:
                 return {"error": f"unknown note op: {op}"}
-            entries = self._note_entries()
-            index, error = self._note_index(args.get("index"), len(entries))
+            active = self._active_note_records()
+            index, error = self._note_index(args.get("index"), len(active))
             if error is not None or index is None:
                 return error or {"error": "note index is required"}
+            target = active[index - 1]
+            record_at = next(
+                i for i, item in enumerate(self._note_records) if item is target
+            )
             if op == "replace":
                 if not text.strip():
                     return {"error": "replace requires text"}
-                entries[index - 1] = text
-                joined = self._joined_notes(entries)
+                updated = [dict(item) for item in self._note_records]
+                updated[record_at] = self._new_note_record(text.strip())
+                joined = "\n".join(item["text"] for item in updated).strip()
                 if len(joined) > MAX_NOTES_CHARS:
                     return {
                         "error": (
                             f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
                         )
                     }
-                self._notes = joined
+                self._note_records = updated
+                self._commit_note_records()
                 self._durable_memory_dirty = True
                 return {"replaced": index}
-            del entries[index - 1]
-            self._notes = self._joined_notes(entries)
+            del self._note_records[record_at]
+            self._commit_note_records()
             self._durable_memory_dirty = True
             return {"deleted": index}
 
@@ -4959,6 +5294,12 @@ class GymAgent(PokemonAgent):
                 "args": dict(args) if isinstance(args, dict) else {},
                 "result": result,
             }
+            summary = self._history_action_summary(
+                [{"tool": name, "args": args if isinstance(args, dict) else {}, "result": result}]
+            )
+            if summary:
+                self._recent_actions.append(summary)
+                self._recent_actions = self._recent_actions[-MAX_RECENT_ACTIONS:]
         self._sync_breaker_after_action(result)
         return result
 
@@ -5736,6 +6077,12 @@ class GymAgent(PokemonAgent):
         if not found:
             return
         self._notes = "\n".join(kept).strip()
+        self._note_records = [
+            item
+            for item in self._note_records
+            if not str(item.get("text") or "").startswith(CIRCUIT_BREAKER_PREFIX)
+        ]
+        self._sync_records_from_notes()
         self._durable_memory_dirty = True
         if self._circuit_breaker_note is not None:
             return
@@ -5746,9 +6093,10 @@ class GymAgent(PokemonAgent):
                 return
 
     def _clear_circuit_breaker(self) -> None:
-        if self._circuit_breaker_note is None:
+        if self._circuit_breaker_note is None and not self._breaker_evidence:
             return
         self._circuit_breaker_note = None
+        self._breaker_evidence = ""
         self._durable_memory_dirty = True
 
     def _breaker_map_matches(
@@ -5877,7 +6225,7 @@ class GymAgent(PokemonAgent):
 
     def _circuit_breaker(self, status: dict[str, Any]) -> bool:
         """When the agent has looped for a long stretch, wipe parroting history
-        and record a scoped factual observation of what stalled and where."""
+        and keep a scoped factual observation plus a deterministic evidence summary."""
         if self._loop_streak < 10:
             return False
         if status.get("battle") or self._loop_count_paused(status):
@@ -5916,16 +6264,62 @@ class GymAgent(PokemonAgent):
         }
         if not (isinstance(x, int) and isinstance(y, int)):
             record = None
+        evidence = self._breaker_evidence_summary(status)
         with self._lock:
             self._history = [self._history[0]] if self._history else []
             self._migrate_legacy_breaker_notes()
             # Keep every unrelated note. The breaker observation is separate
             # from the scratchpad so note() cannot truncate or revive it.
             self._circuit_breaker_note = record
+            self._breaker_evidence = evidence
             self._durable_memory_dirty = True
         self._loop_streak = 0
         self.emit("lifecycle", {"status": "circuit_breaker", "position": position})
         return True
+
+    def _breaker_evidence_summary(self, status: dict[str, Any]) -> str:
+        current = self._current_objective_key()
+        completed = self._last_completed_objective or (
+            self._meta.state.reached[-1] if self._meta.state.reached else "none"
+        )
+        counts: dict[str, int] = {}
+        for action in self._recent_actions:
+            counts[action] = counts.get(action, 0) + 1
+        if counts:
+            ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            pattern = "; ".join(f"{name} x{count}" for name, count in ranked[:4])
+        else:
+            action, _, _ = self._last_breaker_action()
+            pattern = f"{action} x{max(int(self._loop_streak), 1)}"
+        coords = [
+            (px, py)
+            for _map, px, py in self._recent_positions
+            if isinstance(px, int) and isinstance(py, int)
+        ]
+        if coords:
+            unique = len(set(coords))
+            xs = [item[0] for item in coords]
+            ys = [item[1] for item in coords]
+            spread = (
+                f"{unique} tiles, x {min(xs)}-{max(xs)}, y {min(ys)}-{max(ys)}"
+            )
+        else:
+            spread = "unknown"
+        archived = self._archived_note_count()
+        archived_bit = (
+            f"stale notes archived: {archived}"
+            if archived
+            else "stale notes archived: none"
+        )
+        map_name = status.get("map_name") or status.get("map_id") or "unknown"
+        return (
+            "BREAKER EVIDENCE: "
+            f"current objective: {current}; "
+            f"last completed objective: {completed}; "
+            f"repeated actions: {pattern}; "
+            f"position spread: {spread} on {map_name}; "
+            f"{archived_bit}"
+        )
 
     def _recover_lab_softlock(self) -> bool:
         """Escape Oak's-lab rival-cutscene softlocks via clean post-starter states.
@@ -6200,20 +6594,20 @@ class GymAgent(PokemonAgent):
         # past attack/HP animations the agent needs to read.
         if not self._status().get("battle"):
             self.sequence([{"type": "wait", "frames": 12}])
-        # Human-in-the-loop: fold any guidance typed in the UI into this turn's
-        # observation and persist it to notes so it carries across a few turns.
+        # Human-in-the-loop: show a POSTed steer on this decision, then keep it
+        # as an aged hint until the objective changes or the turn budget expires.
         steer = self.take_steering()
         if steer:
             self.emit("steering", {"message": " | ".join(steer)})
-            with self._lock:
-                joined = " ".join(steer)
-                self._notes = ((self._notes + "\n[HUMAN] " + joined).strip())[-MAX_NOTES_CHARS:]
-                self._durable_memory_dirty = True
         state = self.state()
         status = state.get("status") or {}
         self._update_world(status)
         self._record_tile_visit(status)
         self._tick_objective(status, state.get("pokemon") or {})
+        objective_key = self._current_objective_key()
+        self._sync_memory_lifecycle(objective_key)
+        if steer:
+            self._accept_steer(steer, objective_key)
         observation = self._observation_text(status, steer=steer)
         if self._circuit_breaker(status):
             # Context was wiped — rebuild the observation with the fresh notes.

@@ -1,0 +1,244 @@
+"""Steer lifetime, note stamps/archives, and breaker evidence summaries."""
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+from harness.durable_memory import atomic_write_json, load_memory_file
+from harness.examples.gym_agent import DEFAULT_STEER_MAX_TURNS
+from tests.test_circuit_breaker import _fire, _observe as _breaker_observe
+from tests.test_goto_collision import GridGame
+from tests.test_gym_agent import make_agent
+
+
+def _status(map_id: int = 88, map_name: str = "Bills House") -> dict[str, Any]:
+    return {
+        "map_id": map_id,
+        "map_name": map_name,
+        "party": [],
+        "badges": [],
+        "money": 0,
+        "game_started": True,
+    }
+
+
+def _pin_objective(agent, key: str) -> None:
+    objective = SimpleNamespace(key=key, render=lambda tier: f"CURRENT OBJECTIVE: {key}")
+    agent._meta.objective = lambda status, visited: objective  # type: ignore[method-assign]
+    agent._meta.guidance.key = key
+    agent._notes_objective_key = agent._notes_objective_key or key
+
+
+def _observe(agent, status: dict[str, Any] | None = None, steer: list[str] | None = None) -> str:
+    payload = status or _status()
+    state = {"pokemon": {"x": 4, "y": 5}, "status": payload}
+    with patch.object(agent, "state", return_value=state):
+        return agent._observation_text(payload, steer=steer)
+
+
+def test_steer_is_prominent_then_aged_hint_and_not_copied_into_notes() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._turn_counter = 10
+    agent._accept_steer(["press A to talk to Bill"], "bill")
+    first = _observe(agent)
+    assert "HUMAN STEER" in first
+    assert "press A to talk to Bill" in first
+    assert "[HUMAN]" not in agent._notes
+
+    agent._turn_counter = 13
+    later = _observe(agent)
+    assert "HUMAN HINT (3 turns ago, human steer): press A to talk to Bill" in later
+    assert "HUMAN STEER" not in later
+    assert "[HUMAN]" not in (agent._notes or "")
+
+
+def test_steer_expires_after_configured_turns(monkeypatch) -> None:
+    monkeypatch.setenv("POKEMON_STEER_MAX_TURNS", "4")
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._turn_counter = 20
+    agent._accept_steer(["go south"], "bill")
+    agent._turn_counter = 23
+    still = _observe(agent)
+    assert "HUMAN HINT (3 turns ago, human steer): go south" in still
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    agent._turn_counter = 24
+    with patch.object(
+        agent, "emit", side_effect=lambda kind, payload, **_: events.append((kind, payload))
+    ):
+        expired = _observe(agent)
+    assert "go south" not in expired
+    assert agent._steer_hint is None
+    assert any(
+        kind == "lifecycle" and payload.get("status") == "steer_expired" and payload.get("reason") == "turns"
+        for kind, payload in events
+    )
+
+
+def test_steer_expires_when_objective_changes() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._turn_counter = 8
+    agent._accept_steer(["keep talking to Bill"], "bill")
+    events: list[tuple[str, dict[str, Any]]] = []
+    with patch.object(
+        agent, "emit", side_effect=lambda kind, payload, **_: events.append((kind, payload))
+    ):
+        agent._sync_memory_lifecycle("cerulean-robbery")
+    assert agent._steer_hint is None
+    assert any(
+        payload.get("status") == "steer_expired" and payload.get("reason") == "objective"
+        for _kind, payload in events
+    )
+    text = _observe(agent)
+    assert "keep talking to Bill" not in text
+
+
+def test_default_steer_lifetime_is_twenty_turns() -> None:
+    assert DEFAULT_STEER_MAX_TURNS == 20
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._turn_counter = 1
+    agent._accept_steer(["wait here"], "bill")
+    agent._turn_counter = 20
+    text = _observe(agent)
+    assert "HUMAN HINT (19 turns ago, human steer): wait here" in text
+    agent._turn_counter = 21
+    gone = _observe(agent)
+    assert "wait here" not in gone
+
+
+def test_new_notes_are_stamped_and_archived_when_objective_changes() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._turn_counter = 945
+    agent._execute_tool("note", {"text": "interact with Bill below"})
+    text = _observe(agent, _status())
+    assert "(turn 945, obj bill," in text
+    assert "interact with Bill below" in text
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    with patch.object(
+        agent, "emit", side_effect=lambda kind, payload, **_: events.append((kind, payload))
+    ):
+        agent._sync_memory_lifecycle("cerulean-robbery")
+    _pin_objective(agent, "cerulean-robbery")
+    archived = _observe(agent, _status())
+    assert "interact with Bill below" not in archived.split("ARCHIVED NOTES:")[0]
+    assert "ARCHIVED NOTES: 1 note" in archived
+    assert "interact with Bill below" in agent._notes
+    assert any(
+        payload.get("status") == "notes_archived" and payload.get("count") == 1
+        for _kind, payload in events
+    )
+
+
+def test_legacy_notes_render_with_unknown_age_and_are_kept() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._notes = "At Bill's house (4,2); interact with Bill below"
+    text = _observe(agent)
+    assert "1. (legacy, age unknown) At Bill's house (4,2); interact with Bill below" in text
+    assert agent._notes == "At Bill's house (4,2); interact with Bill below"
+
+
+def test_replace_and_delete_use_active_indexes() -> None:
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._notes = "keep the parcel plan\n[HUMAN] stale steer\nold spectator hint"
+    replaced = agent._execute_tool(
+        "note",
+        {"op": "replace", "index": 2, "text": "current goal is the next gym"},
+    )
+    assert replaced == {"replaced": 2}
+    assert "keep the parcel plan" in agent._notes
+    assert "[HUMAN] stale steer" in agent._notes
+    assert "current goal is the next gym" in agent._notes
+    assert "old spectator hint" not in agent._notes
+
+    deleted = agent._execute_tool("note", {"op": "delete", "index": 1})
+    assert deleted == {"deleted": 1}
+    text = _observe(agent)
+    assert "1. " in text and "current goal is the next gym" in text
+    assert "keep the parcel plan" not in text.split("ARCHIVED NOTES:")[0]
+    assert "[HUMAN] stale steer" in agent._notes
+
+
+def test_breaker_evidence_summary_is_deterministic() -> None:
+    agent = make_agent()
+    agent._notes_objective_key = "cerulean-robbery"
+    agent._last_completed_objective = "bill"
+    agent._recent_actions = [
+        'press({"buttons":["A"]}) -> Bills House (4,5)',
+        'press({"buttons":["A"]}) -> Bills House (4,5)',
+        'goto({"x":3,"y":7}) -> interrupted(dialogue)',
+    ]
+    game = GridGame(8, 8, start=(4, 5))
+    overworld = game.state()
+    overworld["status"] = {**overworld["status"], "map_id": 88, "map_name": "Bills House"}
+    agent._recent_positions = [(88, 4, 5), (88, 4, 4), (88, 4, 5)]
+    _fire(agent, overworld)
+    text = _breaker_observe(agent, overworld)
+    assert "BREAKER EVIDENCE:" in text
+    assert "current objective:" in text
+    assert "last completed objective: bill" in text
+    assert 'press({"buttons":["A"]}) -> Bills House (4,5) x2' in text
+    assert "position spread:" in text
+    assert "stale notes archived:" in text
+    assert agent._history == [] or agent._history == [agent._history[0]]
+
+
+def test_old_format_notes_file_loads_and_hides_human_lines(monkeypatch, tmp_path: Path) -> None:
+    path = tmp_path / "old.memory.json"
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_PATH", str(path))
+    atomic_write_json(
+        path,
+        {
+            "version": 1,
+            "player_name": "BLUE",
+            "player_id": 42,
+            "play_time": "3:10",
+            "play_minutes": 190,
+            "rom": "pokeblue",
+            "notes": (
+                "At Bill's house (4,2); interact with Bill below\n"
+                "[HUMAN] I have already received ticket. Must do exactly. Press A."
+            ),
+            "walls": {},
+            "world": {},
+            "meta": {"reached": ["get-starter"]},
+            "goal": "Help Bill",
+        },
+    )
+    loaded = load_memory_file(path)
+    assert loaded is not None
+    assert "note_records" not in loaded
+
+    state = {
+        "rom": {"filename": "pokeblue.gb"},
+        "pokemon": {"x": 4, "y": 5},
+        "status": {
+            **_status(),
+            "player_name": "BLUE",
+            "player_id": 42,
+            "play_time": "3:10",
+        },
+    }
+    agent = make_agent()
+    _pin_objective(agent, "bill")
+    agent._prepare_durable_memory()
+    with patch.object(agent, "state", return_value=state), patch.object(
+        agent, "emit"
+    ), patch.object(agent, "save_state", return_value={}):
+        agent._maybe_restore_durable_memory(state)
+
+    assert "At Bill's house (4,2); interact with Bill below" in agent._notes
+    assert "[HUMAN] I have already received ticket" in agent._notes
+    text = _observe(agent)
+    assert "(legacy, age unknown) At Bill's house (4,2); interact with Bill below" in text
+    assert "Must do exactly. Press A." not in text
+    assert "ARCHIVED NOTES: 1 note" in text

@@ -126,7 +126,7 @@ def test_memory_round_trips_across_simulated_restart(monkeypatch, tmp_path: Path
     with patch.object(restarted, "state", return_value=state):
         text = restarted._observation_text(state["status"])
     assert "NOTES:" in text
-    assert "1. Viridian Mart" in text
+    assert "Viridian Mart" in text
     assert "VISITED MAPS" in text and "Viridian Mart" in text
 
 

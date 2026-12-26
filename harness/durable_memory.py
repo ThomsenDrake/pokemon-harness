@@ -1,6 +1,7 @@
 """Save-keyed Gym Agent memory that survives process restarts.
 
-The live game resumes from the battery save; this file keeps notes, walls,
+The live game resumes from the battery save; this file keeps notes, stamped
+note records, an aged human steer hint, walls,
 visited maps, stood-on tiles, failed goto targets, the last interrupted goto,
 the scoped circuit-breaker observation, recent factual events, learned warp
 transitions, the rolling map-transition history, and milestone progress beside
@@ -27,6 +28,11 @@ DURABLE_KEYS = (
     "play_minutes",
     "rom",
     "notes",
+    "note_records",
+    "notes_objective_key",
+    "last_completed_objective",
+    "steer_hint",
+    "breaker_evidence",
     "walls",
     "object_blockers",
     "world",
@@ -184,6 +190,31 @@ def durable_payload(
         "play_minutes": identity.get("play_minutes"),
         "rom": identity.get("rom"),
         "notes": str(history.get("notes") or ""),
+        "note_records": (
+            history.get("note_records")
+            if isinstance(history.get("note_records"), list)
+            else []
+        ),
+        "notes_objective_key": (
+            history.get("notes_objective_key")
+            if isinstance(history.get("notes_objective_key"), str)
+            else ""
+        ),
+        "last_completed_objective": (
+            history.get("last_completed_objective")
+            if isinstance(history.get("last_completed_objective"), str)
+            else ""
+        ),
+        "steer_hint": (
+            history.get("steer_hint")
+            if isinstance(history.get("steer_hint"), dict)
+            else None
+        ),
+        "breaker_evidence": (
+            history.get("breaker_evidence")
+            if isinstance(history.get("breaker_evidence"), str)
+            else ""
+        ),
         "walls": history.get("walls") if isinstance(history.get("walls"), dict) else {},
         "object_blockers": (
             history.get("object_blockers")
@@ -228,6 +259,31 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Subset restore_history understands. Conversation history is omitted."""
     return {
         "notes": str(payload.get("notes") or ""),
+        "note_records": (
+            payload.get("note_records")
+            if isinstance(payload.get("note_records"), list)
+            else []
+        ),
+        "notes_objective_key": (
+            payload.get("notes_objective_key")
+            if isinstance(payload.get("notes_objective_key"), str)
+            else ""
+        ),
+        "last_completed_objective": (
+            payload.get("last_completed_objective")
+            if isinstance(payload.get("last_completed_objective"), str)
+            else ""
+        ),
+        "steer_hint": (
+            payload.get("steer_hint")
+            if isinstance(payload.get("steer_hint"), dict)
+            else None
+        ),
+        "breaker_evidence": (
+            payload.get("breaker_evidence")
+            if isinstance(payload.get("breaker_evidence"), str)
+            else ""
+        ),
         "walls": payload.get("walls") if isinstance(payload.get("walls"), dict) else {},
         "object_blockers": (
             payload.get("object_blockers")

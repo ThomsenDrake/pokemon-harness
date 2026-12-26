@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-26
+
+### Added
+- `harness/examples/gym_agent.py`, `harness/durable_memory.py` — Gym Agent memory now has a lifecycle. A POSTed steer is shown as `HUMAN STEER` on the next decision, then as an aged `HUMAN HINT` until the objective key changes or `POKEMON_STEER_MAX_TURNS` turns pass (default 20). Steers are no longer appended to NOTES. New notes are stamped with creation turn and objective; when the objective changes, notes tied to the old key move to an archived store that stays on disk and appears only as `ARCHIVED NOTES: N`. Unstamped notes from old saves render as `(legacy, age unknown)` and are kept. Legacy `[HUMAN]` lines stay on disk and leave the active prompt. `note` replace/delete still address active indexes. When the circuit breaker fires it still wipes conversational history, and the next prompt keeps a deterministic `BREAKER EVIDENCE` summary: current and last completed objective, repeated action counts, recent position spread, and whether stale notes were archived. Archive and expiry events are logged to `harness.jsonl`.
+- `tests/test_memory_lifecycle.py` — steer lifetime and expiry, objective-change archiving, legacy-note rendering, replace/delete against active indexes, breaker evidence summary, and loading an old-format notes file.
+
+### Changed
+- `tests/test_notes.py`, `tests/test_circuit_breaker.py`, `tests/test_durable_memory.py` — NOTES assertions follow the stamped/legacy rendering and archived `[HUMAN]` lines.
+
 ## 2026-12-25
 
 ### Added

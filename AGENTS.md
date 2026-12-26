@@ -169,7 +169,8 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   the scoped circuit-breaker observation (`_circuit_breaker_note`), the rolling
   map-transition history (`_map_transitions`) and latched `ROUTE LOOP` fact
   (`_route_loop_note`), recent factual events (`_recent_events`, `_wild_battles`),
-  and the `note()` scratchpad ride in `serialize_history()`; anything you add
+  the `note()` scratchpad, stamped note records, and the aged steer hint ride in
+  `serialize_history()`; anything you add
   there must be added to `restore_history()` too or it silently won't rewind
   with checkpoints. The route-loop line is a fact about repeated map crossings
   with no new tile, warp, or map; it clears on that discovery, when the player
@@ -201,9 +202,18 @@ After completing any meaningful work, append an entry to `CHANGELOG.md`. Group b
   `steer:<message>` (newlines collapsed in the request model so the single-line encoding
   survives). `PokemonAgent._control_loop` buffers it; `take_steering()` drains it. It is
   **non-blocking** — it never interrupts the running turn, only feeds the *next* one.
-- The Gym Agent injects pending steering as a `HUMAN STEER` line **above** the GOAL and
-  persists it to notes; it also emits a `steering` trace event. If you add steering to a new
+- The Gym Agent injects pending steering as a `HUMAN STEER` line **above** the GOAL on
+  the next decision, then keeps it as an aged `HUMAN HINT` until the objective key
+  changes or `POKEMON_STEER_MAX_TURNS` turns pass (default 20). Steers are not copied
+  into NOTES. Legacy `[HUMAN]` note lines stay on disk but are omitted from the active
+  prompt. It also emits a `steering` trace event. If you add steering to a new
   agent, call `take_steering()` at the top of the turn — guidance left undrained accumulates.
+- Gym Agent notes are stamped with creation turn and objective key. When the objective
+  changes, notes tied to the old key move to an archived store: still saved, shown only
+  as `ARCHIVED NOTES: N`. Unstamped notes from old saves render as `(legacy, age unknown)`
+  and are not deleted. `note` replace/delete indexes address the active list only.
+  Note records, the steer hint, and breaker evidence ride in `serialize_history()` and
+  the save-keyed memory file; old files without those fields still load.
 
 ## Benchmarking (scripts/bench.py)
 
