@@ -26,9 +26,12 @@ MAX_SCREEN_TEXT = 180
 
 WINDOW_HIDDEN_Y = 0x90
 BIT_FONT_LOADED = 1 << 0
-# pret DisplayTwoOptionMenu / START menu (same bytes the Gym Agent already uses).
+# pret DisplayTwoOptionMenu / START menu / mart Buy-Sell-Quit (same bytes the
+# Gym Agent already uses). START cursor layout survives closing the menu.
 TEXT_BOX_TWO_OPTION = 0x14
+TEXT_BOX_BUY_SELL_QUIT = 0x15
 YES_NO_MAX_MENU_ITEM = 1
+BUY_SELL_QUIT_MAX_MENU_ITEM = 2
 PAD_A = 0x01
 PAD_B = 0x02
 TWO_OPTION_CHOSE_FIRST = 1
@@ -37,7 +40,14 @@ START_MENU_TOP_X = 0x0B
 START_MENU_TOP_Y = 0x02
 START_MENU_MAX_NO_DEX = 6
 START_MENU_MAX_DEX = 7
+START_MENU_BOX_LEFT = 10
 BATTLE_ACTION_MENU_Y = 0x0E
+TILE_BORDER_TL = 0x79
+TILE_BORDER_V = 0x7C
+TILE_BORDER_TR = 0x7B
+TILE_LETTER_P = 0x8F
+TILE_CURSOR = 0xED
+TILE_CURSOR_HOLLOW = 0xEC
 
 FACING_NAMES = {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}
 FACING_DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -46,9 +56,9 @@ FACING_DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
 _BORDER_TILES = frozenset({0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E})
 
 # Rendered tile id -> text. Control codes that PlaceString expands before
-# drawing (player name, etc.) are omitted; the tilemap already holds the result.
+# drawing (player name, $54/# -> POKé letter tiles, etc.) are omitted; the
+# tilemap already holds the result. $54 is also a map-graphics tile.
 _TILE_CHARS: dict[int, str] = {
-    0x54: "POKé",
     0x6D: ":",
     0x70: "'",
     0x71: "'",
@@ -143,21 +153,58 @@ def two_option_menu_ready(pokemon: dict[str, Any] | None) -> bool:
     )
 
 
-def start_menu_open(pokemon: dict[str, Any] | None) -> bool:
+def start_menu_drawn(tiles: list[int] | bytes | None) -> bool:
+    """True when the live START box is on the tilemap (pret DrawStartMenu)."""
+    if not tiles or len(tiles) < TILEMAP_SIZE:
+        return False
+    left = START_MENU_BOX_LEFT
+    if int(tiles[left]) != TILE_BORDER_TL or int(tiles[TILEMAP_WIDTH - 1]) != TILE_BORDER_TR:
+        return False
+    row = 2 * TILEMAP_WIDTH
+    if int(tiles[row + left]) != TILE_BORDER_V:
+        return False
+    first = int(tiles[row + left + 2])
+    cursor = int(tiles[row + left + 1])
+    return first == TILE_LETTER_P or cursor in {TILE_CURSOR, TILE_CURSOR_HOLLOW}
+
+
+def start_menu_open(
+    pokemon: dict[str, Any] | None,
+    tiles: list[int] | bytes | None = None,
+) -> bool:
+    """True when START is visible. Cursor layout alone survives B and later talk."""
     pokemon = pokemon or {}
+    if not text_box_open(pokemon):
+        return False
     if _label_int(pokemon, "top_menu_x") != START_MENU_TOP_X:
         return False
     if _label_int(pokemon, "top_menu_y") != START_MENU_TOP_Y:
         return False
-    return _label_int(pokemon, "max_menu_item") in {
+    if _label_int(pokemon, "max_menu_item") not in {
         START_MENU_MAX_NO_DEX,
         START_MENU_MAX_DEX,
-    }
+    }:
+        return False
+    if tiles is None:
+        return True
+    return start_menu_drawn(tiles)
+
+
+def shop_menu_open(pokemon: dict[str, Any] | None) -> bool:
+    """True when a mart clerk is waiting on Buy/Sell/Quit."""
+    pokemon = pokemon or {}
+    if not text_box_open(pokemon):
+        return False
+    if _label_int(pokemon, "text_state") != TEXT_BOX_BUY_SELL_QUIT:
+        return False
+    max_item = _label_int(pokemon, "max_menu_item")
+    return max_item in {None, BUY_SELL_QUIT_MAX_MENU_ITEM}
 
 
 def classify_control(
     pokemon: dict[str, Any] | None,
     status: dict[str, Any] | None = None,
+    tiles: list[int] | bytes | None = None,
 ) -> str | None:
     """Return BATTLE / MENU / DIALOGUE / OVERWORLD, or None if unlabeled.
 
@@ -175,7 +222,11 @@ def classify_control(
         return None
     if in_battle:
         return "BATTLE"
-    if two_option_menu_ready(pokemon) or start_menu_open(pokemon):
+    if (
+        two_option_menu_ready(pokemon)
+        or start_menu_open(pokemon, tiles)
+        or shop_menu_open(pokemon)
+    ):
         return "MENU"
     if text_box_open(pokemon):
         return "DIALOGUE"
@@ -281,7 +332,8 @@ def attach_gen1_perception(
     read_byte: ReadByte,
 ) -> None:
     """Add control / facing / screen_text / in_front onto a Gen 1 status dict."""
-    control = classify_control(pokemon, status)
+    tiles = read_tilemap(symbols, read_byte)
+    control = classify_control(pokemon, status, tiles)
     if control:
         status["control"] = control
     facing = facing_name(pokemon.get("facing"))

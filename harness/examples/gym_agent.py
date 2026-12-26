@@ -1607,6 +1607,14 @@ class GymAgent(PokemonAgent):
         if not control:
             control = classify_control(pokemon, status)
         text = status.get("screen_text")
+        battle = status.get("battle") if isinstance(status.get("battle"), dict) else {}
+        mine = battle.get("my") if isinstance(battle.get("my"), dict) else {}
+        moves = mine.get("moves") if isinstance(mine.get("moves"), list) else []
+        move_pp = tuple(
+            (entry.get("slot"), entry.get("pp"))
+            for entry in moves
+            if isinstance(entry, dict)
+        )
         return {
             "map_id": status.get("map_id", pokemon.get("map_id")),
             "map_name": status.get("map_name"),
@@ -1618,6 +1626,9 @@ class GymAgent(PokemonAgent):
             "menu": control == "MENU",
             "battle": bool(status.get("battle") or pokemon.get("in_battle") or control == "BATTLE"),
             "screen_text": text.strip() if isinstance(text, str) else "",
+            "enemy_hp": battle.get("enemy_hp"),
+            "my_hp": mine.get("hp"),
+            "move_pp": move_pp,
         }
 
     def _record_last_input(
@@ -1664,6 +1675,20 @@ class GymAgent(PokemonAgent):
             effects.append("battle started")
         elif before.get("battle") and not after.get("battle"):
             effects.append("battle ended")
+        if isinstance(before.get("enemy_hp"), int) and isinstance(after.get("enemy_hp"), int):
+            if before.get("enemy_hp") != after.get("enemy_hp"):
+                effects.append(
+                    f"enemy HP {before.get('enemy_hp')}->{after.get('enemy_hp')}"
+                )
+        if isinstance(before.get("my_hp"), int) and isinstance(after.get("my_hp"), int):
+            if before.get("my_hp") != after.get("my_hp"):
+                effects.append(f"player HP {before.get('my_hp')}->{after.get('my_hp')}")
+        before_pp = dict(before.get("move_pp") or ())
+        after_pp = dict(after.get("move_pp") or ())
+        for slot, pp in after_pp.items():
+            old = before_pp.get(slot)
+            if isinstance(old, int) and isinstance(pp, int) and old != pp:
+                effects.append(f"PP {old}->{pp}")
         if before.get("facing") != after.get("facing") and before.get("facing") and after.get("facing"):
             if (before.get("x"), before.get("y")) == (after.get("x"), after.get("y")):
                 effects.append(f"facing {after.get('facing')}")

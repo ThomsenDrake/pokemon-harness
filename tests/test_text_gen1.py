@@ -46,12 +46,14 @@ _TILE = {
     "└": 0x7D,
     "┘": 0x7E,
     "▼": 0xEE,
+    "▶": 0xED,
     "'": 0xE0,
     "!": 0xE7,
     ".": 0xE8,
     ",": 0xF4,
     ":": 0x9C,
     "?": 0xE6,
+    "é": 0xBA,
 }
 for i, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
     _TILE[ch] = 0x80 + i
@@ -65,6 +67,24 @@ def _encode(text: str) -> list[int]:
 
 def _blank_tilemap(fill: int = 0x00) -> list[int]:
     return [fill] * TILEMAP_SIZE
+
+
+def _write_start_menu(tiles: list[int]) -> None:
+    """pret DrawStartMenu without the Pokédex: box at (10,0), items from (12,2)."""
+    def put(row: int, col: int, values: list[int]) -> None:
+        start = row * TILEMAP_WIDTH + col
+        tiles[start : start + len(values)] = values
+
+    put(0, 10, [0x79] + [0x7A] * 8 + [0x7B])
+    for row in range(1, 13):
+        put(row, 10, [0x7C] + [0x7F] * 8 + [0x7C])
+    put(13, 10, [0x7D] + [0x7A] * 8 + [0x7E])
+    put(2, 11, [0xED] + _encode("POKéMON"))
+    put(4, 12, _encode("ITEM"))
+    put(6, 12, _encode("BLUE"))
+    put(8, 12, _encode("SAVE"))
+    put(10, 12, _encode("OPTION"))
+    put(12, 12, _encode("EXIT"))
 
 
 def _write_box(tiles: list[int], line1: str, line2: str = "") -> None:
@@ -116,6 +136,15 @@ def test_charmap_ignores_overworld_tiles_and_empty_map() -> None:
     assert decode_tilemap(tiles).startswith("OAK: Hello")
 
 
+def test_charmap_ignores_scenery_54_and_decodes_poke_letters() -> None:
+    tiles = _blank_tilemap(0x54)
+    _write_box(tiles, "POKé MART")
+    text = decode_tilemap(tiles)
+    assert "POKé MART" in text
+    assert text.count("POKé") == 1
+    assert "POKéPOKé" not in text
+
+
 def test_read_tilemap_and_screen_text_require_open_box() -> None:
     tiles = _blank_tilemap()
     _write_box(tiles, "BILL: Hello!")
@@ -160,13 +189,53 @@ def test_classify_control_overworld_dialogue_menu_battle() -> None:
         "max_menu_item": 6,
         "text_state": 0,
     }
+    start_tiles = _blank_tilemap()
+    _write_start_menu(start_tiles)
     assert classify_control(start, {}) == "MENU"
+    assert classify_control(start, {}, start_tiles) == "MENU"
+    leftover_start = dict(start)
+    leftover_start["font_loaded"] = 0
+    leftover_start["window_y"] = 0x90
+    leftover_start["text_state"] = 1
+    assert classify_control(leftover_start, {}) == "OVERWORLD"
+    dialogue_after_start = dict(leftover_start)
+    dialogue_after_start["font_loaded"] = 1
+    dialogue_after_start["window_y"] = 0x80
+    dialogue_tiles = _blank_tilemap()
+    _write_box(dialogue_tiles, "MOM: Right.")
+    assert classify_control(dialogue_after_start, {}, dialogue_tiles) == "DIALOGUE"
     leftover = dict(yes_no)
     leftover["menu_exit_method"] = 2
     leftover["text_state"] = 1
     leftover["font_loaded"] = 0
     leftover["window_y"] = 0x90
     assert classify_control(leftover, {}) == "OVERWORLD"
+    greeting = {
+        "font_loaded": 1,
+        "window_y": 0x80,
+        "in_battle": 0,
+        "text_state": 1,
+        "max_menu_item": 2,
+    }
+    shop = {
+        "font_loaded": 1,
+        "window_y": 0x70,
+        "in_battle": 0,
+        "text_state": 0x15,
+        "max_menu_item": 2,
+        "top_menu_x": 1,
+        "top_menu_y": 1,
+        "menu_state": 0,
+    }
+    shop_moved = dict(shop)
+    shop_moved["menu_state"] = 1
+    assert classify_control(greeting, {}) == "DIALOGUE"
+    assert classify_control(shop, {}) == "MENU"
+    assert classify_control(shop_moved, {}) == "MENU"
+    closed_shop = dict(shop)
+    closed_shop["font_loaded"] = 0
+    closed_shop["window_y"] = 0x90
+    assert classify_control(closed_shop, {}) == "OVERWORLD"
     assert classify_control({"x": 1, "y": 2}, {}) is None
     assert text_box_open(dialogue) is True
     assert text_box_open(overworld) is False
@@ -298,6 +367,89 @@ def test_last_input_reports_dialogue_and_nothing_changed() -> None:
         assert "dialogue closed" in (agent._last_input_line or "")
         agent._execute_tool("press", {"buttons": ["A"]})
         assert agent._last_input_line == 'LAST INPUT: press("buttons":["A"]) -> nothing changed'
+
+
+def test_last_input_reports_shop_cursor_as_menu_not_dialogue() -> None:
+    agent = make_agent()
+    greeting = {
+        "map_id": 42,
+        "map_name": "Viridian Mart",
+        "x": 2,
+        "y": 5,
+        "facing": "UP",
+        "control": "DIALOGUE",
+        "dialogue": True,
+        "menu": False,
+        "battle": False,
+        "screen_text": "Hi! May I help you?",
+    }
+    buy = {
+        **greeting,
+        "control": "MENU",
+        "dialogue": False,
+        "menu": True,
+        "screen_text": "BUY / SELL / QUIT",
+    }
+    sell = {**buy, "screen_text": "BUY / SELL / QUIT", "menu_cursor": 1}
+    sell["screen_text"] = "▶SELL"
+    snapshots = [greeting, buy, buy, sell]
+    calls = {"n": 0}
+
+    def fake_snapshot() -> dict:
+        index = min(calls["n"], len(snapshots) - 1)
+        calls["n"] += 1
+        return dict(snapshots[index])
+
+    with patch.object(agent, "_perception_snapshot", side_effect=fake_snapshot), patch.object(
+        agent, "_dispatch_tool", return_value={"pressed": ["A"]}
+    ):
+        agent._execute_tool("press", {"buttons": ["A"]})
+        assert "menu opened" in (agent._last_input_line or "")
+        assert "dialogue advanced" not in (agent._last_input_line or "")
+        agent._execute_tool("press", {"buttons": ["DOWN"]})
+        assert "dialogue advanced" not in (agent._last_input_line or "")
+        assert "text changed" in (agent._last_input_line or "")
+
+
+def test_last_input_reports_battle_hp_and_pp() -> None:
+    agent = make_agent()
+    before = {
+        "map_id": 12,
+        "map_name": "Route 1",
+        "x": 4,
+        "y": 5,
+        "facing": "UP",
+        "control": "BATTLE",
+        "dialogue": False,
+        "menu": False,
+        "battle": True,
+        "screen_text": "FIGHT / PKMN / ITEM / RUN",
+        "enemy_hp": 20,
+        "my_hp": 18,
+        "move_pp": ((1, 35), (2, 30)),
+    }
+    after = {
+        **before,
+        "enemy_hp": 12,
+        "move_pp": ((1, 34), (2, 30)),
+    }
+    snapshots = [before, after]
+    calls = {"n": 0}
+
+    def fake_snapshot() -> dict:
+        index = min(calls["n"], len(snapshots) - 1)
+        calls["n"] += 1
+        return dict(snapshots[index])
+
+    with patch.object(agent, "_perception_snapshot", side_effect=fake_snapshot), patch.object(
+        agent, "_dispatch_tool", return_value={"used_slot": 1}
+    ):
+        agent._execute_tool("battle_move", {"slot": 1})
+    line = agent._last_input_line or ""
+    assert "nothing changed" not in line
+    assert "enemy HP 20->12" in line
+    assert "PP 35->34" in line
+    assert line.startswith('LAST INPUT: battle_move("slot":1)')
 
 
 def test_metrics_use_control_for_dialogue_vs_menu() -> None:
