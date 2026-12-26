@@ -85,6 +85,30 @@ def action_key(tool: str | None, args: Any) -> str:
     return json.dumps({"tool": tool, "args": payload}, sort_keys=True, separators=(",", ":"))
 
 
+def turn_actions(turn: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = turn.get("actions")
+    if isinstance(raw, list) and raw:
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, dict) and item.get("tool"):
+                args = item.get("args")
+                out.append({"tool": item.get("tool"), "args": args if isinstance(args, dict) else {}})
+        if out:
+            return out
+    tool = turn.get("action_tool")
+    if isinstance(tool, str) and tool:
+        args = turn.get("action_args")
+        return [{"tool": tool, "args": args if isinstance(args, dict) else {}}]
+    return []
+
+
+def turn_action_key(turn: dict[str, Any]) -> str | None:
+    actions = turn_actions(turn)
+    if not actions:
+        return None
+    return json.dumps(actions, sort_keys=True, separators=(",", ":"))
+
+
 def is_single_a(tool: str | None, args: Any) -> bool:
     if tool != "press" or not isinstance(args, dict):
         return False
@@ -155,19 +179,21 @@ def compute_metrics(
             objective_changes += 1
         prev_objective = objective
 
-        tool = turn.get("action_tool")
-        args = turn.get("action_args")
-        key = action_key(tool if isinstance(tool, str) else None, args)
-        if is_single_a(tool if isinstance(tool, str) else None, args):
+        actions = turn_actions(turn)
+        key = turn_action_key(turn)
+        if len(actions) == 1 and is_single_a(actions[0].get("tool"), actions[0].get("args")):
             single_a += 1
-        if last_action is not None and key == last_action and tool:
+        if last_action is not None and key is not None and key == last_action:
             current_streak += 1
         else:
-            current_streak = 1 if tool else 0
+            current_streak = 1 if key else 0
         longest_streak = max(longest_streak, current_streak)
-        last_action = key if tool else None
+        last_action = key
 
-        if tool == "goto":
+        for action in actions:
+            if action.get("tool") != "goto":
+                continue
+            args = action.get("args")
             if in_dialogue:
                 goto_dialogue += 1
             else:
@@ -192,14 +218,25 @@ def compute_metrics(
             in_interaction = False
             interaction_key = None
 
+        after_map = turn.get("after_map_id", map_id)
+        after_x = turn.get("after_x", x)
+        after_y = turn.get("after_y", y)
+        after_objective = turn.get("after_objective", objective)
+        if "after_map_id" in turn or "after_x" in turn or "after_y" in turn:
+            tiles.add((after_map, after_x, after_y))
+        if after_map != map_id:
+            map_changes += 1
+            prev_map = after_map
+        if after_objective != objective:
+            objective_changes += 1
+            prev_objective = after_objective
+
         if not target_reached:
-            reached_map = turn.get("after_map_id", map_id)
-            reached_objective = turn.get("after_objective", objective)
-            if until_map is not None and (map_id == until_map or reached_map == until_map):
+            if until_map is not None and (map_id == until_map or after_map == until_map):
                 target_reached = True
                 target_reached_turn = turn_no
             elif until_objective is not None and (
-                objective == until_objective or reached_objective == until_objective
+                objective == until_objective or after_objective == until_objective
             ):
                 target_reached = True
                 target_reached_turn = turn_no

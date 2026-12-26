@@ -38,6 +38,22 @@ LIVE_PATH_ENV = (
     "POKEMON_STREAM_STATUS_PATH",
     "POKEMON_FRAME_SINK",
 )
+REQUIRED_LABELS = (
+    "wCurMap",
+    "wXCoord",
+    "wYCoord",
+    "wFontLoaded",
+    "hWY",
+    "wSpritePlayerStateData1FacingDirection",
+)
+PUBLISH_NAMES = (
+    "harness.jsonl",
+    "env.jsonl",
+    "metrics.json",
+    "turns.json",
+    "memory.json",
+    "memory.json.live",
+)
 
 
 class EvalGymAgent(GymAgent):
@@ -48,8 +64,8 @@ class EvalGymAgent(GymAgent):
         self.eval_turns: list[dict[str, Any]] = []
         self.eval_prompt_tokens = 0
         self.eval_completion_tokens = 0
-        self._eval_action_tool: str | None = None
-        self._eval_action_args: dict[str, Any] | None = None
+        self._eval_obs: dict[str, Any] | None = None
+        self._eval_actions: list[dict[str, Any]] = []
         self._until_map: int | None = None
         self._until_objective: str | None = None
         self._target_hit = False
@@ -64,13 +80,22 @@ class EvalGymAgent(GymAgent):
 
     def emit(self, event_type: str, payload: dict[str, Any], **kwargs: Any) -> None:
         super().emit(event_type, payload, **kwargs)
-        if event_type == "actions":
+        if event_type == "observation":
+            # Capture the state the model actually saw, after cutscene autoplay
+            # and the overworld settle wait.
+            self._eval_obs = self._eval_snapshot()
+        elif event_type == "actions":
             calls = payload.get("tool_calls") or []
-            if calls:
-                last = calls[-1]
-                self._eval_action_tool = last.get("tool")
-                args = last.get("args")
-                self._eval_action_args = args if isinstance(args, dict) else {}
+            recorded: list[dict[str, Any]] = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                args = call.get("args")
+                recorded.append({
+                    "tool": call.get("tool"),
+                    "args": args if isinstance(args, dict) else {},
+                })
+            self._eval_actions = recorded
         elif event_type == "llm_call":
             usage = payload.get("usage") or {}
             prompt = usage.get("prompt_tokens")
@@ -81,19 +106,23 @@ class EvalGymAgent(GymAgent):
                 self.eval_completion_tokens += completion
 
     def _play_one_turn(self) -> bool:
-        before = self._eval_snapshot()
-        self._eval_action_tool = None
-        self._eval_action_args = None
+        self._eval_obs = None
+        self._eval_actions = []
         counted = super()._play_one_turn()
         after = self._eval_snapshot()
-        record = dict(before)
+        record = dict(self._eval_obs or after)
         record["turn"] = self._turn_counter
-        record["action_tool"] = self._eval_action_tool
-        record["action_args"] = self._eval_action_args
-        # Objective can change during the turn (item pickup, flag). Keep the
-        # post-action key so --until-objective sees the new goal.
-        record["objective"] = before.get("objective")
+        record["actions"] = list(self._eval_actions)
+        if self._eval_actions:
+            last = self._eval_actions[-1]
+            record["action_tool"] = last.get("tool")
+            record["action_args"] = last.get("args")
+        else:
+            record["action_tool"] = None
+            record["action_args"] = None
         record["after_map_id"] = after.get("map_id")
+        record["after_x"] = after.get("x")
+        record["after_y"] = after.get("y")
         record["after_objective"] = after.get("objective")
         self.eval_turns.append(record)
         if self._eval_target_reached(after):
@@ -218,6 +247,45 @@ def _refuse_live_out_dir(out_dir: Path) -> None:
             raise SystemExit(f"--out must not be inside {root}")
 
 
+def resolve_eval_sym(rom_path: Path, sym_path: Path | None) -> Path:
+    if sym_path is not None:
+        if not sym_path.is_file():
+            raise SystemExit(f"symbol file not found: {sym_path}")
+        resolved = sym_path
+    else:
+        resolved = resolve_sym_path(rom_path)
+        if resolved is None or not resolved.is_file():
+            raise SystemExit(
+                f"no .sym labels file found for {rom_path.name}; pass --sym or set POKEMON_SYM_PATH"
+            )
+    symbols = parse_sym_file(resolved)
+    missing = [label for label in REQUIRED_LABELS if symbols.address(label) is None]
+    if missing:
+        raise SystemExit(
+            f"symbol file {resolved} is missing RAM labels required for replay metrics: "
+            + ", ".join(missing)
+        )
+    return resolved
+
+
+def _publish_staging(staging: Path, out_dir: Path) -> None:
+    for name in PUBLISH_NAMES:
+        dest = out_dir / name
+        src = staging / name
+        if src.exists():
+            src.replace(dest)
+        elif dest.exists():
+            dest.unlink()
+    src_states = staging / "states"
+    dest_states = out_dir / "states"
+    if src_states.exists():
+        if dest_states.exists():
+            shutil.rmtree(dest_states)
+        src_states.replace(dest_states)
+    elif dest_states.exists():
+        shutil.rmtree(dest_states)
+
+
 def run_replay(
     *,
     state_path: Path,
@@ -241,29 +309,27 @@ def run_replay(
         raise SystemExit(f"ROM not found: {rom_path}")
     if turns < 1 or turns > HARD_MAX_TURNS:
         raise SystemExit(f"--turns must be between 1 and {HARD_MAX_TURNS}")
+    if memory_path is not None and not memory_path.is_file():
+        raise SystemExit(f"memory file not found: {memory_path}")
+
+    resolved_sym = resolve_eval_sym(rom_path, sym_path)
+    symbols = parse_sym_file(resolved_sym)
+    chosen_model = resolve_agent_model(model)
 
     out_dir = out_dir.resolve()
     _refuse_live_out_dir(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in ("harness.jsonl", "env.jsonl", "metrics.json"):
-        target = out_dir / stale
-        if target.exists():
-            target.unlink()
+    staging = out_dir / ".staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
 
-    eval_memory = out_dir / "memory.json"
+    eval_memory = staging / "memory.json"
     if memory_path is not None:
-        if not memory_path.is_file():
-            raise SystemExit(f"memory file not found: {memory_path}")
         shutil.copyfile(memory_path, eval_memory)
-    elif eval_memory.exists():
-        eval_memory.unlink()
 
     if seed is not None:
         random.seed(seed)
-
-    resolved_sym = sym_path if sym_path is not None else resolve_sym_path(rom_path)
-    symbols = parse_sym_file(resolved_sym)
-    chosen_model = resolve_agent_model(model)
 
     emulator = None
     client: LocalEnvClient | None = None
@@ -280,7 +346,7 @@ def run_replay(
                 emulator=emulator,
                 rom_path=rom_path,
                 symbols=symbols,
-                out_dir=out_dir,
+                out_dir=staging,
                 sym_path=resolved_sym,
             )
             client.load_state_file(state_path)
@@ -320,12 +386,14 @@ def run_replay(
                 )
             metrics["model"] = chosen_model
             metrics["turns_requested"] = turns
-            metrics_path = out_dir / "metrics.json"
-            metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            (out_dir / "turns.json").write_text(
+            (staging / "metrics.json").write_text(
+                json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            (staging / "turns.json").write_text(
                 json.dumps(agent.eval_turns, indent=2) + "\n",
                 encoding="utf-8",
             )
+            _publish_staging(staging, out_dir)
             return metrics
     finally:
         if emulator is not None:
@@ -335,6 +403,8 @@ def run_replay(
                 pass
         if client is not None:
             client.close()
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

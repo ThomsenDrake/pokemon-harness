@@ -110,11 +110,42 @@ def test_until_objective_records_first_matching_turn() -> None:
     assert missed["target_reached"] is False
     assert missed["target_reached_turn"] is None
     arrived = compute_metrics(
-        [_turn(turn=1, map_id=88, after_map_id=36)],
+        [_turn(turn=1, map_id=88, after_map_id=36, after_x=10, after_y=12, after_objective="route-25")],
         until_map=36,
     )
     assert arrived["target_reached"] is True
     assert arrived["target_reached_turn"] == 1
+    assert arrived["map_changes"] == 1
+    assert arrived["objective_changes"] == 1
+    assert arrived["distinct_tiles"] == 2
+
+
+def test_metrics_count_every_tool_call_in_a_turn() -> None:
+    turns = [
+        _turn(
+            turn=1,
+            actions=[
+                {"tool": "press", "args": {"buttons": ["A"]}},
+                {"tool": "note", "args": {"text": "talk to Bill"}},
+            ],
+            action_tool="note",
+            action_args={"text": "talk to Bill"},
+        ),
+        _turn(
+            turn=2,
+            in_dialogue=True,
+            actions=[
+                {"tool": "goto", "args": {"x": 3, "y": 7}},
+                {"tool": "note", "args": {"text": "talk to Bill"}},
+            ],
+            action_tool="note",
+            action_args={"text": "talk to Bill"},
+        ),
+    ]
+    metrics = compute_metrics(turns)
+    assert metrics["single_a_presses"] == 0
+    assert metrics["goto_attempts_dialogue"] == 1
+    assert metrics["longest_identical_action_streak"] == 1
 
 
 def test_compare_table_lists_core_metrics(tmp_path: Path) -> None:
@@ -188,6 +219,43 @@ class _FakeLLM:
         )
 
 
+# Fake RAM addresses used only by the eval tests. hWY must read as hidden
+# (0x90) or every fake turn looks like dialogue.
+_FAKE_FONT = 0xCFC4
+_FAKE_HWY = 0xFFB0
+_FAKE_FACING = 0xC109
+
+
+class EvalFakeEmulator(FakeEmulator):
+    def __init__(self, rom_path: Path | None = None, sym_path: Path | None = None):
+        super().__init__(rom_path, sym_path)
+        self.memory[_FAKE_FONT] = 0
+        self.memory[_FAKE_HWY] = 0x90
+        self.memory[_FAKE_FACING] = 0x04
+
+    def _sync_memory(self) -> None:
+        super()._sync_memory()
+        self.memory[_FAKE_FONT] = 0
+        self.memory[_FAKE_HWY] = 0x90
+        self.memory[_FAKE_FACING] = 0x04
+
+
+def _write_eval_sym(path: Path, base: Path) -> None:
+    path.write_text(
+        base.read_text(encoding="utf-8")
+        + "\n".join(
+            [
+                "",
+                f"00:{_FAKE_FONT:04X} wFontLoaded",
+                f"00:{_FAKE_HWY:04X} hWY",
+                f"00:{_FAKE_FACING:04X} wSpritePlayerStateData1FacingDirection",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
 def _write_fake_state(path: Path, emulator: FakeEmulator) -> None:
     emulator.save_state(path)
 
@@ -213,9 +281,9 @@ def test_replay_cli_runs_fake_emulator_without_touching_live_files(
 
     rom = tmp_path / "pokered.gbc"
     rom.write_bytes(fake_rom.read_bytes())
-    (tmp_path / "pokered.sym").write_text(fake_sym.read_text(encoding="utf-8"), encoding="utf-8")
+    _write_eval_sym(tmp_path / "pokered.sym", fake_sym)
     state_path = tmp_path / "bill.state"
-    seed_emu = FakeEmulator(rom)
+    seed_emu = EvalFakeEmulator(rom)
     seed_emu.map_id = 88
     seed_emu.x = 4
     seed_emu.y = 5
@@ -230,8 +298,8 @@ def test_replay_cli_runs_fake_emulator_without_touching_live_files(
     out_dir = tmp_path / "eval-out"
     llm = _FakeLLM()
 
-    def factory(_rom: Path, _sym: Path | None) -> FakeEmulator:
-        return FakeEmulator(_rom)
+    def factory(_rom: Path, _sym: Path | None) -> EvalFakeEmulator:
+        return EvalFakeEmulator(_rom)
 
     metrics = run_replay(
         state_path=state_path,
@@ -261,3 +329,47 @@ def test_replay_cli_runs_fake_emulator_without_touching_live_files(
     harness_text = (out_dir / "harness.jsonl").read_text(encoding="utf-8")
     assert "test-not-a-real-key" not in harness_text
     assert '"type": "llm_call"' in harness_text or '"type":"llm_call"' in harness_text.replace(" ", "")
+    turns = json.loads((out_dir / "turns.json").read_text(encoding="utf-8"))
+    assert turns[0]["in_dialogue"] is False
+    assert turns[0]["actions"] == [{"tool": "press", "args": {"buttons": ["A"]}}]
+
+
+def test_replay_rejects_missing_labels_and_keeps_previous_results(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    state_path = tmp_path / "bill.state"
+    EvalFakeEmulator(rom).save_state(state_path)
+    out_dir = tmp_path / "eval-out"
+    out_dir.mkdir()
+    previous = out_dir / "metrics.json"
+    previous.write_text('{"turns": 9}\n', encoding="utf-8")
+    (out_dir / "harness.jsonl").write_text("{}\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    with pytest.raises(SystemExit, match="missing RAM labels"):
+        run_replay(
+            state_path=state_path,
+            rom_path=rom,
+            out_dir=out_dir,
+            turns=1,
+            emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+            llm=_FakeLLM(),
+            sym_path=fake_sym,
+        )
+    assert previous.read_text(encoding="utf-8") == '{"turns": 9}\n'
+    assert (out_dir / "harness.jsonl").read_text(encoding="utf-8") == "{}\n"
+
+    with pytest.raises(SystemExit, match="memory file not found"):
+        run_replay(
+            state_path=state_path,
+            rom_path=rom,
+            out_dir=out_dir,
+            turns=1,
+            memory_path=tmp_path / "missing.memory.json",
+            emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+            llm=_FakeLLM(),
+            sym_path=fake_sym,
+        )
+    assert previous.read_text(encoding="utf-8") == '{"turns": 9}\n'
