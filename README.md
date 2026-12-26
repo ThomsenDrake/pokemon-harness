@@ -134,6 +134,49 @@ scripts/setup_firered.sh
 
 Afterwards "POKEMON FIRE" appears in the UI's game dropdown and becomes the default ROM, with a `bedroom-pokefirered` start state so agents skip the long intro.
 
+## Offline stuck-loop replay
+
+Replay the production Gym Agent from a PyBoy save-state without attaching to a
+live harness, stream, or API server. The tool writes its own jsonl, a memory
+copy, and `metrics.json` under `--out`. `--turns` defaults to 150 and cannot
+exceed 500. Seed stale notes with `--memory` when you want the same scratchpad
+the live run had. Replay needs the matching `.sym` labels file (beside the ROM,
+or `--sym`); a missing file or missing RAM labels stops before any previous
+`--out` results are replaced.
+
+```bash
+python -m harness.eval.replay \
+    --state states/bill-house.state \
+    --rom roms/pokeblue.gb \
+    --turns 150 \
+    --model mistral-5-flash \
+    --out eval/bill-house \
+    --memory roms/pokeblue.sav.memory.json
+```
+
+On a box with the app at `~/chonk/app` and the ROM at `~/chonk/roms/pokeblue.gb`:
+
+```bash
+cd ~/chonk/app
+python -m harness.eval.replay \
+    --state ~/chonk/eval/bill-house.state \
+    --rom ~/chonk/roms/pokeblue.gb \
+    --turns 150 \
+    --model mistral-5-flash \
+    --out ~/chonk/eval/bill-house-before \
+    --memory ~/chonk/roms/pokeblue.sav.memory.json
+```
+
+Compare two metrics files:
+
+```bash
+python -m harness.eval.replay --compare eval/before/metrics.json eval/after/metrics.json
+```
+
+The process reads the same provider env vars as the live agent (`POKEMON_LLM_PROVIDER`,
+`POKEMON_AGENT_MODEL`, and the matching API key). It never prints the key, and it
+does not write the live save, memory, or `runs/` directory.
+
 ## Benchmark and share runs
 
 Score how far models get on the journey, ranked by milestones reached then cost:
