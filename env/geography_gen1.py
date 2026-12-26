@@ -31,6 +31,9 @@ ReadRomByte = Callable[[int, int], int]
 
 LAST_MAP = 0xFF
 MAX_MAP_ID = 0xF7
+# pret CheckIfInOutsideMap: OVERWORLD (0) or PLATEAU (0x17). LAST_MAP returns
+# to wLastMap, which is only written when warping off one of those maps.
+PLATEAU_TILESET = 0x17
 # pret wCurMapConnections bits; headers follow north, south, west, east.
 _CONNECTION_BITS = (
     (0x08, "north"),
@@ -238,7 +241,13 @@ def _resolve_warp_destinations(raw_maps: dict[int, dict[str, Any]]) -> None:
             dest_warp = warp["dest_warp"]
             landing_maps: list[int]
             if dest_map == LAST_MAP:
-                landing_maps = list(dict.fromkeys(owners.get(map_id, [])))
+                # Stairs and other indoor warps can point at this map, but
+                # LAST_MAP only returns to an outdoor map.
+                landing_maps = [
+                    owner
+                    for owner in dict.fromkeys(owners.get(map_id, []))
+                    if _outside_map(raw_maps.get(owner))
+                ]
             else:
                 landing_maps = [dest_map]
             landings: list[dict[str, int]] = []
@@ -258,6 +267,12 @@ def _resolve_warp_destinations(raw_maps: dict[int, dict[str, Any]]) -> None:
             resolved.append(item)
         raw["warps"] = resolved
         raw["connections"] = _connection_edges(raw, raw_maps)
+
+
+def _outside_map(raw: dict[str, Any] | None) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    return raw.get("tileset") in (OVERWORLD_TILESET, PLATEAU_TILESET)
 
 
 def _connection_edges(

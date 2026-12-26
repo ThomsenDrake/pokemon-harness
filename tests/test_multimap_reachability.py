@@ -145,6 +145,14 @@ def test_cerulean_back_door_and_route_5_are_reachable_through_the_trashed_house(
     assert (game.x, game.y) == (20, 12)
 
 
+@pytest.mark.skipif(not ROM_PATH.exists() or not SYM_PATH.exists(), reason="roms/pokered.gbc is built locally")
+def test_last_map_exit_lands_outdoors_not_on_the_upstairs_stairs() -> None:
+    _status, geography = _rom_status(37)
+    for warp in geography["maps"]["37"]["warps"]:
+        if warp["y"] == 7:
+            assert warp["landings"] == [{"map_id": 0, "x": 5, "y": 5}]
+
+
 def test_one_way_warp_does_not_open_the_return_pocket() -> None:
     # Pocket A on map 10 leaves through a warp and comes back in pocket B.
     # Pocket B has no warp into the house, so A stays unreachable from B.
@@ -252,6 +260,83 @@ def test_ledge_makes_the_upper_exit_one_way() -> None:
     assert up_goto.get("no_path") is True
 
 
+def test_door_hint_does_not_climb_a_ledge() -> None:
+    # Start pocket warps into Drop House, which returns below a one-way ledge.
+    # (5,1) can hop down to the landing, but the landing cannot reach (5,1).
+    width, height = 7, 5
+    walkable = {(1, 3), (5, 3), (5, 1)}
+    blocked = {
+        (x, y)
+        for x in range(width)
+        for y in range(height)
+        if (x, y) not in walkable
+    }
+    collision = {
+        "width": width,
+        "height": height,
+        "impassable": [[x, y] for x, y in sorted(blocked)],
+        "hops": [{"x": 5, "y": 1, "dir": "DOWN", "land_x": 5, "land_y": 3}],
+        "pair_edges": [],
+    }
+    geography = _fixture_geography(
+        {
+            20: {
+                "name": "Ledge Yard",
+                "width": width,
+                "height": height,
+                "warps": [
+                    {"x": 1, "y": 3, "landings": [{"map_id": 21, "x": 1, "y": 1}]},
+                    {"x": 5, "y": 3, "landings": []},
+                ],
+                "links": {"0": [0], "1": [1]},
+            },
+            21: {
+                "name": "Drop House",
+                "width": 3,
+                "height": 3,
+                "warps": [
+                    {"x": 1, "y": 1, "landings": [{"map_id": 20, "x": 5, "y": 3}]}
+                ],
+                "links": {"0": [0]},
+            },
+        }
+    )
+    game = GridGame(
+        width,
+        height,
+        start=(1, 3),
+        blocked=blocked - {(5, 2)},
+        ledges={(5, 2): "DOWN"},
+    )
+    game.map_id = 20
+
+    def state() -> dict[str, Any]:
+        payload = game.state()
+        payload["status"].update(
+            {
+                "map_id": 20,
+                "map_name": "Ledge Yard",
+                "exits": [
+                    {"x": 1, "y": 3, "to": "Drop House"},
+                    {"x": 5, "y": 3, "to": "outside"},
+                ],
+                "collision": collision,
+                "geography": geography,
+            }
+        )
+        return payload
+
+    agent = make_agent()
+    with patch.object(agent, "state", side_effect=state), \
+         patch.object(agent, "press", side_effect=game.press), \
+         patch.object(agent, "sequence", side_effect=game.sequence):
+        below = agent._tool_goto(5, 3)
+        above = agent._tool_goto(5, 1)
+    assert below.get("use_door") == {"x": 1, "y": 3}
+    assert above.get("no_path") is True
+    assert above.get("use_door") is None
+
+
 def test_npc_blocks_a_statically_open_exit() -> None:
     geography = _fixture_geography(
         {
@@ -273,8 +358,14 @@ def test_npc_blocks_a_statically_open_exit() -> None:
             },
         }
     )
-    blocked = {(x, y) for x in range(5) for y in range(3) if y != 1}
-    open_game = SpriteGrid(5, 3, start=(0, 1), blocked=blocked, objects=[])
+    blocked = {
+        (x, y)
+        for x in range(5)
+        for y in range(4)
+        if y != 1 and (x, y) != (0, 3)
+    }
+    geography["maps"]["14"]["height"] = 4
+    open_game = SpriteGrid(5, 4, start=(0, 1), blocked=blocked, objects=[])
     open_status = open_game.state()["status"]
     open_status["exits"] = [{"x": 4, "y": 1, "to": "Inside"}]
     open_status["geography"] = geography
@@ -284,13 +375,100 @@ def test_npc_blocks_a_statically_open_exit() -> None:
 
     npc = SpriteGrid(
         5,
-        3,
+        4,
         start=(0, 1),
         blocked=blocked,
-        objects=[{"slot": 1, "x": 2, "y": 1, "sprite": "person"}],
+        objects=[
+            {"slot": 1, "x": 2, "y": 1, "sprite": "person"},
+            {"slot": 2, "x": 0, "y": 3, "sprite": "person"},
+        ],
     )
     npc_status = npc.state()["status"]
     npc_status["exits"] = [{"x": 4, "y": 1, "to": "Inside"}]
     npc_status["geography"] = geography
     npc_text = _observe(make_agent(), npc_status, 0, 1)
-    assert "(4,1) -> Inside not reachable from here (blocked by person at (2,1))" in npc_text
+    exits_line = _line(npc_text, "EXITS on this map:")
+    assert "(4,1) -> Inside not reachable from here (blocked by person at (2,1))" in exits_line
+    assert "(0,3)" not in exits_line
+
+
+def test_learned_outward_wall_seals_a_connection_when_geography_is_present() -> None:
+    geography = _fixture_geography(
+        {
+            14: {
+                "name": "Route 3",
+                "width": 6,
+                "height": 6,
+                "warps": [],
+                "connections": {
+                    "south": {
+                        "dest": 21,
+                        "edges": [
+                            {"x": x, "y": 5, "land_x": x, "land_y": 0} for x in range(6)
+                        ],
+                    }
+                },
+                "links": {str(i): list(range(6)) for i in range(6)},
+            },
+            21: {
+                "name": "Route 21",
+                "width": 6,
+                "height": 6,
+                "warps": [],
+                "connections": {
+                    "north": {
+                        "dest": 14,
+                        "edges": [
+                            {"x": x, "y": 0, "land_x": x, "land_y": 5} for x in range(6)
+                        ],
+                    }
+                },
+                "links": {str(i): list(range(6)) for i in range(6)},
+            },
+        }
+    )
+    game = GridGame(6, 6, start=(3, 3))
+    status = game.state()["status"]
+    status["connections"] = {"south": "Route 21"}
+    status["collision"]["crossings"] = {"south": [[x, 5] for x in range(6)]}
+    status["geography"] = geography
+    agent = make_agent()
+    open_text = _observe(agent, status, 3, 3)
+    assert "south -> Route 21 (reachable)" in open_text
+
+    agent._walls[14] = {f"{x},5,DOWN" for x in range(6)}
+    sealed = _observe(agent, status, 3, 3)
+    assert "south -> Route 21 (not reachable from here)" in sealed
+
+
+@pytest.mark.skipif(not ROM_PATH.exists() or not SYM_PATH.exists(), reason="roms/pokered.gbc is built locally")
+def test_replay_client_attaches_cached_rom_geography(tmp_path) -> None:
+    from harness.eval.local_env import LocalEnvClient
+
+    class RomEmu:
+        frame = 0
+
+        def __init__(self) -> None:
+            self._rom = ROM_PATH.read_bytes()
+
+        def read_rom_byte(self, bank: int, address: int) -> int:
+            if address < 0x4000:
+                return self._rom[address]
+            return self._rom[bank * 0x4000 + (address - 0x4000)]
+
+        def read_memory_byte(self, _address: int) -> int:
+            return 0
+
+    client = LocalEnvClient(
+        emulator=RomEmu(),  # type: ignore[arg-type]
+        rom_path=ROM_PATH,
+        symbols=parse_sym_file(SYM_PATH),
+        out_dir=tmp_path,
+        sym_path=SYM_PATH,
+    )
+    geography = client._cached_geography()
+    assert geography is not None
+    assert geography["maps"]["37"]["warps"][0]["landings"] == [
+        {"map_id": 0, "x": 5, "y": 5}
+    ]
+    assert client._cached_geography() is geography

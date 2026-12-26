@@ -4355,6 +4355,7 @@ class GymAgent(PokemonAgent):
             frozenset(hops.items()),
             bounds,
             frozenset(occupied),
+            frozenset(learned),
             len(geography.get("maps") or {}),
         )
         if self._nav_cache_key == key and self._nav_cache is not None:
@@ -4385,6 +4386,7 @@ class GymAgent(PokemonAgent):
             live_crossings=crossings,
             static_walls=static_walls if static_walls != walls else None,
             blocked_tiles=blocked if static_walls != walls else None,
+            learned_walls=learned,
         )
         self._nav_cache_key = key
         self._nav_cache = result

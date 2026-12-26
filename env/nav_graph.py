@@ -10,11 +10,13 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
+from env.collision_gen1 import _DELTA
 from env.geography_gen1 import flood
 from env.pokered_names import MAP_NAMES
 
 _MAX_CHAIN_HOPS = 8
 _REVERSE = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
+_CONNECTION_OUT = {"north": "UP", "south": "DOWN", "west": "LEFT", "east": "RIGHT"}
 
 
 def map_ports(cached: dict[str, Any]) -> list[dict[str, Any]]:
@@ -60,6 +62,7 @@ def query_reachability(
     live_crossings: dict[str, list[tuple[int, int]]] | None = None,
     static_walls: set[str] | None = None,
     blocked_tiles: set[tuple[int, int]] | None = None,
+    learned_walls: set[str] | None = None,
 ) -> dict[str, Any]:
     """Label current-map exits and connections from `(x, y)`."""
     maps = geography.get("maps") if isinstance(geography, dict) else None
@@ -73,6 +76,7 @@ def query_reachability(
         live_connections,
         live_crossings,
         live_bounds,
+        learned_walls,
     )
     warp_tiles = frozenset(
         (int(w["x"]), int(w["y"]))
@@ -118,6 +122,11 @@ def query_reachability(
             live_bounds,
             warp_tiles,
             blocked_tiles or set(),
+            static_walls,
+            maps,
+            live_map,
+            map_id,
+            live_flood,
         )
 
     connections: dict[str, dict[str, Any]] = {}
@@ -139,6 +148,11 @@ def query_reachability(
             live_bounds,
             warp_tiles,
             blocked_tiles or set(),
+            static_walls,
+            maps,
+            live_map,
+            map_id,
+            live_flood,
         )
 
     return {
@@ -172,24 +186,10 @@ def door_for_tile(result: dict[str, Any], tx: int, ty: int) -> dict[str, Any] | 
     start_reach = result.get("start_reach") or set()
     if (tx, ty) in start_reach:
         return None
-    live_walls = result.get("live_walls") or set()
-    live_hops = result.get("live_hops") or {}
-    live_bounds = result.get("live_bounds")
-    warp_tiles = result.get("warp_tiles") or frozenset()
-    if not isinstance(live_bounds, tuple):
-        return None
-    target_reach = flood((tx, ty), live_walls, live_hops, live_bounds, warp_tiles)
     found = result.get("found") or {}
-    best: dict[str, Any] | None = None
-    arrivals = found.get("arrivals") or {}
-    for tile, decision in arrivals.items():
-        if tile not in target_reach and tile != (tx, ty):
-            continue
-        if decision.get("kind") != "via":
-            continue
-        if best is None or len(decision.get("chain_hops") or []) < len(best.get("chain_hops") or []):
-            best = decision
-    if best is None:
+    tiles = found.get("tiles") or found.get("arrivals") or {}
+    best = tiles.get((tx, ty))
+    if not isinstance(best, dict) or best.get("kind") != "via":
         return None
     door = best.get("door")
     if not isinstance(door, tuple):
@@ -208,6 +208,7 @@ def _live_map_view(
     live_connections: dict[str, str],
     live_crossings: dict[str, list[tuple[int, int]]] | None,
     bounds: tuple[int, int],
+    learned_walls: set[str] | None = None,
 ) -> dict[str, Any]:
     cached_map = cached if isinstance(cached, dict) else {}
     warps = [dict(w) for w in (cached_map.get("warps") or []) if isinstance(w, dict)]
@@ -224,6 +225,13 @@ def _live_map_view(
         if live_crossings is not None and direction in live_crossings:
             allowed = set(live_crossings[direction])
             edges = [edge for edge in edges if (edge.get("x"), edge.get("y")) in allowed]
+        outward = _CONNECTION_OUT.get(direction)
+        if learned_walls and outward:
+            edges = [
+                edge
+                for edge in edges
+                if f"{edge.get('x')},{edge.get('y')},{outward}" not in learned_walls
+            ]
         dest = spec.get("dest")
         connections[direction] = {"name": name, "dest": dest, "edges": edges}
     view = {
@@ -246,31 +254,42 @@ def _search(
     live_flood,
 ) -> dict[str, Any]:
     arrivals: dict[tuple[int, int], dict[str, Any]] = {}
+    tiles: dict[tuple[int, int], dict[str, Any]] = {}
     visited_seeds: set[tuple[int, int, int]] = set()
     queue: deque[dict[str, Any]] = deque()
+
+    def remember(
+        store: dict[tuple[int, int], dict[str, Any]],
+        tile: tuple[int, int],
+        chain_hops: list[str],
+        door: tuple[int, int] | None,
+    ) -> None:
+        previous = store.get(tile)
+        shorter = previous is None or (
+            chain_hops
+            and previous.get("kind") == "via"
+            and len(chain_hops) < len(previous.get("chain_hops") or [])
+        )
+        if previous is None or (not chain_hops) or shorter:
+            store[tile] = {
+                "kind": "direct" if not chain_hops else "via",
+                "chain_hops": list(chain_hops),
+                "chain": " -> ".join(chain_hops),
+                "door": door,
+            }
 
     def enqueue_current(
         reach: set[tuple[int, int]],
         chain_hops: list[str],
         door: tuple[int, int] | None,
     ) -> None:
+        for tile in reach:
+            remember(tiles, tile, chain_hops, door)
         for port in live_map["ports"]:
             tile = (port["x"], port["y"])
             if tile not in reach:
                 continue
-            previous = arrivals.get(tile)
-            shorter = previous is None or (
-                chain_hops
-                and previous.get("kind") == "via"
-                and len(chain_hops) < len(previous.get("chain_hops") or [])
-            )
-            if previous is None or (not chain_hops) or shorter:
-                arrivals[tile] = {
-                    "kind": "direct" if not chain_hops else "via",
-                    "chain_hops": list(chain_hops),
-                    "chain": " -> ".join(chain_hops),
-                    "door": door,
-                }
+            remember(arrivals, tile, chain_hops, door)
             seed = (start_map, tile[0], tile[1])
             if seed in visited_seeds:
                 continue
@@ -338,10 +357,14 @@ def _search(
                 )
 
     # Direct labels win over a longer via-route back to the same tile.
-    for tile, decision in list(arrivals.items()):
+    direct = {"kind": "direct", "chain_hops": [], "chain": "", "door": None}
+    for tile in list(arrivals):
         if tile in start_reach:
-            arrivals[tile] = {"kind": "direct", "chain_hops": [], "chain": "", "door": None}
-    return {"arrivals": arrivals}
+            arrivals[tile] = dict(direct)
+    for tile in list(tiles):
+        if tile in start_reach:
+            tiles[tile] = dict(direct)
+    return {"arrivals": arrivals, "tiles": tiles}
 
 
 def _enqueue_static(
@@ -414,16 +437,33 @@ def _label_tile(
     bounds: tuple[int, int],
     warps: frozenset[tuple[int, int]],
     blocked_tiles: set[tuple[int, int]],
+    static_walls: set[str] | None,
+    maps: dict[str, Any],
+    live_map: dict[str, Any],
+    map_id: int,
+    live_flood,
 ) -> dict[str, Any]:
     if tile in start_reach:
         return {"kind": "direct"}
-    arrival = _via_in_component(
-        tile, found, walls, hops, bounds, warps
-    )
+    arrival = _via_tile(tile, found)
     if arrival is not None:
         return arrival
     reason = _reason(
-        tile, start, start_reach, static_reach, static_found, walls, hops, bounds, warps, blocked_tiles
+        tile,
+        start,
+        start_reach,
+        static_reach,
+        static_found,
+        walls,
+        hops,
+        bounds,
+        warps,
+        blocked_tiles,
+        static_walls,
+        maps,
+        live_map,
+        map_id,
+        live_flood,
     )
     return {"kind": "none", "reason": reason}
 
@@ -440,12 +480,17 @@ def _label_edges(
     bounds: tuple[int, int],
     warps: frozenset[tuple[int, int]],
     blocked_tiles: set[tuple[int, int]],
+    static_walls: set[str] | None,
+    maps: dict[str, Any],
+    live_map: dict[str, Any],
+    map_id: int,
+    live_flood,
 ) -> dict[str, Any]:
     if any(tile in start_reach for tile in edges):
         return {"kind": "direct"}
     best = None
     for tile in edges:
-        arrival = _via_in_component(tile, found, walls, hops, bounds, warps)
+        arrival = _via_tile(tile, found)
         if arrival is not None:
             if best is None or len(arrival.get("chain_hops") or []) < len(best.get("chain_hops") or []):
                 best = arrival
@@ -454,32 +499,32 @@ def _label_edges(
     reason = None
     for tile in edges:
         reason = _reason(
-            tile, start, start_reach, static_reach, static_found, walls, hops, bounds, warps, blocked_tiles
+            tile,
+            start,
+            start_reach,
+            static_reach,
+            static_found,
+            walls,
+            hops,
+            bounds,
+            warps,
+            blocked_tiles,
+            static_walls,
+            maps,
+            live_map,
+            map_id,
+            live_flood,
         )
         if reason:
             break
     return {"kind": "none", "reason": reason}
 
 
-def _via_in_component(
-    tile: tuple[int, int],
-    found: dict[str, Any],
-    walls: set[str],
-    hops: dict[tuple[int, int, str], tuple[int, int]],
-    bounds: tuple[int, int],
-    warps: frozenset[tuple[int, int]],
-) -> dict[str, Any] | None:
-    arrival = (found.get("arrivals") or {}).get(tile)
+def _via_tile(tile: tuple[int, int], found: dict[str, Any]) -> dict[str, Any] | None:
+    arrival = (found.get("tiles") or found.get("arrivals") or {}).get(tile)
     if arrival and arrival.get("kind") == "via":
         return arrival
-    reach = flood(tile, walls, hops, bounds, warps)
-    best = None
-    for port, decision in (found.get("arrivals") or {}).items():
-        if decision.get("kind") != "via" or port not in reach:
-            continue
-        if best is None or len(decision.get("chain_hops") or []) < len(best.get("chain_hops") or []):
-            best = decision
-    return best
+    return None
 
 
 def _reason(
@@ -493,16 +538,37 @@ def _reason(
     bounds: tuple[int, int],
     warps: frozenset[tuple[int, int]],
     blocked_tiles: set[tuple[int, int]],
+    static_walls: set[str] | None,
+    maps: dict[str, Any],
+    live_map: dict[str, Any],
+    map_id: int,
+    live_flood,
 ) -> str | None:
     static_ok = bool(static_reach is not None and tile in static_reach)
     if static_found is not None:
-        arrival = (static_found.get("arrivals") or {}).get(tile)
+        arrival = (static_found.get("tiles") or static_found.get("arrivals") or {}).get(tile)
         if arrival and arrival.get("kind") in {"direct", "via"}:
             static_ok = True
+        elif tile in ((static_found.get("arrivals") or {})):
+            arrival = static_found["arrivals"].get(tile)
+            if arrival and arrival.get("kind") in {"direct", "via"}:
+                static_ok = True
     if static_ok:
         if blocked_tiles:
-            blocker = next(iter(sorted(blocked_tiles)))
-            return f"blocked by person at ({blocker[0]},{blocker[1]})"
+            blocker = _isolating_blocker(
+                tile,
+                start,
+                blocked_tiles,
+                static_walls,
+                maps,
+                live_map,
+                map_id,
+                hops,
+                bounds,
+                warps,
+            )
+            if blocker is not None:
+                return f"blocked by person at ({blocker[0]},{blocker[1]})"
         return "blocked"
     if hops:
         climb = dict(hops)
@@ -510,6 +576,67 @@ def _reason(
         reverse = flood(tile, walls, climb, bounds, warps)
         if start in reverse and tile not in start_reach:
             return "ledge is one-way"
+    return None
+
+
+def _occupy(walls: set[str], tiles: set[tuple[int, int]]) -> set[str]:
+    occupied = set(walls)
+    for ox, oy in tiles:
+        for direction, (dx, dy) in _DELTA.items():
+            occupied.add(f"{ox - dx},{oy - dy},{direction}")
+            occupied.add(f"{ox},{oy},{direction}")
+    return occupied
+
+
+def _tile_open(
+    tile: tuple[int, int],
+    start: tuple[int, int],
+    walls: set[str],
+    maps: dict[str, Any],
+    live_map: dict[str, Any],
+    map_id: int,
+    hops: dict[tuple[int, int, str], tuple[int, int]],
+    bounds: tuple[int, int],
+    warps: frozenset[tuple[int, int]],
+) -> bool:
+    floods: dict[tuple[int, int], set[tuple[int, int]]] = {}
+
+    def local_flood(origin: tuple[int, int], _walls: set[str]) -> set[tuple[int, int]]:
+        cached = floods.get(origin)
+        if cached is None:
+            cached = flood(origin, walls, hops, bounds, warps)
+            floods[origin] = cached
+        return cached
+
+    reach = local_flood(start, walls)
+    if tile in reach:
+        return True
+    found = _search(maps, live_map, map_id, reach, walls, local_flood)
+    arrival = (found.get("tiles") or {}).get(tile) or (found.get("arrivals") or {}).get(tile)
+    return bool(arrival and arrival.get("kind") in {"direct", "via"})
+
+
+def _isolating_blocker(
+    tile: tuple[int, int],
+    start: tuple[int, int],
+    blocked_tiles: set[tuple[int, int]],
+    static_walls: set[str] | None,
+    maps: dict[str, Any],
+    live_map: dict[str, Any],
+    map_id: int,
+    hops: dict[tuple[int, int, str], tuple[int, int]],
+    bounds: tuple[int, int],
+    warps: frozenset[tuple[int, int]],
+) -> tuple[int, int] | None:
+    if static_walls is None:
+        return None
+    causal: list[tuple[int, int]] = []
+    for blocker in sorted(blocked_tiles):
+        walls = _occupy(static_walls, blocked_tiles - {blocker})
+        if _tile_open(tile, start, walls, maps, live_map, map_id, hops, bounds, warps):
+            causal.append(blocker)
+    if len(causal) == 1:
+        return causal[0]
     return None
 
 
