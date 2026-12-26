@@ -227,6 +227,7 @@ _FAKE_HWY = 0xFFB0
 _FAKE_FACING = 0xC109
 _FAKE_PLAY_HOURS = 0xDA40
 _FAKE_PLAY_MINUTES = 0xDA41
+_FAKE_BADGES = 0xD356
 _FAKE_PLAY_TIME = (75, 28)
 
 
@@ -259,6 +260,7 @@ def _write_eval_sym(path: Path, base: Path) -> None:
                 f"00:{_FAKE_FACING:04X} wSpritePlayerStateData1FacingDirection",
                 f"00:{_FAKE_PLAY_HOURS:04X} wPlayTimeHours",
                 f"00:{_FAKE_PLAY_MINUTES:04X} wPlayTimeMinutes",
+                f"00:{_FAKE_BADGES:04X} wObtainedBadges",
                 "",
             ]
         ),
@@ -481,7 +483,8 @@ def test_replay_fails_when_memory_seed_notes_are_not_loaded(
         encoding="utf-8",
     )
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
-    with pytest.raises(SystemExit, match="loaded 0 active\\+archived notes"):
+    llm = _FakeLLM()
+    with pytest.raises(SystemExit, match="seed was rejected"):
         run_replay(
             state_path=state_path,
             rom_path=rom,
@@ -489,6 +492,99 @@ def test_replay_fails_when_memory_seed_notes_are_not_loaded(
             turns=1,
             memory_path=seed_memory,
             emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
-            llm=_FakeLLM(),
+            llm=llm,
             sym_path=tmp_path / "pokered.sym",
         )
+    assert llm.calls == 0
+
+
+def test_replay_fails_when_note_free_memory_seed_is_rejected(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    _write_eval_sym(tmp_path / "pokered.sym", fake_sym)
+    state_path = tmp_path / "bill.state"
+    EvalFakeEmulator(rom).save_state(state_path)
+    seed_memory = tmp_path / "maps-only.memory.json"
+    seed_memory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rom": "pokeblue",
+                "play_time": "75:28",
+                "notes": "",
+                "world": {"88": {"name": "BillsHouse"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    llm = _FakeLLM()
+    with pytest.raises(SystemExit, match="seed was rejected"):
+        run_replay(
+            state_path=state_path,
+            rom_path=rom,
+            out_dir=tmp_path / "eval-out",
+            turns=1,
+            memory_path=seed_memory,
+            emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+            llm=llm,
+            sym_path=tmp_path / "pokered.sym",
+        )
+    assert llm.calls == 0
+
+
+def test_replay_until_objective_uses_seeded_world_at_turn_zero(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    _write_eval_sym(tmp_path / "pokered.sym", fake_sym)
+    state_path = tmp_path / "pewter.state"
+    seed_emu = EvalFakeEmulator(rom)
+    seed_emu.map_id = 2
+    seed_emu.x = 10
+    seed_emu.y = 12
+    seed_emu._sync_memory()
+    seed_emu.save_state(state_path)
+
+    seed_memory = tmp_path / "cerulean-visit.memory.json"
+    seed_memory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rom": "pokered",
+                "play_time": "75:29",
+                "play_minutes": 75 * 60 + 29,
+                "notes": "Misty is in Cerulean Gym",
+                "world": {"65": {"name": "CeruleanGym"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def factory(_rom: Path, _sym: Path | None) -> EvalFakeEmulator:
+        emu = EvalFakeEmulator(_rom)
+        emu.memory[_FAKE_BADGES] = 0x01  # Boulder: current milestone is Cascade
+        return emu
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "openrouter")
+    llm = _FakeLLM()
+    metrics = run_replay(
+        state_path=state_path,
+        rom_path=rom,
+        out_dir=tmp_path / "eval-out",
+        turns=1,
+        memory_path=seed_memory,
+        until_objective="route3",
+        emulator_factory=factory,
+        llm=llm,
+        sym_path=tmp_path / "pokered.sym",
+    )
+
+    assert metrics["notes_active"] == 1
+    assert metrics["target_reached"] is False
+    assert metrics["turns"] == 1
+    assert llm.calls >= 1

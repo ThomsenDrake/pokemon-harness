@@ -75,6 +75,8 @@ class EvalGymAgent(GymAgent):
         self.eval_notes_archived_start: int | None = None
         self._eval_memory_play_time_bypass: str | None = None
         self._eval_memory_seed_logged = False
+        self.eval_memory_seed_applied = False
+        self.eval_memory_seed_rejected_reason: str | None = None
 
     def _durable_memory_mismatch_reason(
         self, stored: dict[str, Any], current: dict[str, Any]
@@ -90,13 +92,19 @@ class EvalGymAgent(GymAgent):
         ):
             self._eval_memory_play_time_bypass = reason
             return None
+        if self.force_memory_seed and reason:
+            self.eval_memory_seed_rejected_reason = reason
         return reason
 
     def _maybe_restore_durable_memory(self, state: dict[str, Any] | None = None) -> None:
         was_applied = self._durable_memory_applied
+        pending_before = self._durable_memory_pending
         super()._maybe_restore_durable_memory(state)
         if was_applied or not self._durable_memory_applied:
             return
+        if pending_before is None or self.eval_memory_seed_rejected_reason:
+            return
+        self.eval_memory_seed_applied = True
         if self.eval_notes_active_start is None:
             self.eval_notes_active_start = len(self._active_note_records())
             self.eval_notes_archived_start = self._archived_note_count()
@@ -353,6 +361,38 @@ def note_counts_from_memory(payload: dict[str, Any] | None) -> tuple[int, int]:
     return active, archived
 
 
+def require_eval_memory_seed(
+    agent: EvalGymAgent,
+    *,
+    memory_path: Path | None,
+    eval_memory: Path,
+    allow_deferred: bool,
+) -> None:
+    """Abort when an explicit --memory seed was rejected or never applied."""
+    if memory_path is None:
+        return
+    if agent.eval_memory_seed_rejected_reason:
+        raise SystemExit(
+            f"--memory seed was rejected: {agent.eval_memory_seed_rejected_reason}"
+        )
+    if agent.eval_memory_seed_applied:
+        seed_payload = load_memory_file(eval_memory) or {}
+        seed_active, seed_archived = note_counts_from_memory(seed_payload)
+        loaded = int(agent.eval_notes_active_start or 0) + int(
+            agent.eval_notes_archived_start or 0
+        )
+        if seed_active + seed_archived > 0 and loaded == 0:
+            raise SystemExit(
+                "--memory seed had "
+                f"{seed_active + seed_archived} notes/records but replay "
+                "loaded 0 active+archived notes"
+            )
+        return
+    if allow_deferred and not agent._durable_memory_applied:
+        return
+    raise SystemExit("--memory seed was not applied")
+
+
 def _publish_staging(staging: Path, out_dir: Path) -> None:
     for name in PUBLISH_NAMES:
         dest = out_dir / name
@@ -449,10 +489,18 @@ def run_replay(
             agent.force_memory_seed = memory_path is not None
             if llm is not None:
                 agent._llm = llm
+            # Restore before the turn-zero target check so --until-objective
+            # sees the seeded world, and reject a bad seed before any model call.
+            agent._prepare_durable_memory()
+            agent._maybe_restore_durable_memory()
+            require_eval_memory_seed(
+                agent,
+                memory_path=memory_path,
+                eval_memory=eval_memory,
+                allow_deferred=True,
+            )
             start = agent._eval_snapshot()
             if agent._eval_target_reached(start):
-                agent._prepare_durable_memory()
-                agent._maybe_restore_durable_memory()
                 metrics = compute_metrics(
                     [],
                     until_map=until_map,
@@ -472,20 +520,14 @@ def run_replay(
                     prompt_tokens=agent.eval_prompt_tokens,
                     completion_tokens=agent.eval_completion_tokens,
                 )
-            if agent.eval_notes_active_start is None:
-                agent._prepare_durable_memory()
-                agent._maybe_restore_durable_memory()
+            require_eval_memory_seed(
+                agent,
+                memory_path=memory_path,
+                eval_memory=eval_memory,
+                allow_deferred=False,
+            )
             notes_active = int(agent.eval_notes_active_start or 0)
             notes_archived = int(agent.eval_notes_archived_start or 0)
-            if memory_path is not None:
-                seed_payload = load_memory_file(eval_memory) or {}
-                seed_active, seed_archived = note_counts_from_memory(seed_payload)
-                if seed_active + seed_archived > 0 and notes_active + notes_archived == 0:
-                    raise SystemExit(
-                        "--memory seed had "
-                        f"{seed_active + seed_archived} notes/records but replay "
-                        "loaded 0 active+archived notes"
-                    )
             metrics["notes_active"] = notes_active
             metrics["notes_archived"] = notes_archived
             metrics["model"] = chosen_model
