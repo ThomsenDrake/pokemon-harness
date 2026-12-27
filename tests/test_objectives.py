@@ -224,7 +224,7 @@ def test_thunder_journey_and_early_hm(cerulean):
     (4, 6, [], [0x48], "fuji"),
     (4, 4, [296], [], "snorlax"),
     (5, 10, [1935], [], "saffron-gym"),
-    (6, 7, [2176], [], "surf-user"),
+    (6, 7, [2176], [0x04], "surf-user"),
     (6, 8, [], [0x2B], "cinnabar-gym"),
     (7, 45, [], [], "earth-badge"),
     (8, 7, [568], [], "strength"),
@@ -262,9 +262,11 @@ def test_hm_objective_requires_compatible_party_species(
     cerulean.update({
         0xD356: (1 << badges) - 1,
         0xD35E: location,
-        0xD31D: 1,
+        0xD31D: 2,
         0xD31E: item,
         0xD31F: 1,
+        0xD320: 0x04,
+        0xD321: 1,
         0xD164: species,
         0xD16B: species,
     })

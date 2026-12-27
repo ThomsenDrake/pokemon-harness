@@ -4493,6 +4493,10 @@ class GymAgent(PokemonAgent):
                 from_there = (described or {}).get("from_there") if described else ""
                 if from_there:
                     item += f"; from there: {from_there}"
+                    item += (
+                        f"; transit: walk to ({ex},{ey}) inside "
+                        f"{status.get('map_name') or 'this map'} and exit at {dest}"
+                    )
             parts.append(item)
         return parts
 

@@ -138,6 +138,11 @@ HM_TEACH_ROUTE = (
     "The POKEMON menu has no teach option."
 )
 HM_TEACH_OBJECTIVES = {"cut", "cut-user", "surf", "surf-user", "strength", "strength-user"}
+POKE_BALL_ITEM = 0x04
+POKE_BALL_PRICE = 200
+CATCH_USER_OBJECTIVES = ("cut-user", "surf-user", "strength-user")
+BUY_BALL_OBJECTIVES = {f"{key}-buy-balls": key for key in CATCH_USER_OBJECTIVES}
+CATCH_ROUTE = "Engage wild battles and throw a Poke Ball; do not flee."
 
 
 @dataclass(frozen=True)
@@ -210,9 +215,15 @@ STEPS = {
                     "Use the southern dock, then explore the upper decks beyond the rival."),
     "cut": Step("Teach Cut to a party member", "HM01 contains Cut.", "Check HM01 in the bag.",
                 "A compatible Pokemon must know the move.", "Use HM01 from the ITEM menu on a compatible party Pokemon."),
+    "cut-user-buy-balls": Step("Get a Poke Ball for Cut",
+                               "HM01 is in the bag, but the party cannot learn Cut and the bag has no Poke Balls.",
+                               "Cerulean and Vermilion Marts sell Poke Balls for ₽200 each.",
+                               "A catch requires item 0x04 and enough money.",
+                               "Check MONEY, earn ₽200 if needed, then buy one Poke Ball at Cerulean or Vermilion Mart."),
     "cut-user": Step("Find a Pokemon that can learn Cut", "HM01 is in the bag, but the party cannot learn it.",
-                     "Routes 5 and 6 have compatible wild Pokemon.", "The current party has no Cut user.",
-                     "Catch Oddish (Red) or Bellsprout (Blue) on Route 5 or 6, or swap in a Cut user from the PC."),
+                     "Routes 24 and 25 north of Cerulean have compatible wild Pokemon; Routes 5 and 6 are alternatives.",
+                     "The current party has no Cut user.",
+                     "Go north to Route 24/25 for Bellsprout (Blue) or Oddish (Red); Routes 5 and 6 also have Bellsprout. Catch it or swap in a Cut user from the PC."),
     "vermilion-gym": Step("Enter Vermilion Gym", "Explore the port.", "Find the small tree by the Gym.",
                           "Cut clears small trees outside battle.", "Look in the southwest and check the tree from beside it."),
     "thunder-badge": Step("Beat Lt. Surge", "Vermilion Gym.", "Inspect the trash cans.",
@@ -255,6 +266,11 @@ STEPS = {
                     "The Safari visit has a step limit.", "Look in the west area beyond the north area."),
     "surf": Step("Teach Surf to a party member", "HM03 contains Surf.", "Check the bag.",
                  "A compatible Pokemon must know Surf.", "Check party compatibility and PC storage for HM03."),
+    "surf-user-buy-balls": Step("Get a Poke Ball for Surf",
+                                "HM03 is in the bag, but the party cannot learn Surf and the bag has no Poke Balls.",
+                                "Cerulean and Vermilion Marts sell Poke Balls for ₽200 each.",
+                                "A catch requires item 0x04 and enough money.",
+                                "Check MONEY, earn ₽200 if needed, then buy one Poke Ball at Cerulean or Vermilion Mart."),
     "surf-user": Step("Find a Pokemon that can learn Surf", "HM03 is in the bag, but the party cannot learn it.",
                       "Route 12 has compatible fishing encounters.", "The current party has no Surf user.",
                       "Get the Super Rod on Route 12, fish there for Tentacool, Krabby, or Goldeen, or swap in a Surf user from the PC."),
@@ -278,6 +294,11 @@ STEPS = {
                         "The Warden needs his Gold Teeth.", "Look east of the Center in southern Fuchsia."),
     "strength": Step("Teach Strength to a party member", "HM04 contains Strength.", "Check the bag.",
                      "A compatible Pokemon must know Strength.", "Check party compatibility and PC storage for HM04."),
+    "strength-user-buy-balls": Step("Get a Poke Ball for Strength",
+                                    "HM04 is in the bag, but the party cannot learn Strength and the bag has no Poke Balls.",
+                                    "Cerulean and Vermilion Marts sell Poke Balls for ₽200 each.",
+                                    "A catch requires item 0x04 and enough money.",
+                                    "Check MONEY, earn ₽200 if needed, then buy one Poke Ball at Cerulean or Vermilion Mart."),
     "strength-user": Step("Find a Pokemon that can learn Strength", "HM04 is in the bag, but the party cannot learn it.",
                           "Rock Tunnel has compatible wild Pokemon.", "The current party has no Strength user.",
                           "Catch Geodude, Machop, or Onix in Rock Tunnel, or swap in a Strength user from the PC."),
@@ -374,6 +395,7 @@ class Objective:
     # Use the same validated snapshot for selection and exploration tracking.
     bits: int = field(default=0, repr=False, compare=False)
     maps: tuple[int, ...] = field(default=(), repr=False, compare=False)
+    money: int | None = field(default=None, repr=False, compare=False)
 
     @property
     def step(self) -> Step:
@@ -391,6 +413,21 @@ class Objective:
         if tier >= 2 and self.key != "complete":
             hint = (step.landmark, step.blocker, step.navigation)[tier - 2]
             lines.append(f"HINT: {hint}")
+        if self.key in BUY_BALL_OBJECTIVES:
+            original = BUY_BALL_OBJECTIVES[self.key]
+            if self.money is not None and self.money >= POKE_BALL_PRICE:
+                lines.append(
+                    f"POKE BALL: Buy 1 for ₽{POKE_BALL_PRICE} at Cerulean or Vermilion Mart "
+                    f"(money ₽{self.money}). Then resume {original}."
+                )
+            else:
+                money = "unknown" if self.money is None else f"₽{self.money}"
+                lines.append(
+                    f"POKE BALL: Cannot buy yet: 1 costs ₽{POKE_BALL_PRICE}; money {money}. "
+                    f"Earn enough first, then buy at Cerulean or Vermilion Mart. Then resume {original}."
+                )
+        if self.key in CATCH_USER_OBJECTIVES:
+            lines.append(f"CATCH ROUTE: {CATCH_ROUTE}")
         if self.key in HM_TEACH_OBJECTIVES:
             lines.append(f"HM ROUTE: {HM_TEACH_ROUTE}")
         lines.append("Focus on the current objective and resume it after interruptions.")
@@ -439,14 +476,19 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
     moves = _party_move_names(status)
     done = list(status.get("badges") or [])
     chapter = milestone.split("-")[0].title() + " Badge"
+    raw_money = status.get("money")
+    money = raw_money if isinstance(raw_money, int) else None
 
     def flag(index: int) -> bool:
         return bool(events & (1 << index))
 
     def goal(key: str, **advances: bool) -> Objective:
         progress = tuple(k for k, value in advances.items() if value)
+        if key in CATCH_USER_OBJECTIVES and POKE_BALL_ITEM not in bag:
+            key = f"{key}-buy-balls"
         return Objective(
-            key, chapter, tuple(done), progress, bits=events, maps=OBJECTIVE_MAPS.get(key, ())
+            key, chapter, tuple(done), progress, bits=events, maps=OBJECTIVE_MAPS.get(key, ()),
+            money=money if key in BUY_BALL_OBJECTIVES else None,
         )
 
     def gym(key: str, room: int) -> Objective:
