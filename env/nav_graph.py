@@ -423,7 +423,9 @@ def _search(
                 next_hops = chain_hops + [f"({take[0]},{take[1]})", dest_name]
                 if dest_map == start_map:
                     if chain_hops:
-                        next_hops = chain_hops + [f"exit ({lx},{ly})"]
+                        next_hops = chain_hops + [
+                            f"walk to ({take[0]},{take[1]}) and exit at {dest_name} ({lx},{ly})"
+                        ]
                     else:
                         next_hops = [f"({take[0]},{take[1]})", dest_name, f"exit ({lx},{ly})"]
                     land_reach = live_flood((lx, ly), live_walls)

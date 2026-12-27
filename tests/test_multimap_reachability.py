@@ -108,10 +108,11 @@ def test_cerulean_back_door_and_route_5_are_reachable_through_the_trashed_house(
     assert "(27,11) -> Cerulean Trashed House reachable" in exits
     assert (
         "(27,9) -> Cerulean Trashed House reachable via "
-        "(27,11) -> Cerulean Trashed House -> exit (27,9)"
+        "(27,11) -> Cerulean Trashed House -> walk to (3,0) and exit at Cerulean City (27,9)"
     ) in exits
     assert (
-        "south -> Route 5 (reachable via (27,11) -> Cerulean Trashed House -> exit (27,9))"
+        "south -> Route 5 (reachable via (27,11) -> Cerulean Trashed House -> "
+        "walk to (3,0) and exit at Cerulean City (27,9))"
         in conns
     )
     assert "south -> Route 5 (not reachable from here)" not in conns
@@ -216,7 +217,10 @@ def test_one_way_warp_does_not_open_the_return_pocket() -> None:
     text_a = _observe(agent, from_a, 1, 1)
     exits_a = _line(text_a, "EXITS on this map:")
     assert "(1,1) -> Drop House reachable" in exits_a
-    assert "(5,1) -> outside (unknown) reachable via (1,1) -> Drop House -> exit (5,1)" in exits_a
+    assert (
+        "(5,1) -> outside (unknown) reachable via (1,1) -> Drop House -> "
+        "walk to (1,1) and exit at Split Yard (5,1)" in exits_a
+    )
 
     from_b = dict(from_a)
     text_b = _observe(make_agent(), from_b, 5, 1)
