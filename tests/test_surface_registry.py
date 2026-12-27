@@ -32,6 +32,47 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SYMBOL_WINDOW = 120
 
 EXPECTED_FIELD_IDS = {f"O{i}" for i in range(1, 30)} | {f"S{i}" for i in range(1, 6)}
+
+# Exact ID-to-name mapping from the accepted model-surface inventory
+# (research-model-surface §2). O18 groups failed-goto and pending-goto;
+# O29 is the per-turn tool-call suffix split out of S5.
+EXPECTED_FIELD_NAMES = {
+    "O1": "location",
+    "O2": "control",
+    "O3": "facing_in_front",
+    "O4": "on_screen_text",
+    "O5": "last_input",
+    "O6": "recent_interactions",
+    "O7": "party",
+    "O8": "money_badges",
+    "O9": "story_progress",
+    "O10": "bag_key_items",
+    "O11": "save_hints",
+    "O12": "cutscene_notice",
+    "O13": "battle_state",
+    "O14": "menu_yes_no",
+    "O15": "exits",
+    "O16": "connections",
+    "O17": "visible_objects",
+    "O18": "navigation_memory",
+    "O19": "visited_maps",
+    "O20": "explored_coverage",
+    "O21": "known_walls",
+    "O22": "loop_detected",
+    "O23": "circuit_breaker",
+    "O24": "route_loop",
+    "O25": "recent_events",
+    "O26": "notes",
+    "O27": "human_steer",
+    "O28": "goal_objective",
+    "O29": "tool_call_suffix",
+    "S1": "screenshot",
+    "S2": "system_prompt",
+    "S3": "history",
+    "S4": "tool_result_payloads",
+    "S5": "injected_nudges",
+}
+
 EXPECTED_TOOLS = {"move", "goto", "press", "battle_move", "take_starter", "run_away", "note"}
 KNOWLEDGE_EMBEDDED_TOOLS = {"goto", "battle_move", "take_starter"}
 
@@ -63,6 +104,11 @@ def test_observation_field_coverage_is_complete():
     assert len(ids) == len(EXPECTED_FIELD_IDS), "duplicate observation-field ids"
 
 
+def test_exact_id_to_name_mapping_matches_the_accepted_inventory():
+    actual = {field["id"]: field["name"] for field in OBSERVATION_FIELDS}
+    assert actual == EXPECTED_FIELD_NAMES
+
+
 def test_tool_coverage_is_exactly_the_seven_tools():
     names = [tool["name"] for tool in TOOL_REGISTRY]
     assert set(names) == EXPECTED_TOOLS
@@ -88,8 +134,8 @@ def test_observation_field_required_fields(field):
     assert isinstance(field["notes"], str)
 
 
-def test_provenance_enum_covers_the_plan_tags():
-    for tag in (
+def test_provenance_enum_is_exactly_the_seven_plan_tags():
+    assert set(PROVENANCE_ENUM) == {
         "screen-visible",
         "ram-only",
         "rom-derived",
@@ -97,24 +143,33 @@ def test_provenance_enum_covers_the_plan_tags():
         "harness-authored",
         "human-provided",
         "previous-run-memory",
-    ):
-        assert tag in PROVENANCE_ENUM
+    }
+    assert len(PROVENANCE_ENUM) == 7
 
 
 def test_conservative_classification_rules():
     by_name = {field["name"]: field for field in OBSERVATION_FIELDS}
-    # Task-mandated rules: durable learned state is previous-run memory, the
-    # note scratchpad gets the distinct model-authored tag, steer is human.
+    # Durable learned state is previous-run memory; the note scratchpad is
+    # model-authored but persists via checkpoints and the durable file, so it
+    # is previous-run-memory too (documented in its notes).
     assert by_name["known_walls"]["provenance"] == "previous-run-memory"
     assert by_name["visited_maps"]["provenance"] == "previous-run-memory"
-    assert by_name["notes"]["provenance"] == "model-authored-run-local-memory"
+    assert by_name["navigation_memory"]["provenance"] == "previous-run-memory"
+    assert by_name["notes"]["provenance"] == "previous-run-memory"
     assert by_name["human_steer"]["provenance"] == "human-provided"
     # Prescriptive text is harness-authored, not raw game data.
     assert by_name["goal_objective"]["provenance"] == "harness-authored"
     assert by_name["save_hints"]["provenance"] == "harness-authored"
-    # The model-authored tag is used for NOTES only.
-    tagged = [f["name"] for f in OBSERVATION_FIELDS if f["provenance"] == "model-authored-run-local-memory"]
-    assert tagged == ["notes"]
+    assert by_name["tool_call_suffix"]["provenance"] == "harness-authored"
+    # On-screen text is a RAM tile decode; only the S1 screenshot is
+    # screen-visible.
+    assert by_name["on_screen_text"]["provenance"] == "ram-only"
+    assert by_name["screenshot"]["provenance"] == "screen-visible"
+    # Harness-computed lines are harness-inferred, with prescriptive advice
+    # and/or durable persistence documented in notes.
+    assert by_name["explored_coverage"]["provenance"] == "harness-inferred"
+    for name in ("loop_detected", "circuit_breaker", "route_loop", "recent_events"):
+        assert by_name[name]["provenance"] == "harness-inferred", name
 
 
 # ── Tools ──

@@ -6,11 +6,13 @@ here is imported by the agent, the environment, or the UI, and importing this
 module has no emulator, network, filesystem-write, or model-facing side
 effects. Manifest emission, packages, and gating arrive in later PRs.
 
-Source refs are ``{file, line, symbol}`` triples: ``file`` is relative to the
-repository root, ``line`` is the 1-based line the ref was verified against,
-and ``symbol`` is an anchor string that must appear in the file near the cited
-line. Refs are meant to survive ordinary line drift; the tests resolve them
-with a generous window rather than exact line content.
+Entry IDs and grouping mirror the accepted model-surface inventory
+(research-model-surface §2): O1-O29 observation lines plus S1-S5 out-of-band
+channels. Source refs are ``{file, line, symbol}`` triples: ``file`` is
+relative to the repository root, ``line`` is the 1-based line the ref was
+verified against, and ``symbol`` is an anchor string that must appear in the
+file near the cited line. Refs are meant to survive ordinary line drift; the
+tests resolve them with a generous window rather than exact line content.
 """
 from __future__ import annotations
 
@@ -65,8 +67,6 @@ PROVENANCE_ENUM = (
     "harness-authored",
     "human-provided",
     "previous-run-memory",
-    # Distinct tag for the model-authored note() scratchpad (O28) only.
-    "model-authored-run-local-memory",
 )
 
 CADENCE_ENUM = ("every_turn", "conditional", "once_per_run")
@@ -82,8 +82,9 @@ def _ref(file: str, line: int, symbol: str) -> SourceRef:
 # ── Observation surface: 29 prompt lines (O1-O29) + 5 out-of-band channels (S1-S5) ──
 #
 # O-entries mirror the lines _observation_text / _perception_lines emit into the
-# per-turn observation text. S-entries are channels that reach the model outside
-# that text. All entries are enabled=true: they mirror current behavior.
+# per-turn observation text (IDs and grouping per the accepted inventory).
+# S-entries are channels that reach the model outside that text. All entries are
+# enabled=true: they mirror current behavior.
 
 OBSERVATION_FIELDS: list[ObservationField] = [
     {
@@ -119,8 +120,8 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "source": _ref(GYM_AGENT, 1677, "ON-SCREEN TEXT:"),
         "cadence": "conditional",
         "enabled": True,
-        "provenance": "screen-visible",
-        "notes": "Text rendered on the game screen, extracted from screen tiles (env/text_gen1.py).",
+        "provenance": "ram-only",
+        "notes": "Decoded from screen-tile RAM (env/text_gen1.py), not from the screenshot; only S1 is screen-visible.",
     },
     {
         "id": "O5",
@@ -142,15 +143,6 @@ OBSERVATION_FIELDS: list[ObservationField] = [
     },
     {
         "id": "O7",
-        "name": "human_steer",
-        "source": _ref(GYM_AGENT, 6394, "_format_steer_observation"),
-        "cadence": "conditional",
-        "enabled": True,
-        "provenance": "human-provided",
-        "notes": "HUMAN STEER text originates from a person via POST /api/harness/{id}/steer; HUMAN HINT is its aged form.",
-    },
-    {
-        "id": "O8",
         "name": "party",
         "source": _ref(GYM_AGENT, 1544, "PARTY"),
         "cadence": "every_turn",
@@ -159,7 +151,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Party WRAM reads (species, level, HP, status, moves); move names are ROM-derived lookups.",
     },
     {
-        "id": "O9",
+        "id": "O8",
         "name": "money_badges",
         "source": _ref(GYM_AGENT, 1550, "MONEY:"),
         "cadence": "every_turn",
@@ -168,7 +160,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Money and badge flags from WRAM; badge names are ROM-derived lookups.",
     },
     {
-        "id": "O10",
+        "id": "O9",
         "name": "story_progress",
         "source": _ref(GYM_OBSERVATION, 151, "_story_progress_line"),
         "cadence": "conditional",
@@ -177,7 +169,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Gen 1 story event flags (starter, parcel, pokedex, gyms) read from WRAM.",
     },
     {
-        "id": "O11",
+        "id": "O10",
         "name": "bag_key_items",
         "source": _ref(GYM_OBSERVATION, 184, "_format_bag_line"),
         "cadence": "conditional",
@@ -186,7 +178,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Bag/key-item WRAM reads; item names are ROM-derived lookups.",
     },
     {
-        "id": "O12",
+        "id": "O11",
         "name": "save_hints",
         "source": _ref(GYM_AGENT, 250, "SAVE_MENU_HINT"),
         "cadence": "conditional",
@@ -195,7 +187,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Prescriptive SAVE_MENU_HINT/AUTO_SAVE_HINT text (gym_agent.py:250-256); the battery-save condition is harness-inferred.",
     },
     {
-        "id": "O13",
+        "id": "O12",
         "name": "cutscene_notice",
         "source": _ref(GYM_AGENT, 1567, "CUTSCENE / SCRIPTED SCENE ACTIVE"),
         "cadence": "conditional",
@@ -204,7 +196,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Prescriptive advance-with-A text; the trigger (_input_locked, gym_agent.py:1505) is inferred from RAM lock flags.",
     },
     {
-        "id": "O14",
+        "id": "O13",
         "name": "battle_state",
         "source": _ref(GYM_AGENT, 1573, 'status.get("battle")'),
         "cadence": "conditional",
@@ -213,7 +205,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Battle WRAM state (enemy/own species, levels, HP, moves); species names are ROM-derived lookups.",
     },
     {
-        "id": "O15",
+        "id": "O14",
         "name": "menu_yes_no",
         "source": _ref(GYM_AGENT, 1584, "MENU: yes_no"),
         "cadence": "conditional",
@@ -222,7 +214,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Two-option menu detected from RAM menu state by _two_option_menu_ready.",
     },
     {
-        "id": "O16",
+        "id": "O15",
         "name": "exits",
         "source": _ref(GYM_AGENT, 4418, "_format_exits"),
         "cadence": "conditional",
@@ -231,7 +223,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Exit lists mined from ROM map headers (MAP_WARPS, env/pokered_names.py:739); learned warp landings are previous-run memory and reachability labels are harness-inferred.",
     },
     {
-        "id": "O17",
+        "id": "O16",
         "name": "connections",
         "source": _ref(GYM_AGENT, 4567, "_format_connections"),
         "cadence": "conditional",
@@ -240,7 +232,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Neighboring-map lists from ROM map headers (MAP_CONNECTIONS, env/pokered_names.py:954); reachability tags are harness-inferred.",
     },
     {
-        "id": "O18",
+        "id": "O17",
         "name": "visible_objects",
         "source": _ref(GYM_AGENT, 2209, "_format_visible_objects"),
         "cadence": "conditional",
@@ -249,25 +241,16 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Sprite positions from WRAM (also screen-visible via S1); background interactable kinds are ROM-derived (env/bg_events_gen1.py).",
     },
     {
-        "id": "O19",
-        "name": "failed_gotos",
+        "id": "O18",
+        "name": "navigation_memory",
         "source": _ref(GYM_AGENT, 3388, "_format_failed_gotos"),
         "cadence": "conditional",
         "enabled": True,
         "provenance": "previous-run-memory",
-        "notes": "Failed-goto records persist in serialize_history and the save-keyed durable memory file.",
+        "notes": "Groups the FAILED GOTOS line (_format_failed_gotos, gym_agent.py:3388) and the PREVIOUS NAVIGATION pending-goto line (_format_pending_goto, gym_agent.py:3548); both ride serialize_history and the save-keyed durable file. A pending goto is never auto-resumed.",
     },
     {
-        "id": "O20",
-        "name": "previous_navigation",
-        "source": _ref(GYM_AGENT, 3548, "_format_pending_goto"),
-        "cadence": "conditional",
-        "enabled": True,
-        "provenance": "previous-run-memory",
-        "notes": "The interrupted-goto record (_pending_goto) is durable memory; never auto-resumed.",
-    },
-    {
-        "id": "O21",
+        "id": "O19",
         "name": "visited_maps",
         "source": _ref(GYM_AGENT, 3061, "_format_visited_maps"),
         "cadence": "conditional",
@@ -276,16 +259,16 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Structured world memory (_world) of maps actually visited; durable across runs.",
     },
     {
-        "id": "O22",
+        "id": "O20",
         "name": "explored_coverage",
         "source": _ref(GYM_AGENT, 3604, "_format_explored"),
         "cadence": "conditional",
         "enabled": True,
-        "provenance": "previous-run-memory",
-        "notes": "EXPLORED/UNEXPLORED EDGES: visited-tile set (_tiles) is durable memory; the reachable set is a harness BFS over ROM-derived collision (env/collision_gen1.py:61).",
+        "provenance": "harness-inferred",
+        "notes": "EXPLORED/UNEXPLORED EDGES computed by a harness BFS over ROM-derived collision (read_collision_gen1, env/collision_gen1.py:61) plus previous-run tile memory (_tiles, durable).",
     },
     {
-        "id": "O23",
+        "id": "O21",
         "name": "known_walls",
         "source": _ref(GYM_AGENT, 3000, "_nearby_walls"),
         "cadence": "conditional",
@@ -294,58 +277,76 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "notes": "Terrain directions that failed before, learned from failed moves and persisted in durable memory.",
     },
     {
-        "id": "O24",
+        "id": "O22",
         "name": "loop_detected",
         "source": _ref(GYM_AGENT, 1616, "LOOP DETECTED"),
         "cadence": "conditional",
         "enabled": True,
-        "provenance": "harness-authored",
-        "notes": "Prescriptive anti-oscillation text; the trigger is harness-inferred from position history.",
+        "provenance": "harness-inferred",
+        "notes": "Loop trigger inferred from position history; the line text itself is prescriptive harness-authored advice.",
     },
     {
-        "id": "O25",
+        "id": "O23",
         "name": "circuit_breaker",
         "source": _ref(GYM_AGENT, 7462, "_format_circuit_breaker"),
         "cadence": "conditional",
         "enabled": True,
-        "provenance": "previous-run-memory",
-        "notes": "Factual breaker record (map, tile, action, count) is durable memory; the evidence line is a harness-computed summary.",
+        "provenance": "harness-inferred",
+        "notes": "Breaker record (map, tile, action, count) is harness-synced and persists in durable memory; the evidence line is a harness-computed summary.",
     },
     {
-        "id": "O26",
+        "id": "O24",
         "name": "route_loop",
         "source": _ref(GYM_AGENT, 2992, "_format_route_loop"),
         "cadence": "conditional",
         "enabled": True,
-        "provenance": "previous-run-memory",
-        "notes": "Latched ROUTE LOOP fact about repeated map crossings; durable memory.",
+        "provenance": "harness-inferred",
+        "notes": "Latched fact about repeated map crossings, harness-synced from map-transition history; persists in durable memory.",
     },
     {
-        "id": "O27",
+        "id": "O25",
         "name": "recent_events",
         "source": _ref(GYM_AGENT, 2276, "_format_recent_events"),
         "cadence": "conditional",
         "enabled": True,
-        "provenance": "previous-run-memory",
-        "notes": "Recent factual events (_recent_events, _wild_battles); durable memory.",
+        "provenance": "harness-inferred",
+        "notes": "Harness-recorded factual events (_recent_events, _wild_battles); persist in durable memory.",
     },
     {
-        "id": "O28",
+        "id": "O26",
         "name": "notes",
         "source": _ref(GYM_AGENT, 6081, "_format_notes"),
         "cadence": "conditional",
         "enabled": True,
-        "provenance": "model-authored-run-local-memory",
-        "notes": "The note() scratchpad: model-authored, run-local, stamped with turn/objective; persists via checkpoints and the durable file. Distinct tag per plan; archived notes surface only as a count.",
+        "provenance": "previous-run-memory",
+        "notes": "Model-authored via the note() tool, stamped with turn/objective; persists via checkpoints and the save-keyed durable file — not run-local. Archived notes surface only as a count.",
     },
     {
-        "id": "O29",
+        "id": "O27",
+        "name": "human_steer",
+        "source": _ref(GYM_AGENT, 6394, "_format_steer_observation"),
+        "cadence": "conditional",
+        "enabled": True,
+        "provenance": "human-provided",
+        "notes": "HUMAN STEER text originates from a person via POST /api/harness/{id}/steer; HUMAN HINT is its aged form.",
+    },
+    {
+        "id": "O28",
         "name": "goal_objective",
         "source": _ref(GYM_AGENT, 1639, "GOAL:"),
         "cadence": "every_turn",
         "enabled": True,
         "provenance": "harness-authored",
         "notes": "GOAL/CURRENT OBJECTIVE text rendered from harness/objectives.py and harness/meta.py — the assistance (P) surface.",
+    },
+    {
+        "id": "O29",
+        "name": "tool_call_suffix",
+        "source": _ref(GYM_AGENT, 7891, "Call exactly one tool."),
+        "cadence": "every_turn",
+        "enabled": True,
+        "provenance": "harness-authored",
+        "notes": "The per-turn 'Call exactly one tool.' suffix appended to the observation user message; prescriptive harness text, registered separately from S5 per the accepted inventory.",
     },
     {
         "id": "S1",
@@ -390,7 +391,7 @@ OBSERVATION_FIELDS: list[ObservationField] = [
         "cadence": "conditional",
         "enabled": True,
         "provenance": "harness-authored",
-        "notes": "Prescriptive harness text injected into the conversation: the per-turn 'Call exactly one tool.' suffix (gym_agent.py:7891), the 'Nothing happened' nudge (gym_agent.py:7997), and the truncation-retry prompt.",
+        "notes": "Prescriptive harness text injected into the conversation: the 'Nothing happened — you must call exactly one tool.' nudge (gym_agent.py:7997) and the truncation-retry prompt. The per-turn 'Call exactly one tool.' suffix is registered separately as O29.",
     },
 ]
 
@@ -449,7 +450,7 @@ TOOL_REGISTRY: list[ToolEntry] = [
         "implementation": _ref(GYM_AGENT, 5850, "_tool_run_away"),
         "knowledge_embedded": False,
         "knowledge_source": "none",
-        "notes": "Flee attempt in wild battles; no game knowledge embedded.",
+        "notes": "Flee attempt in wild battles; no game knowledge embedded (accepted plan §0-A2).",
     },
     {
         "id": "tool:note",
@@ -458,7 +459,7 @@ TOOL_REGISTRY: list[ToolEntry] = [
         "implementation": _ref(GYM_AGENT, 6427, "_tool_note"),
         "knowledge_embedded": False,
         "knowledge_source": "none",
-        "notes": "Model-authored scratchpad (add/replace/delete); feeds O28.",
+        "notes": "Model-authored scratchpad (add/replace/delete); feeds O26.",
     },
 ]
 
@@ -584,7 +585,7 @@ HARNESS_CONTROLS: list[HarnessControl] = [
         "klass": "human-input",
         "model_facing": False,
         "source": _ref("env/app.py", 310, "harness_steer"),
-        "notes": "POST /api/harness/{id}/steer enqueues steer:<message>, drained by PokemonAgent.take_steering (harness/agent.py:133); reaches the model only as the O7 observation line.",
+        "notes": "POST /api/harness/{id}/steer enqueues steer:<message>, drained by PokemonAgent.take_steering (harness/agent.py:133); reaches the model only as the O27 observation line.",
     },
 ]
 
