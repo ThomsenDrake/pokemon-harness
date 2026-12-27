@@ -622,12 +622,19 @@ class MetaHarness:
         self._save = save_checkpoint
         self._load = load_checkpoint
         self.config = config or MetaConfig()
+        self._last_model: str | None = self.config.overworld_model
         self.state = MetaState()
         # Milestone journey (defaults to Pokemon Red/Blue; swap to FRLG_MILESTONES for
         # Fire Red). Same keys/labels across generations so the UI journey tracker works.
         self.milestones = milestones if milestones is not None else MILESTONES
         self._last_status: Status = {}
         self.guidance = Guidance()
+
+    def _emit_intervention(self, payload: dict[str, Any]) -> None:
+        try:
+            self._emit("intervention", payload)
+        except Exception:
+            pass
 
     # ── persistence (rides along in checkpoint sidecars) ─────────────
 
@@ -830,6 +837,16 @@ class MetaHarness:
             return False
         s.rollbacks_this_milestone += 1
         s.turns_since_progress = 0
+        self._emit_intervention(
+            {
+                "kind": "rollback",
+                "class": "progress",
+                "rounds": 1,
+                "presses": 0,
+                "reason": reason,
+                "checkpoint": s.last_checkpoint,
+            }
+        )
         self._emit(
             "rollback",
             {
@@ -945,8 +962,25 @@ class MetaHarness:
 
     def model(self) -> str:
         if self.state.turns_since_progress >= self.config.escalate_after_turns:
-            return self.config.escalation_model
-        return self.config.overworld_model
+            model = self.config.escalation_model
+        else:
+            model = self.config.overworld_model
+        previous = self._last_model
+        self._last_model = model
+        if (
+            isinstance(model, str)
+            and model != previous
+            and model == self.config.escalation_model
+            and model != self.config.overworld_model
+        ):
+            self._emit_intervention(
+                {
+                    "kind": "model_escalation",
+                    "from": previous,
+                    "to": model,
+                }
+            )
+        return model
 
     def journey(self) -> list[dict[str, Any]]:
         done = set(self.state.reached)

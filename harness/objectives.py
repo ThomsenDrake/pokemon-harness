@@ -401,6 +401,13 @@ class Objective:
     def step(self) -> Step:
         return STEPS[self.key]
 
+    def hint_line(self, tier: int) -> str:
+        if tier < 2 or self.key == "complete":
+            return ""
+        step = self.step
+        hint = (step.landmark, step.blocker, step.navigation)[tier - 2]
+        return f"HINT: {hint}"
+
     def render(self, tier: int) -> str:
         step = self.step
         lines = [
@@ -410,9 +417,9 @@ class Objective:
             f"CONTEXT: {step.context if tier or self.key == 'complete' else 'Independent exploration.'}",
             "COMPLETED: " + (", ".join(self.completed[-3:]) or "none yet"),
         ]
-        if tier >= 2 and self.key != "complete":
-            hint = (step.landmark, step.blocker, step.navigation)[tier - 2]
-            lines.append(f"HINT: {hint}")
+        hint_line = self.hint_line(tier)
+        if hint_line:
+            lines.append(hint_line)
         if self.key in BUY_BALL_OBJECTIVES:
             original = BUY_BALL_OBJECTIVES[self.key]
             if self.money is not None and self.money >= POKE_BALL_PRICE:

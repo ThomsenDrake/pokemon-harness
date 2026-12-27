@@ -132,7 +132,7 @@ def test_breaker_still_fires_on_an_overworld_loop() -> None:
     with patch.object(agent, "state", return_value=overworld), patch.object(agent, "emit") as emit:
         fired = agent._circuit_breaker(overworld["status"])
     assert fired is True
-    emit.assert_called_once()
+    assert sum(call.args[0] == "lifecycle" for call in emit.call_args_list) == 1
     assert agent._circuit_breaker_note is not None
     assert agent._circuit_breaker_note["map_id"] == MAP_ID
     assert (agent._circuit_breaker_note["x"], agent._circuit_breaker_note["y"]) == (2, 2)

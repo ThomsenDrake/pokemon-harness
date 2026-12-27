@@ -161,7 +161,7 @@ def test_autoplay_cutscene_scripted_movement_bit_remains_bounded() -> None:
     assert rounds == 1
     press.assert_called_once_with("A")
     sequence.assert_called_once_with([{"type": "wait", "frames": 180}])
-    emit.assert_called_once_with("lifecycle", {"status": "cutscene_autoplay", "rounds": 1})
+    emit.assert_any_call("lifecycle", {"status": "cutscene_autoplay", "rounds": 1})
 
 
 def test_record_wall_ignores_battle_state() -> None:
@@ -331,7 +331,7 @@ def test_frlg_oak_scene_autoplay_advances_from_north_pallet() -> None:
 
     assert press.call_count == 2
     load_state.assert_called_once_with("post-starter-pokefirered")
-    emit.assert_called_once()
+    assert sum(call.args[0] == "lifecycle" for call in emit.call_args_list) == 1
     assert emit.call_args.args[0] == "lifecycle"
     assert emit.call_args.args[1]["status"] == "frlg_oak_scene_autoplay"
 
@@ -356,7 +356,7 @@ def test_frlg_step_off_pallet_door_moves_down_from_player_house_warp() -> None:
 
     press.assert_called_once_with("RIGHT")
     sequence.assert_called_once()
-    emit.assert_called_once()
+    assert sum(call.args[0] == "lifecycle" for call in emit.call_args_list) == 1
     assert emit.call_args.args[1]["status"] == "frlg_step_off_pallet_door"
 
 
@@ -386,7 +386,7 @@ def test_frlg_lab_departure_clears_rival_scene_for_route_1() -> None:
     goto.assert_called_once_with(6, 12)
     assert press.call_count == 120
     assert single_steps == 3
-    emit.assert_called_once()
+    assert sum(call.args[0] == "lifecycle" for call in emit.call_args_list) == 1
     assert emit.call_args.args[1]["status"] == "frlg_lab_departure"
 
 
@@ -433,7 +433,7 @@ def test_frlg_route1_entry_clears_sign_lady_trigger() -> None:
     goto.assert_called_once_with(12, 1)
     assert press.call_count == 20
     assert single_steps == 3
-    emit.assert_called_once()
+    assert sum(call.args[0] == "lifecycle" for call in emit.call_args_list) == 1
     assert emit.call_args.args[1]["status"] == "frlg_route1_entry"
 
 
@@ -767,7 +767,7 @@ def test_continue_boot_selects_continue_and_never_presses_down(monkeypatch) -> N
     assert presses[0] == "START"
     assert presses[1:] == ["A", "A"]
     assert sim["phase"] == "overworld"
-    emit.assert_called_once()
+    assert sum(call.args[0] == "lifecycle" for call in emit.call_args_list) == 1
     assert emit.call_args.args[1]["status"] == "continue_save_autoplay"
     assert emit.call_args.args[1]["entered"] is True
 

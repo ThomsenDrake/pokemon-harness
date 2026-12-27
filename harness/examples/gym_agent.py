@@ -21,6 +21,7 @@ POKEMON_AGENT_MODEL / POKEMON_ESCALATION_MODEL.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -932,6 +933,7 @@ class GymAgent(PokemonAgent):
         # Save-keyed durable memory (notes/walls/world/milestones). Loaded from
         # disk at Play; applied only after WRAM identity matches the file.
         self._durable_memory_pending: dict[str, Any] | None = None
+        self._durable_memory_pending_sha: str | None = None
         self._durable_memory_applied = False
         self._durable_memory_dirty = False
         self._durable_memory_last_write = 0.0
@@ -952,6 +954,7 @@ class GymAgent(PokemonAgent):
         self._checkpoint_sidecar_applied = False
         self._surface_manifest_context: dict[str, Any] = {}
         self._model_surface_manifest: dict[str, Any] | None = None
+        self._autopilot_presses: int | None = None
 
     # ── checkpoint round-trip (includes meta progress + notes + walls) ──
 
@@ -1260,6 +1263,7 @@ class GymAgent(PokemonAgent):
     def _prepare_durable_memory(self) -> None:
         """Read the save-keyed file at Play. Apply later, once identity is known."""
         self._durable_memory_pending = None
+        self._durable_memory_pending_sha = None
         self._durable_memory_applied = False
         self._durable_memory_dirty = False
         self._durable_boot_committed = False
@@ -1291,6 +1295,7 @@ class GymAgent(PokemonAgent):
             self._durable_memory_applied = True
             return
         self._durable_memory_pending = loaded
+        self._durable_memory_pending_sha = self._memory_file_sha(path)
         self._emit_safe(
             "lifecycle",
             {"status": "durable_memory_loaded", "path": str(path)},
@@ -1341,6 +1346,7 @@ class GymAgent(PokemonAgent):
         self._sync_circuit_breaker(
             status, pokemon.get("x"), pokemon.get("y"), count_idle=False
         )
+        loaded_sha = self._durable_memory_pending_sha
         self._durable_memory_pending = None
         self._durable_memory_applied = True
         loaded_notes = str(pending.get("notes") or "")
@@ -1358,6 +1364,7 @@ class GymAgent(PokemonAgent):
         self._meta.reconcile_story_milestones(status)
         if status.get("game_started") is True:
             self._ensure_resume_checkpoint()
+        self._emit_durable_memory_load(loaded_sha, pending)
         self._emit_safe(
             "lifecycle",
             {"status": "durable_memory_restored", "path": str(path)},
@@ -1402,6 +1409,8 @@ class GymAgent(PokemonAgent):
 
         if added:
             self._durable_memory_dirty = True
+        if live is not None and live_skip is None:
+            self._emit_durable_memory_load(self._memory_file_sha(live_path), live)
         payload: dict[str, Any] = {
             "status": "durable_warps_merged",
             "committed": committed_kept,
@@ -1645,7 +1654,9 @@ class GymAgent(PokemonAgent):
             goal = "Beat the Champion" if guidance.error else self._meta.goal(status)
             lines.append(f"GOAL: {goal}")
         else:
-            lines.append(objective.render(guidance.tier if guidance.key == objective.key else 0))
+            rendered = objective.render(guidance.tier if guidance.key == objective.key else 0)
+            lines.append(rendered)
+            self._emit_strategy_line(objective, guidance.tier if guidance.key == objective.key else 0, rendered)
         return "\n".join(lines)
 
     def _perception_lines(
@@ -3878,6 +3889,7 @@ class GymAgent(PokemonAgent):
         """One tile in `direction`. Returns True if position or map changed."""
         src_status = self._snapshot_status()
         px, py = self._position(src_status)
+        self._count_autopilot_press()
         self.press(direction)
         self._wait_move_settle()
         status = self._status()
@@ -3887,6 +3899,7 @@ class GymAgent(PokemonAgent):
             # direction. Try once more before calling it a wall.
             src_status = self._snapshot_status()
             px, py = self._position(src_status)
+            self._count_autopilot_press()
             self.press(direction)
             self._wait_move_settle()
             status = self._status()
@@ -4214,6 +4227,7 @@ class GymAgent(PokemonAgent):
         """Face `direction` without walking or hopping a ledge."""
         # Tests replace press and have no frame control. Live play uses a
         # turn-length hold so the input cannot start a step after turning.
+        self._count_autopilot_press()
         if getattr(self.press, "__func__", None) is PokemonAgent.press:
             self._client.press_button(direction, TURN_FRAMES)
         else:
@@ -6367,6 +6381,7 @@ class GymAgent(PokemonAgent):
             "objective": objective_key,
             "urgent": True,
         }
+        self._emit_steer_intervention(text)
         self._durable_memory_dirty = True
 
     def _sync_memory_lifecycle(
@@ -6799,6 +6814,7 @@ class GymAgent(PokemonAgent):
         if status.get("game_started") is not False:
             return 0
 
+        self._autopilot_presses = 0
         rounds = 0
         frame = state.get("frame")
         if isinstance(frame, int) and frame < CONTINUE_TITLE_READY_FRAMES:
@@ -6819,6 +6835,7 @@ class GymAgent(PokemonAgent):
             # no restored save is the NEW GAME menu — do not confirm it.
             if not self._title_screen_animating():
                 break
+            self._count_autopilot_press()
             self.press("START")
             self.sequence([{"type": "wait", "frames": CONTINUE_TITLE_SETTLE_FRAMES}])
             rounds += 1
@@ -6836,9 +6853,11 @@ class GymAgent(PokemonAgent):
             if cursor == 0:
                 # CONTINUE on the main menu, then A through the continue info
                 # screen (name / badges / Pokédex / time). START is ignored there.
+                self._count_autopilot_press()
                 self.press("A")
             elif isinstance(cursor, int) and cursor > 0:
                 # Move toward CONTINUE. DOWN would walk onto NEW GAME.
+                self._count_autopilot_press()
                 self.press("UP")
             else:
                 break
@@ -6850,6 +6869,7 @@ class GymAgent(PokemonAgent):
             self.sequence(
                 [{"type": "wait", "frames": CONTINUE_OVERWORLD_SETTLE_FRAMES}]
             )
+        self._emit_autopilot("continue_save", "operational", rounds)
         if rounds:
             self.emit(
                 "lifecycle",
@@ -7082,6 +7102,7 @@ class GymAgent(PokemonAgent):
         return self._overworld_has_control(self.state())
 
     def _press_and_wait(self, button: str, frames: int = INGAME_SAVE_MENU_SETTLE_FRAMES) -> None:
+        self._count_autopilot_press()
         self.press(button)
         self.sequence([{"type": "wait", "frames": frames}])
 
@@ -7161,6 +7182,7 @@ class GymAgent(PokemonAgent):
         before_state = self.state()
         before_fp = self._sram_fingerprint(before_state)
         observed = self._menu_ram_snapshot(before_state)
+        self._autopilot_presses = 0
         try:
             if not self._wait_for_overworld_control():
                 observed = self._menu_ram_snapshot()
@@ -7211,6 +7233,7 @@ class GymAgent(PokemonAgent):
                 observed = self._menu_ram_snapshot()
             restored = self._back_out_to_overworld()
             result = "failed"
+            self._emit_autopilot("ingame_save", "operational", 1)
             self.emit(
                 "lifecycle",
                 {
@@ -7225,6 +7248,7 @@ class GymAgent(PokemonAgent):
                 },
             )
             return result
+        self._emit_autopilot("ingame_save", "operational", 1)
         self.emit(
             "lifecycle",
             {"status": "ingame_save", "result": "saved", "trigger": trigger},
@@ -7337,13 +7361,16 @@ class GymAgent(PokemonAgent):
         get frames unless we grant them. While wJoyIgnore or scripted movement
         holds input, tick time forward and tap A to flush dialogue.
         """
+        self._autopilot_presses = 0
         rounds = 0
         for _ in range(20):
             if not self._input_locked():
                 break
+            self._count_autopilot_press()
             self.press("A")
             self.sequence([{"type": "wait", "frames": 180}])
             rounds += 1
+        self._emit_autopilot("cutscene", "operational", rounds)
         if rounds:
             self.emit("lifecycle", {"status": "cutscene_autoplay", "rounds": rounds})
         return rounds
@@ -7609,6 +7636,7 @@ class GymAgent(PokemonAgent):
             self._breaker_evidence = evidence
             self._durable_memory_dirty = True
         self._loop_streak = 0
+        self._emit_safe("intervention", {"kind": "circuit_breaker_history_wipe"})
         self.emit("lifecycle", {"status": "circuit_breaker", "position": position})
         return True
 
@@ -7699,6 +7727,7 @@ class GymAgent(PokemonAgent):
         has_starter = any((m.get("level") or 0) >= 1 for m in (status.get("party") or []))
         if self._frozen_turns >= 6 and state_name and has_starter:
             try:
+                self._emit_autopilot("lab_softlock_checkpoint", "progress", 1, state_name)
                 self.load_state(state_name)
                 if isinstance(map_id, int):
                     self._walls.pop(map_id, None)  # stale walls from the sealed state
@@ -7727,10 +7756,13 @@ class GymAgent(PokemonAgent):
         if any((m.get("level") or 0) >= 1 for m in (status.get("party") or [])):
             return False
 
+        self._autopilot_presses = 0
         for presses in range(1, 41):
+            self._count_autopilot_press()
             self.press("A")
             self.sequence([{"type": "wait", "frames": 240}])
             if self._status().get("map_id") == 1027:
+                self._emit_autopilot("frlg_oak_scene", "progress", presses, "post-starter-pokefirered")
                 try:
                     self.load_state("post-starter-pokefirered")
                     self.emit(
@@ -7744,6 +7776,7 @@ class GymAgent(PokemonAgent):
                 except Exception as exc:
                     self.emit("warning", {"message": f"FRLG post-starter skip failed: {exc}"})
                 return True
+        self._emit_autopilot("frlg_oak_scene", "progress", presses)
         return False
 
     def _step_off_frlg_pallet_door(self) -> bool:
@@ -7755,8 +7788,10 @@ class GymAgent(PokemonAgent):
             return False
         if any((m.get("level") or 0) >= 1 for m in (status.get("party") or [])):
             return False
+        self._autopilot_presses = 1
         self.press("RIGHT")
         self.sequence([{"type": "wait", "frames": MOVE_SETTLE_FRAMES}])
+        self._emit_autopilot("frlg_pallet_door", "progress", 1)
         self.emit("lifecycle", {"status": "frlg_step_off_pallet_door"})
         return True
 
@@ -7780,6 +7815,8 @@ class GymAgent(PokemonAgent):
             return False
 
         before_map = status.get("map_id")
+        self._autopilot_presses = 0
+        rounds = 1
         self._tool_goto(6, 12)
         status = self._status()
         if status.get("map_id") == before_map:
@@ -7787,15 +7824,19 @@ class GymAgent(PokemonAgent):
             # fight. FRLG battle status is not reliably visible during this scripted
             # sequence, so use the same deterministic input that live probing confirmed.
             for _ in range(120):
+                self._count_autopilot_press()
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": 240}])
+                rounds += 1
 
             for _ in range(6):
                 if self._status().get("map_id") != before_map:
                     break
                 self._single_step("DOWN", before_map)
+                rounds += 1
 
         after = self._status()
+        self._emit_autopilot("frlg_lab_departure", "progress", rounds)
         if after.get("map_id") != before_map:
             if isinstance(before_map, int):
                 self._walls.pop(before_map, None)
@@ -7829,17 +7870,23 @@ class GymAgent(PokemonAgent):
             return False
 
         before_map = status.get("map_id")
+        self._autopilot_presses = 0
+        rounds = 1
         self._tool_goto(12, 1)
         if self._status().get("map_id") == before_map:
             for _ in range(20):
+                self._count_autopilot_press()
                 self.press("A")
                 self.sequence([{"type": "wait", "frames": 160}])
+                rounds += 1
             for _ in range(5):
                 if self._status().get("map_id") != before_map:
                     break
                 self._single_step("UP", before_map)
+                rounds += 1
 
         after = self._status()
+        self._emit_autopilot("frlg_route1_entry", "progress", rounds)
         if after.get("map_id") != before_map:
             if isinstance(before_map, int):
                 self._walls.pop(before_map, None)
@@ -7885,7 +7932,10 @@ class GymAgent(PokemonAgent):
                     self._loop_count_paused(status, pokemon) or self._warp_in_progress(pokemon)
                     or pokemon.get("sprites_enabled") == 0xFF
                 )
+                previous_tier = guidance.tier
                 self.emit("objective", guidance.tick(objective, objective.bits, self._route_epoch, paused))
+                if guidance.tier != previous_tier:
+                    self._emit_hint_tier(objective, previous_tier)
         except Exception as exc:
             (
                 guidance.key, guidance.exploration_turns, guidance.objective_turns, guidance.tier,
@@ -8171,6 +8221,77 @@ class GymAgent(PokemonAgent):
         if milestone is None:
             return "Champion"
         return milestone.label
+
+    def _count_autopilot_press(self) -> None:
+        if self._autopilot_presses is not None:
+            self._autopilot_presses += 1
+
+    def _emit_autopilot(
+        self,
+        site: str,
+        klass: str,
+        rounds: int,
+        checkpoint: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "kind": "autopilot",
+            "site": site,
+            "class": klass,
+            "rounds": rounds,
+            "presses": self._autopilot_presses or 0,
+        }
+        if checkpoint is not None:
+            payload["checkpoint"] = checkpoint
+        self._autopilot_presses = None
+        if rounds:
+            self._emit_safe("intervention", payload)
+
+    @staticmethod
+    def _memory_file_sha(path: Any) -> str | None:
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def _emit_durable_memory_load(self, sha: str | None, payload: dict[str, Any]) -> None:
+        self._emit_safe(
+            "intervention",
+            {"kind": "durable_memory_load", "sha": sha, "keys": sorted(payload)},
+        )
+
+    def _emit_steer_intervention(self, text: str) -> None:
+        self._emit_safe(
+            "intervention",
+            {
+                "kind": "steer_injection",
+                "sha": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "expiry": int(self._memory_turn or 0) + _steer_max_turns(),
+            },
+        )
+
+    def _emit_hint_tier(self, objective: Any, previous_tier: int) -> None:
+        guidance = self._meta.guidance
+        self._emit_safe(
+            "intervention",
+            {
+                "kind": "hint_tier",
+                "objective": objective.key,
+                "from": previous_tier,
+                "to": guidance.tier,
+                "line": objective.hint_line(guidance.tier),
+            },
+        )
+
+    def _emit_strategy_line(self, objective: Any, tier: int, rendered: str) -> None:
+        self._emit_safe(
+            "intervention",
+            {
+                "kind": "strategy_line",
+                "objective": objective.key,
+                "tier": tier,
+                "line": rendered.splitlines()[-1] if rendered else "",
+            },
+        )
 
     _observation_brief = _observation_brief_impl
     _history_action_summary = _history_action_summary_impl
