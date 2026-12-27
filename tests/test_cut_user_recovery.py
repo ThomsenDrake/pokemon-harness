@@ -246,7 +246,7 @@ def test_cerulean_door_message_includes_trashed_house_interior_leg() -> None:
     )
 
 
-def test_inside_trashed_house_guidance_names_back_exit_and_landing() -> None:
+def test_through_exit_guidance_uses_entry_and_landing_semantics() -> None:
     status = {
         "game_started": True,
         "battle": None,
@@ -336,5 +336,15 @@ def test_inside_trashed_house_guidance_names_back_exit_and_landing() -> None:
     with patch.object(control_agent, "emit"):
         control_text = _observe(control_agent, control_status, 1, 1)
     control = _exit_entry(control_text, 5, 1)
-    assert "from there: south -> Route 5, east -> Route 9" in control
-    assert "transit:" not in control
+    assert control == (
+        "(5,1) -> Split Town (5,1) reachable not taken yet; "
+        "from there: south -> Route 5, east -> Route 9; "
+        "transit: walk to (5,1) inside Two Door House and exit at Split Town (5,1)"
+    )
+
+    control_agent._map_transitions[0].update({"from_map": 20, "from_x": 6, "from_y": 1})
+    with patch.object(control_agent, "emit"):
+        wrong_map_text = _observe(control_agent, control_status, 1, 1)
+    wrong_map = _exit_entry(wrong_map_text, 5, 1)
+    assert "from there: south -> Route 5, east -> Route 9" in wrong_map
+    assert "transit:" not in wrong_map

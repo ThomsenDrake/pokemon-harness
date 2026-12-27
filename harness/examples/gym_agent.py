@@ -4494,12 +4494,10 @@ class GymAgent(PokemonAgent):
                 if from_there:
                     item += f"; from there: {from_there}"
                     if (
-                        map_id == 62
-                        and entry == (3, 27, 11)
-                        and (ex, ey) == (3, 0)
+                        entry is not None
                         and described is not None
-                        and described.get("map_id") == 3
-                        and (described.get("x"), described.get("y")) == (27, 9)
+                        and described.get("map_id") == entry[0]
+                        and (described.get("x"), described.get("y")) != (entry[1], entry[2])
                     ):
                         item += (
                             f"; transit: walk to ({ex},{ey}) inside "
