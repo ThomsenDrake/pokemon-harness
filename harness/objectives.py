@@ -41,6 +41,104 @@ EVENT_BEAT_BRUNOS_ROOM_TRAINER_0 = 2281
 EVENT_BEAT_AGATHAS_ROOM_TRAINER_0 = 2289
 EVENT_BEAT_LANCE = 2302
 
+HM_COMPATIBILITY: dict[str, tuple[str, ...]] = {
+    "Arbok": ("Strength",),
+    "Beedrill": ("Cut",),
+    "Bellsprout": ("Cut",),
+    "Blastoise": ("Surf", "Strength"),
+    "Bulbasaur": ("Cut",),
+    "Chansey": ("Strength",),
+    "Charizard": ("Cut", "Strength"),
+    "Charmander": ("Cut", "Strength"),
+    "Charmeleon": ("Cut", "Strength"),
+    "Clefable": ("Strength",),
+    "Clefairy": ("Strength",),
+    "Cloyster": ("Surf",),
+    "Cubone": ("Strength",),
+    "Dewgong": ("Surf", "Strength"),
+    "Dragonair": ("Surf",),
+    "Dragonite": ("Surf", "Strength"),
+    "Dratini": ("Surf",),
+    "Ekans": ("Strength",),
+    "Electabuzz": ("Strength",),
+    "Exeggutor": ("Strength",),
+    "Farfetchd": ("Cut",),
+    "Gengar": ("Strength",),
+    "Geodude": ("Strength",),
+    "Gloom": ("Cut",),
+    "Goldeen": ("Surf",),
+    "Golduck": ("Surf", "Strength"),
+    "Golem": ("Strength",),
+    "Graveler": ("Strength",),
+    "Gyarados": ("Surf", "Strength"),
+    "Hitmonchan": ("Strength",),
+    "Hitmonlee": ("Strength",),
+    "Horsea": ("Surf",),
+    "Ivysaur": ("Cut",),
+    "Jigglypuff": ("Strength",),
+    "Kabuto": ("Surf",),
+    "Kabutops": ("Surf",),
+    "Kangaskhan": ("Surf", "Strength"),
+    "Kingler": ("Cut", "Surf", "Strength"),
+    "Krabby": ("Cut", "Surf", "Strength"),
+    "Lapras": ("Surf", "Strength"),
+    "Lickitung": ("Cut", "Surf", "Strength"),
+    "Machamp": ("Strength",),
+    "Machoke": ("Strength",),
+    "Machop": ("Strength",),
+    "Magmar": ("Strength",),
+    "Mankey": ("Strength",),
+    "Marowak": ("Strength",),
+    "Mew": ("Cut", "Surf", "Strength"),
+    "Mewtwo": ("Strength",),
+    "Nidoking": ("Surf", "Strength"),
+    "Nidoqueen": ("Surf", "Strength"),
+    "Oddish": ("Cut",),
+    "Omanyte": ("Surf",),
+    "Omastar": ("Surf",),
+    "Onix": ("Strength",),
+    "Paras": ("Cut",),
+    "Parasect": ("Cut",),
+    "Pinsir": ("Cut", "Strength"),
+    "Poliwag": ("Surf",),
+    "Poliwhirl": ("Surf", "Strength"),
+    "Poliwrath": ("Surf", "Strength"),
+    "Primeape": ("Strength",),
+    "Psyduck": ("Surf", "Strength"),
+    "Rhydon": ("Surf", "Strength"),
+    "Rhyhorn": ("Strength",),
+    "Sandshrew": ("Cut", "Strength"),
+    "Sandslash": ("Cut", "Strength"),
+    "Scyther": ("Cut",),
+    "Seadra": ("Surf",),
+    "Seaking": ("Surf",),
+    "Seel": ("Surf", "Strength"),
+    "Shellder": ("Surf",),
+    "Slowbro": ("Surf", "Strength"),
+    "Slowpoke": ("Surf", "Strength"),
+    "Snorlax": ("Surf", "Strength"),
+    "Squirtle": ("Surf", "Strength"),
+    "Starmie": ("Surf",),
+    "Staryu": ("Surf",),
+    "Tangela": ("Cut",),
+    "Tauros": ("Strength",),
+    "Tentacool": ("Cut", "Surf"),
+    "Tentacruel": ("Cut", "Surf"),
+    "Vaporeon": ("Surf",),
+    "Venusaur": ("Cut",),
+    "Victreebel": ("Cut",),
+    "Vileplume": ("Cut",),
+    "Wartortle": ("Surf", "Strength"),
+    "Weepinbell": ("Cut",),
+    "Wigglytuff": ("Strength",),
+}
+
+HM_TEACH_ROUTE = (
+    "Teach HMs from the ITEM menu: START -> ITEM -> select HM -> USE -> choose pokemon. "
+    "The POKEMON menu has no teach option."
+)
+HM_TEACH_OBJECTIVES = {"cut", "cut-user", "surf", "surf-user", "strength", "strength-user"}
+
 
 @dataclass(frozen=True)
 class Step:
@@ -111,7 +209,10 @@ STEPS = {
                     "Find the captain's cabin.", "The ticket permits boarding. The captain needs help.",
                     "Use the southern dock, then explore the upper decks beyond the rival."),
     "cut": Step("Teach Cut to a party member", "HM01 contains Cut.", "Check HM01 in the bag.",
-                "A compatible Pokemon must know the move.", "Check party compatibility and PC storage for HM01."),
+                "A compatible Pokemon must know the move.", "Use HM01 from the ITEM menu on a compatible party Pokemon."),
+    "cut-user": Step("Find a Pokemon that can learn Cut", "HM01 is in the bag, but the party cannot learn it.",
+                     "Routes 5 and 6 have compatible wild Pokemon.", "The current party has no Cut user.",
+                     "Catch Oddish (Red) or Bellsprout (Blue) on Route 5 or 6, or swap in a Cut user from the PC."),
     "vermilion-gym": Step("Enter Vermilion Gym", "Explore the port.", "Find the small tree by the Gym.",
                           "Cut clears small trees outside battle.", "Look in the southwest and check the tree from beside it."),
     "thunder-badge": Step("Beat Lt. Surge", "Vermilion Gym.", "Inspect the trash cans.",
@@ -154,6 +255,9 @@ STEPS = {
                     "The Safari visit has a step limit.", "Look in the west area beyond the north area."),
     "surf": Step("Teach Surf to a party member", "HM03 contains Surf.", "Check the bag.",
                  "A compatible Pokemon must know Surf.", "Check party compatibility and PC storage for HM03."),
+    "surf-user": Step("Find a Pokemon that can learn Surf", "HM03 is in the bag, but the party cannot learn it.",
+                      "Route 12 has compatible fishing encounters.", "The current party has no Surf user.",
+                      "Get the Super Rod on Route 12, fish there for Tentacool, Krabby, or Goldeen, or swap in a Surf user from the PC."),
     "cinnabar": Step("Reach Cinnabar Island", "Cross the sea.", "Look south of Pallet Town.",
                      "Surf allows travel over water.", "Follow Route 21 south from Pallet."),
     "secret": Step("Obtain the Secret Key", "Explore Cinnabar.", "Search the Pokemon Mansion.",
@@ -174,6 +278,9 @@ STEPS = {
                         "The Warden needs his Gold Teeth.", "Look east of the Center in southern Fuchsia."),
     "strength": Step("Teach Strength to a party member", "HM04 contains Strength.", "Check the bag.",
                      "A compatible Pokemon must know Strength.", "Check party compatibility and PC storage for HM04."),
+    "strength-user": Step("Find a Pokemon that can learn Strength", "HM04 is in the bag, but the party cannot learn it.",
+                          "Rock Tunnel has compatible wild Pokemon.", "The current party has no Strength user.",
+                          "Catch Geodude, Machop, or Onix in Rock Tunnel, or swap in a Strength user from the PC."),
     "road": Step("Enter Victory Road", "Travel west of Viridian.", "Find the badge gates.",
                  "Route 23 has badge checks and water.", "Go west on Route 22 and north through the gates."),
     "plateau": Step("Reach Indigo Plateau", "Cross Victory Road.", "Look for boulders and switches.",
@@ -284,6 +391,8 @@ class Objective:
         if tier >= 2 and self.key != "complete":
             hint = (step.landmark, step.blocker, step.navigation)[tier - 2]
             lines.append(f"HINT: {hint}")
+        if self.key in HM_TEACH_OBJECTIVES:
+            lines.append(f"HM ROUTE: {HM_TEACH_ROUTE}")
         lines.append("Focus on the current objective and resume it after interruptions.")
         return "\n".join(lines)
 
@@ -306,6 +415,15 @@ def _party_move_names(status: dict[str, Any]) -> set[Any]:
             raise ValueError("invalid moves")
         names.update(move.get("name") for move in mon_moves)
     return names
+
+
+def _hm_objective_key(status: dict[str, Any], move: str, key: str) -> str:
+    party = status.get("party") or []
+    if not party or any(not mon.get("species") for mon in party):
+        return key
+    if any(move in HM_COMPATIBILITY.get(mon["species"], ()) for mon in party):
+        return key
+    return f"{key}-user"
 
 
 def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objective:
@@ -352,7 +470,7 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
             return goal(milestone, first_lock=flag(EVENT_1ST_LOCK_OPENED), second_lock=flag(EVENT_2ND_LOCK_OPENED))
         if flag(EVENT_GOT_HM01) or flag(EVENT_SS_ANNE_LEFT) or 0xC4 in bag or "Cut" in moves:
             done.append("Cut" if "Cut" in moves else "HM01")
-            return goal("vermilion-gym" if "Cut" in moves else "cut")
+            return goal("vermilion-gym" if "Cut" in moves else _hm_objective_key(status, "Cut", "cut"))
         if not (flag(EVENT_GOT_SS_TICKET) or 0x3F in bag):
             if maps & {36, 88} or flag(EVENT_MET_BILL) or flag(EVENT_USED_CELL_SEPARATOR_ON_BILL):
                 return goal("bill", cottage=88 in maps, met=flag(EVENT_MET_BILL),
@@ -415,7 +533,7 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
         if "Surf" in moves:
             return goal("cinnabar", sea=32 in maps)
         if flag(EVENT_GOT_HM03) or 0xC6 in bag:
-            return goal("surf")
+            return goal(_hm_objective_key(status, "Surf", "surf"))
         return goal("surf-hm", park=220 in maps, west=219 in maps, house=222 in maps)
 
     if milestone == "earth-badge":
@@ -445,7 +563,7 @@ def select(status: dict[str, Any], milestone: str, visited: set[int]) -> Objecti
                 return goal("plateau", second=194 in maps, third=198 in maps)
             return goal("road", gate=193 in maps, checks=34 in maps)
         if flag(EVENT_GOT_HM04) or 0xC7 in bag:
-            return goal("strength")
+            return goal(_hm_objective_key(status, "Strength", "strength"))
         return goal("strength-hm" if 0x40 in bag or flag(EVENT_GAVE_GOLD_TEETH) else "teeth")
 
     chapter = "Boulder Badge"
