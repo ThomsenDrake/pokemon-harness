@@ -1,0 +1,14 @@
+LOCATION: Pallet Town (map 0), position (5,6)
+CONTROL: OVERWORLD
+FACING: DOWN | IN FRONT: tile (5,7)
+ON-SCREEN TEXT: "Hello world"
+PARTY: none yet
+MONEY: ₽0 | BADGES: none
+STORY: starter yes; parcel none; pokedex no; gyms none
+BAG: Potion x2
+CAMPAIGN: Beat the Champion
+CHAPTER: Boulder Badge
+CURRENT OBJECTIVE: Reach Route 1
+CONTEXT: Independent exploration.
+COMPLETED: Starter
+Focus on the current objective and resume it after interruptions.

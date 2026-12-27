@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -356,6 +357,26 @@ def test_smoke_two_turns_stubbed_llm_does_not_touch_live_files(
     assert trial["turns"] == 2
     assert trial["success"] is False
     assert trial["metrics"]["knows_cut_turn"] == 2
+    trial_dir = out_dir / "variant-A" / "trial-001"
+    saved_trial = json.loads((trial_dir / "trial.json").read_text(encoding="utf-8"))
+    manifest = saved_trial["model_surface"]
+    assert manifest == trial["model_surface"]
+    assert manifest["manifest_version"] == 1
+    assert manifest["package_id"] == "O3-A2-P4"
+    assert manifest["comparability_group_components"]["scenario_id"] == "tiny"
+    assert manifest["comparability_group_components"]["start_state_sha256"] == hashlib.sha256(
+        state_path.read_bytes()
+    ).hexdigest()
+    assert manifest["rom"]["sha256"] == hashlib.sha256(rom.read_bytes()).hexdigest()
+    assert manifest["emulator"]["implementation"] == "BenchFakeEmulator"
+    assert manifest["assistance"]["bench_variant"] == "A"
+    events = [json.loads(line) for line in (trial_dir / "harness.jsonl").read_text(encoding="utf-8").splitlines()]
+    surface_events = [event for event in events if event.get("type") == "model_surface"]
+    assert len(surface_events) == 1
+    assert surface_events[0]["payload"] == manifest
+    assert surface_events[0]["turn_id"] is None
+    first_turn = next(index for index, event in enumerate(events) if event.get("type") == "turn_started")
+    assert events.index(surface_events[0]) < first_turn
     assert (out_dir / "variant-A" / "trial-001" / "harness.jsonl").is_file()
     assert (out_dir / "report.md").is_file()
     assert live_sav.read_bytes() == b"sav-bytes"

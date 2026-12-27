@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -333,6 +334,23 @@ def test_replay_cli_runs_fake_emulator_without_touching_live_files(
     assert (out_dir / "metrics.json").is_file()
     saved = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
     assert saved["turns"] == 2
+    manifest = saved["model_surface"]
+    assert manifest == metrics["model_surface"]
+    assert manifest["manifest_version"] == 1
+    assert manifest["package_id"] == "O3-A2-P4"
+    assert manifest["comparability_group_components"]["scenario_id"] is None
+    assert manifest["comparability_group_components"]["start_state_sha256"] == hashlib.sha256(
+        state_path.read_bytes()
+    ).hexdigest()
+    assert manifest["rom"]["sha256"] == hashlib.sha256(rom.read_bytes()).hexdigest()
+    assert manifest["emulator"]["implementation"] == "EvalFakeEmulator"
+    events = [json.loads(line) for line in (out_dir / "harness.jsonl").read_text(encoding="utf-8").splitlines()]
+    surface_events = [event for event in events if event.get("type") == "model_surface"]
+    assert len(surface_events) == 1
+    assert surface_events[0]["payload"] == manifest
+    assert surface_events[0]["turn_id"] is None
+    first_turn = next(index for index, event in enumerate(events) if event.get("type") == "turn_started")
+    assert events.index(surface_events[0]) < first_turn
     copied = json.loads((out_dir / "memory.json").read_text(encoding="utf-8"))
     assert "notes" in copied
     assert live_sav.read_bytes() == b"sav-bytes"
@@ -589,3 +607,42 @@ def test_replay_until_objective_uses_seeded_world_at_turn_zero(
     assert metrics["target_reached"] is False
     assert metrics["turns"] == 1
     assert llm.calls >= 1
+
+
+def test_replay_turn_zero_target_still_emits_one_manifest(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rom = tmp_path / "pokered.gbc"
+    rom.write_bytes(fake_rom.read_bytes())
+    _write_eval_sym(tmp_path / "pokered.sym", fake_sym)
+    state_path = tmp_path / "target.state"
+    seed_emu = EvalFakeEmulator(rom)
+    seed_emu.map_id = 88
+    seed_emu._sync_memory()
+    seed_emu.save_state(state_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
+    monkeypatch.setenv("POKEMON_LLM_PROVIDER", "openrouter")
+    llm = _FakeLLM()
+
+    metrics = run_replay(
+        state_path=state_path,
+        rom_path=rom,
+        out_dir=tmp_path / "eval-out",
+        turns=1,
+        until_map=88,
+        emulator_factory=lambda _rom, _sym: EvalFakeEmulator(_rom),
+        llm=llm,
+        sym_path=tmp_path / "pokered.sym",
+    )
+
+    assert metrics["target_reached"] is True
+    assert metrics["target_reached_turn"] == 0
+    assert llm.calls == 0
+    assert metrics["model_surface"]["manifest_version"] == 1
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "eval-out" / "harness.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    surface_events = [event for event in events if event.get("type") == "model_surface"]
+    assert len(surface_events) == 1
+    assert surface_events[0]["payload"] == metrics["model_surface"]
