@@ -729,9 +729,15 @@ def test_input_locked_joy_ignore_zero() -> None:
         assert agent._input_locked() is False
 
 
-def test_input_locked_status_flags5_bit6() -> None:
+def test_input_locked_status_flags5_bit6_no_text_delay() -> None:
     agent = make_agent()
     with patch.object(agent, "state", return_value={"pokemon": {"joy_ignore": 0, "status_flags5": 0x40}}):
+        assert agent._input_locked() is False
+
+
+def test_input_locked_status_flags5_bit7_scripted_movement() -> None:
+    agent = make_agent()
+    with patch.object(agent, "state", return_value={"pokemon": {"joy_ignore": 0, "status_flags5": 0x80}}):
         assert agent._input_locked() is True
 
 
