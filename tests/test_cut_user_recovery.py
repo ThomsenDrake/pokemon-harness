@@ -6,9 +6,15 @@ from unittest.mock import patch
 
 import pytest
 
-from harness.objectives import STEPS, select
+from harness.objectives import Guidance, STEPS, select
 from test_gym_agent import make_agent
-from test_multimap_reachability import _fixture_geography, _line, _observe
+from test_multimap_reachability import (
+    _fixture_geography,
+    _interior_status,
+    _line,
+    _observe,
+    _split_town_geography,
+)
 
 
 HM_CASES = (
@@ -16,6 +22,14 @@ HM_CASES = (
     ("volcano-badge", 0xC6, "Oddish", "surf-user"),
     ("elite-four", 0xC7, "Oddish", "strength-user"),
 )
+
+
+def _exit_entry(text: str, x: int, y: int) -> str:
+    exits = _line(text, "EXITS on this map:")
+    marker = f"({x},{y}) ->"
+    start = exits.index(marker)
+    end = exits.find("; (", start + len(marker))
+    return exits[start:] if end == -1 else exits[start:end]
 
 
 def _hm_status(
@@ -58,21 +72,33 @@ def _hm_status(
 
 
 @pytest.mark.parametrize("milestone,hm_item,species,original", HM_CASES)
-def test_no_poke_ball_selects_hm_specific_buy_objective(
+def test_poke_ball_precondition_selects_buy_then_falls_through(
     milestone: str, hm_item: int, species: str, original: str
 ) -> None:
-    status = _hm_status(milestone, hm_item, species, money=5909, poke_ball=False)
-    objective = select(status, milestone, set())
+    with_ball = _hm_status(milestone, hm_item, species, money=0, poke_ball=True)
+    assert select(with_ball, milestone, set()).key == original
+
+    without_ball = _hm_status(milestone, hm_item, species, money=5909, poke_ball=False)
+    objective = select(without_ball, milestone, set())
     assert objective.key == f"{original}-buy-balls"
     assert original in objective.render(0)
+    assert objective.maps == ()
+    buy_text = objective.render(4)
+    assert "HM ROUTE:" not in buy_text
+    assert "CATCH ROUTE:" not in buy_text
 
-
-@pytest.mark.parametrize("milestone,hm_item,species,original", HM_CASES)
-def test_poke_ball_falls_through_to_original_hm_objective(
-    milestone: str, hm_item: int, species: str, original: str
-) -> None:
-    status = _hm_status(milestone, hm_item, species, money=0, poke_ball=True)
-    assert select(status, milestone, set()).key == original
+    agent = make_agent()
+    with patch.object(agent._meta, "objective", return_value=objective):
+        assert not agent._objective_targets_current_map(without_ball)
+    guidance = Guidance()
+    assert guidance.tick(objective, 0, 0, False)["objective"] == objective.key
+    recovered = select(with_ball, milestone, set())
+    transition = guidance.tick(recovered, 0, 0, False)
+    assert transition["previous"] == objective.key
+    assert transition["objective"] == original
+    recovered_text = recovered.render(0)
+    assert "HM ROUTE:" in recovered_text
+    assert "CATCH ROUTE:" in recovered_text
 
 
 def test_buy_objective_reports_affordable_and_insufficient_money_honestly() -> None:
@@ -120,8 +146,10 @@ def test_cut_user_prefers_northern_routes_and_overrides_flee_notes() -> None:
     assert text.index("NOTES:") < text.index(catch_line)
     assert "flee wild battles" in text
     navigation = select(status, "thunder-badge", set()).render(4)
-    assert "Route 24/25" in navigation
-    assert "Routes 5 and 6" in navigation
+    assert navigation.count("Oddish (Red) or Bellsprout (Blue)") == 2
+    assert "Route 24/25 for Oddish (Red) or Bellsprout (Blue)" in navigation
+    assert "Routes 5 and 6 also have Oddish (Red) or Bellsprout (Blue)" in navigation
+    assert "Routes 5 and 6 also have Bellsprout." not in navigation
 
 
 def _cerulean_geography() -> dict[str, Any]:
@@ -259,10 +287,54 @@ def test_inside_trashed_house_guidance_names_back_exit_and_landing() -> None:
             "to_y": 7,
         }
     ]
-    exits = _line(_observe(agent, status, 2, 6), "EXITS on this map:")
-    assert "(3,0) -> Cerulean City (27,9)" in exits
-    assert "from there: south -> Route 5" in exits
-    assert (
-        "transit: walk to (3,0) inside Cerulean Trashed House and exit at "
-        "Cerulean City (27,9)" in exits
+    with patch.object(agent, "emit"):
+        text = _observe(agent, status, 2, 6)
+    exits = _line(text, "EXITS on this map:")
+    assert exits == (
+        "EXITS on this map: (2,7) -> outside reachable used, leads to Cerulean City (27,12); "
+        "(3,7) -> Cerulean City (27,11) reachable not taken yet; "
+        "(3,0) -> Cerulean City (27,9) reachable not taken yet; from there: south -> Route 5; "
+        "transit: walk to (3,0) inside Cerulean Trashed House and exit at Cerulean City (27,9)"
     )
+    assert "transit:" not in _exit_entry(text, 2, 7)
+    assert "transit:" not in _exit_entry(text, 3, 7)
+    assert "transit:" in _exit_entry(text, 3, 0)
+
+    geography = _split_town_geography()
+    geography["maps"]["69"] = geography["maps"].pop("62")
+    geography["maps"]["69"]["id"] = 69
+    for warp in geography["maps"]["3"]["warps"]:
+        for landing in warp["landings"]:
+            if landing["map_id"] == 62:
+                landing["map_id"] = 69
+    control_status = _interior_status(
+        geography,
+        map_id=69,
+        map_name="Two Door House",
+        exits=[
+            {"x": 1, "y": 1, "to": "outside"},
+            {"x": 5, "y": 1, "to": "outside"},
+        ],
+    )
+    control_agent = make_agent()
+    control_agent._warps["69,1,1"] = {
+        "map_id": 3,
+        "x": 1,
+        "y": 2,
+        "name": "Split Town",
+    }
+    control_agent._map_transitions = [
+        {
+            "from_map": 3,
+            "from_x": 1,
+            "from_y": 1,
+            "to_map": 69,
+            "to_x": 1,
+            "to_y": 1,
+        }
+    ]
+    with patch.object(control_agent, "emit"):
+        control_text = _observe(control_agent, control_status, 1, 1)
+    control = _exit_entry(control_text, 5, 1)
+    assert "from there: south -> Route 5, east -> Route 9" in control
+    assert "transit:" not in control

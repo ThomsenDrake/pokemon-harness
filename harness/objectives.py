@@ -223,7 +223,7 @@ STEPS = {
     "cut-user": Step("Find a Pokemon that can learn Cut", "HM01 is in the bag, but the party cannot learn it.",
                      "Routes 24 and 25 north of Cerulean have compatible wild Pokemon; Routes 5 and 6 are alternatives.",
                      "The current party has no Cut user.",
-                     "Go north to Route 24/25 for Bellsprout (Blue) or Oddish (Red); Routes 5 and 6 also have Bellsprout. Catch it or swap in a Cut user from the PC."),
+                     "Go north to Route 24/25 for Oddish (Red) or Bellsprout (Blue); Routes 5 and 6 also have Oddish (Red) or Bellsprout (Blue). Catch it or swap in a Cut user from the PC."),
     "vermilion-gym": Step("Enter Vermilion Gym", "Explore the port.", "Find the small tree by the Gym.",
                           "Cut clears small trees outside battle.", "Look in the southwest and check the tree from beside it."),
     "thunder-badge": Step("Beat Lt. Surge", "Vermilion Gym.", "Inspect the trash cans.",
