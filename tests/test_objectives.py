@@ -6,7 +6,7 @@ import pytest
 from env.gamestate import read_game_status
 from env.symbols import SymbolMap
 from harness.meta import BADGE_ORDER, FRLG_MILESTONES
-from harness.objectives import Guidance, Objective, STEPS, event_bits
+from harness.objectives import HM_TEACH_ROUTE, Guidance, Objective, STEPS, event_bits
 from test_gamestate import _STORY_LABELS, _build_memory, _set_event
 from test_gym_agent import _goto_response, _play_turn_stack, make_agent
 from test_meta import make_meta
@@ -224,7 +224,7 @@ def test_thunder_journey_and_early_hm(cerulean):
     (4, 6, [], [0x48], "fuji"),
     (4, 4, [296], [], "snorlax"),
     (5, 10, [1935], [], "saffron-gym"),
-    (6, 7, [2176], [], "surf"),
+    (6, 7, [2176], [], "surf-user"),
     (6, 8, [], [0x2B], "cinnabar-gym"),
     (7, 45, [], [], "earth-badge"),
     (8, 7, [568], [], "strength"),
@@ -247,6 +247,43 @@ def test_resume_from_ram_without_sidecar(cerulean, badges, location, flags, item
     for i, item in enumerate(items):
         cerulean[0xD31E + 2 * i] = item
     assert make_meta()[0].objective(snapshot(cerulean), set()).key == expected
+
+
+@pytest.mark.parametrize("badges,location,item,species,species_name,expected", [
+    (2, 3, 0xC4, 0x1C, "Blastoise", "cut-user"),
+    (2, 3, 0xC4, 0xB9, "Oddish", "cut"),
+    (6, 7, 0xC6, 0xB9, "Oddish", "surf-user"),
+    (6, 7, 0xC6, 0x1C, "Blastoise", "surf"),
+    (8, 7, 0xC7, 0xB9, "Oddish", "strength-user"),
+    (8, 7, 0xC7, 0x1C, "Blastoise", "strength"),
+])
+def test_hm_objective_requires_compatible_party_species(
+        cerulean, badges, location, item, species, species_name, expected):
+    cerulean.update({
+        0xD356: (1 << badges) - 1,
+        0xD35E: location,
+        0xD31D: 1,
+        0xD31E: item,
+        0xD31F: 1,
+        0xD164: species,
+        0xD16B: species,
+    })
+    status = snapshot(cerulean)
+    assert status["party"][0]["species"] == species_name
+    assert make_meta()[0].objective(status, set()).key == expected
+
+
+def test_hm_observation_has_item_route_and_compatible_hint(cerulean):
+    cerulean.update({0xD35E: 3, 0xD31D: 1, 0xD31E: 0xC4, 0xD31F: 1, 0xD16B: 0xB9})
+    status = snapshot(cerulean)
+    agent = make_agent()
+    with patch.object(agent, "state", return_value={"status": status}), patch.object(agent, "emit"):
+        agent._tick_objective(status, {})
+        agent._meta.guidance.tier = 4
+        text = agent._observation_text(status)
+    assert HM_TEACH_ROUTE in text
+    assert STEPS["cut"].navigation in text
+    assert "Check party compatibility and PC storage for HM01." not in text
 
 
 def test_out_of_order_and_league_reset():
