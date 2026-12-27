@@ -1509,15 +1509,15 @@ class GymAgent(PokemonAgent):
     def _input_locked(self, pokemon: dict[str, Any] | None = None) -> bool:
         """True while the game runs a scripted scene (player not controllable).
 
-        Covers both wJoyIgnore and wStatusFlags5 bit 6 (simulated movement),
+        Covers both wJoyIgnore and wStatusFlags5 bit 7 (scripted movement state),
         which together catch the Oak-walks-you-to-the-lab style cutscenes that
-        wJoyIgnore alone misses.
+        wJoyIgnore alone misses. Bit 6 only disables text delay in list menus.
         """
         pokemon = self._pokemon_labels(pokemon)
         if pokemon.get("joy_ignore"):
             return True
         flags5 = pokemon.get("status_flags5")
-        return bool(isinstance(flags5, int) and flags5 & 0x40)
+        return bool(isinstance(flags5, int) and flags5 & BIT_SCRIPTED_MOVEMENT_STATE)
 
     def _observation_text(self, status: dict[str, Any], steer: list[str] | None = None) -> str:
         state = self.state()
@@ -7334,8 +7334,8 @@ class GymAgent(PokemonAgent):
 
         The agent pauses the emulator while it thinks and turns run back to
         back, so scripted sequences (Oak walking you to the lab, etc.) never
-        get frames unless we grant them. While the game holds the input lock
-        (wJoyIgnore), tick time forward and tap A to flush dialogue.
+        get frames unless we grant them. While wJoyIgnore or scripted movement
+        holds input, tick time forward and tap A to flush dialogue.
         """
         rounds = 0
         for _ in range(20):

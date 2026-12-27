@@ -110,14 +110,58 @@ def test_restore_sanitizes_boxed_walls() -> None:
     assert "7,4,UP" in walls  # genuine single-direction wall kept
 
 
-def test_input_locked_reads_status_flags5_bit6() -> None:
+def test_input_locked_reads_status_flags5_bit7() -> None:
     agent = make_agent()
     with patch.object(agent, "state", return_value={"pokemon": {"joy_ignore": 0, "status_flags5": 0x40}}):
+        assert agent._input_locked() is False
+    with patch.object(agent, "state", return_value={"pokemon": {"joy_ignore": 0, "status_flags5": 0x80}}):
         assert agent._input_locked() is True
     with patch.object(agent, "state", return_value={"pokemon": {"joy_ignore": 0, "status_flags5": 0}}):
         assert agent._input_locked() is False
     with patch.object(agent, "state", return_value={"pokemon": {"joy_ignore": 252, "status_flags5": 0}}):
         assert agent._input_locked() is True
+
+
+def test_autoplay_cutscene_ignores_battle_list_menu_no_text_delay_bit() -> None:
+    agent = make_agent()
+    states = [
+        {
+            "pokemon": {"joy_ignore": 0, "status_flags5": 0x40},
+            "status": {"battle": {"kind": "wild"}},
+        },
+        {
+            "pokemon": {"joy_ignore": 0, "status_flags5": 0},
+            "status": {"battle": {"kind": "wild"}},
+        },
+    ]
+    with patch.object(agent, "state", side_effect=states), \
+         patch.object(agent, "press") as press, \
+         patch.object(agent, "sequence") as sequence, \
+         patch.object(agent, "emit") as emit:
+        rounds = agent._autoplay_cutscene()
+
+    press.assert_not_called()
+    sequence.assert_not_called()
+    emit.assert_not_called()
+    assert rounds == 0
+
+
+def test_autoplay_cutscene_scripted_movement_bit_remains_bounded() -> None:
+    agent = make_agent()
+    states = [
+        {"pokemon": {"joy_ignore": 0, "status_flags5": 0x80}},
+        {"pokemon": {"joy_ignore": 0, "status_flags5": 0}},
+    ]
+    with patch.object(agent, "state", side_effect=states), \
+         patch.object(agent, "press") as press, \
+         patch.object(agent, "sequence") as sequence, \
+         patch.object(agent, "emit") as emit:
+        rounds = agent._autoplay_cutscene()
+
+    assert rounds == 1
+    press.assert_called_once_with("A")
+    sequence.assert_called_once_with([{"type": "wait", "frames": 180}])
+    emit.assert_called_once_with("lifecycle", {"status": "cutscene_autoplay", "rounds": 1})
 
 
 def test_record_wall_ignores_battle_state() -> None:

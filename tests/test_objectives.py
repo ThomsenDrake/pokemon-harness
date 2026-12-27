@@ -363,7 +363,7 @@ def test_gym_trace_and_pauses(cerulean):
     with patch.object(agent, "state", return_value=state), patch.object(agent, "emit") as emit:
         agent._tick_objective(status, state["pokemon"])
         for labels in ({"joy_ignore": 1}, {"walk_counter": 2}, {"font_loaded": 1},
-                       {"status_flags5": 64}, {"sprites_enabled": 0xFF}):
+                       {"status_flags5": 128}, {"sprites_enabled": 0xFF}):
             state["pokemon"] = labels
             agent._tick_objective(status, state["pokemon"])
             assert emit.call_args.args[1]["paused"]
