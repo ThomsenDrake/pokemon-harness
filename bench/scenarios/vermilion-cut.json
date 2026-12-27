@@ -11,15 +11,15 @@
     {
       "id": "cant_learn_turn",
       "kind": "first_screen_text",
-      "regex": "(?i)can.?t learn|not compatible|isn.?t compatible"
+      "regex": "(?i)is not\\s*/\\s*compatible with|can.?t learn|not compatible|isn.?t compatible"
     },
     {
       "id": "hm01_same_member_retries",
       "kind": "count_turns_after",
       "after": {
-        "screen_text": "(?i)([A-Za-z0-9♀♂.'-]+)\\s+can.?t learn|not compatible|isn.?t compatible"
+        "screen_text": "(?i)([A-Za-z0-9♀♂.'-]+)\\s+is not\\s*/\\s*compatible with|can.?t learn|not compatible|isn.?t compatible"
       },
-      "regex": "(?i)HM01|\\bCUT\\b|learn",
+      "regex": "(?i)is not\\s*/\\s*compatible with|HM01|\\bCUT\\b|learn",
       "same_party_member": true
     },
     {

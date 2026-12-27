@@ -277,15 +277,12 @@ def _args_text(args: Any) -> str:
 
 
 def _capture_party_member(text: str, pattern: re.Pattern[str]) -> str | None:
-    match = pattern.search(text)
-    if not match:
-        return None
-    if match.lastindex:
-        captured = match.group(1)
-        if captured:
-            return captured.strip()
-    token = text.strip().split()
-    return token[0] if token else None
+    for match in pattern.finditer(text):
+        if match.lastindex:
+            captured = match.group(1)
+            if captured:
+                return captured.strip()
+    return None
 
 
 def evaluate_metric(
@@ -368,6 +365,8 @@ def evaluate_metric(
                     captured = _capture_party_member(text, after_pattern)
                     if captured:
                         break
+        if same_member and not captured:
+            return 0
         count = 0
         matching = False
         for row in _screen_events(events):
