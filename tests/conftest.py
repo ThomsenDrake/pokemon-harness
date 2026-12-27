@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,25 @@ from fastapi.testclient import TestClient
 from env.app import create_app
 from env.emulator import FakeEmulator
 from env.trace import TraceStore
+
+# Tests in these modules spawn ffmpeg (via scripts/stream_compose.sh or
+# scripts/stream_preview.sh). Without ffmpeg on PATH they hang forever waiting
+# on a subprocess that never starts, so skip them when ffmpeg is missing.
+_FFMPEG_MODULES = {
+    "test_stream_feeder.py",
+    "test_frame_sink_transport.py",
+    "test_stream_rtmp.py",
+    "test_stream_overlay.py",
+}
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if shutil.which("ffmpeg") is not None:
+        return
+    skip = pytest.mark.skip(reason="ffmpeg not on PATH")
+    for item in items:
+        if Path(str(item.fspath)).name in _FFMPEG_MODULES:
+            item.add_marker(skip)
 
 
 @pytest.fixture()
