@@ -10,11 +10,14 @@ safety net: they must pass before AND after with zero changes.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from harness.bench.metrics import (
+    _capture_party_member,
     _snapshots,
     _turn_number,
     evaluate_metric,
@@ -365,6 +368,107 @@ def test_evaluate_metric_count_turns_after() -> None:
         {"type": "observation", "payload": {"turn": 5, "screen_text": "POKEMON three"}},
     ]
     assert evaluate_metric(metric, events) == 2
+
+
+# ---------------------------------------------------------------------------
+# HM rejection attribution (same_party_member) on real Gen 1 message text.
+#
+# Real rejection text (pret/pokered _MonCannotLearnMachineMoveText) is two
+# boxes: "<NAME> is not / compatible with" (names the member) then
+# "It can't learn / <MOVE>" (names nothing). Lines reach the scorer joined
+# with " / ". These pins require the member to come from the first box and
+# forbid attributing "It" from the second.
+# ---------------------------------------------------------------------------
+
+HM_AFTER_REGEX = (
+    r"(?i)([A-Za-z0-9♀♂.'-]+)\s+is not\s*/\s*compatible with"
+    r"|can.?t learn|not compatible|isn.?t compatible"
+)
+
+
+def _hm_retry_metric() -> MetricDef:
+    return MetricDef(
+        id="hm01_same_member_retries",
+        kind="count_turns_after",
+        spec={
+            "after": {"screen_text": HM_AFTER_REGEX},
+            "regex": r"(?i)is not\s*/\s*compatible with|HM01|\bCUT\b|learn",
+            "same_party_member": True,
+        },
+    )
+
+
+def _screen_event(turn: int, text: str) -> dict[str, Any]:
+    return {"type": "observation", "payload": {"turn": turn, "screen_text": text}}
+
+
+def test_capture_party_member_reads_name_from_compatible_with_box() -> None:
+    pattern = re.compile(HM_AFTER_REGEX)
+    assert _capture_party_member("BLASTOISE is not / compatible with", pattern) == "BLASTOISE"
+
+
+def test_capture_party_member_never_returns_it_from_cant_learn_box() -> None:
+    pattern = re.compile(HM_AFTER_REGEX)
+    assert _capture_party_member("It can't learn / CUT.", pattern) is None
+
+
+def test_capture_party_member_without_capture_group_returns_none() -> None:
+    pattern = re.compile(r"(?i)not compatible")
+    assert _capture_party_member("BLASTOISE is not compatible with CUT", pattern) is None
+
+
+def test_count_turns_after_same_member_counts_real_text_retries() -> None:
+    events = [
+        _screen_event(1, ""),
+        _screen_event(2, "BLASTOISE is not / compatible with"),
+        _screen_event(3, "compatible with / CUT."),
+        _screen_event(4, "It can't learn / CUT."),
+        _screen_event(5, ""),
+        _screen_event(6, "BLASTOISE is not / compatible with"),
+        _screen_event(7, "compatible with / CUT."),
+        _screen_event(8, "It can't learn / CUT."),
+        _screen_event(9, ""),
+        _screen_event(10, "BLASTOISE is not / compatible with"),
+    ]
+    assert evaluate_metric(_hm_retry_metric(), events) == 2
+
+
+def test_count_turns_after_same_member_ignores_other_members() -> None:
+    events = [
+        _screen_event(1, ""),
+        _screen_event(2, "BLASTOISE is not / compatible with"),
+        _screen_event(3, "It can't learn / CUT."),
+        _screen_event(4, ""),
+        _screen_event(5, "CHARMANDER is not / compatible with"),
+        _screen_event(6, "It can't learn / CUT."),
+        _screen_event(7, ""),
+        _screen_event(8, "BLASTOISE is not / compatible with"),
+    ]
+    assert evaluate_metric(_hm_retry_metric(), events) == 1
+
+
+def test_count_turns_after_same_member_cant_learn_box_only_is_unattributed() -> None:
+    events = [
+        _screen_event(1, ""),
+        _screen_event(2, "It can't learn / CUT."),
+        _screen_event(3, ""),
+        _screen_event(4, "It can't learn / CUT."),
+        _screen_event(5, ""),
+        _screen_event(6, "It can't learn / CUT."),
+    ]
+    assert evaluate_metric(_hm_retry_metric(), events) == 0
+
+
+def test_count_turns_after_same_member_matches_without_cant_learn_box() -> None:
+    events = [
+        _screen_event(1, ""),
+        _screen_event(2, "BLASTOISE is not / compatible with"),
+        _screen_event(3, "compatible with / CUT."),
+        _screen_event(4, ""),
+        _screen_event(5, "BLASTOISE is not / compatible with"),
+        _screen_event(6, "compatible with / CUT."),
+    ]
+    assert evaluate_metric(_hm_retry_metric(), events) == 1
 
 
 def test_evaluate_metric_unknown_kind_raises() -> None:

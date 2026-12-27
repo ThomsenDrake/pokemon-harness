@@ -98,6 +98,20 @@ def test_metric_matchers_against_fixture_jsonl() -> None:
     assert evaluate_metric(actions, events) == 3
 
 
+def test_hm01_same_member_retries_on_real_game_text() -> None:
+    events = [
+        {"type": "observation", "payload": {"turn": 1, "screen_text": ""}},
+        {"type": "observation", "payload": {"turn": 2, "screen_text": "BLASTOISE is not / compatible with"}},
+        {"type": "observation", "payload": {"turn": 3, "screen_text": "It can't learn / CUT."}},
+        {"type": "observation", "payload": {"turn": 4, "screen_text": ""}},
+        {"type": "observation", "payload": {"turn": 5, "screen_text": "CHARMANDER is not / compatible with"}},
+        {"type": "observation", "payload": {"turn": 6, "screen_text": ""}},
+        {"type": "observation", "payload": {"turn": 7, "screen_text": "BLASTOISE is not / compatible with"}},
+        {"type": "observation", "payload": {"turn": 8, "screen_text": "BLASTOISE is not / compatible with"}},
+    ]
+    assert evaluate_metric(_metric("hm01_same_member_retries"), events) == 1
+
+
 def test_timeout_trial_censors_first_turn_metrics_at_max_turns() -> None:
     scenario = load_scenario(SCENARIO)
     events = read_jsonl(FIXTURES / "vermilion-timeout.jsonl")

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-27
+
+### Fixed
+- `harness/bench/metrics.py`, `bench/scenarios/vermilion-cut.json` — `hm01_same_member_retries` attributed HM rejections to the wrong party member (or none) on real game text. The Gen 1 rejection is two boxes: `"<NAME> is not / compatible with"` (names the member) then `"It can't learn / <MOVE>"` (names nothing), and the harness joins box lines with `" / "`. The old after-regex only matched the second box and captured `It` as the member; its `not compatible` alternative never matched the joined first box, so trials where only the first box was sampled scored 0 via `after_turn=None`. The after-regex now captures the member from the first box, `_capture_party_member` returns the first capture-group match (no more first-token fallback, so `It` is never attributed), and a `same_party_member` metric with no captured member scores 0 (unattributed) instead of counting every rejection. `cant_learn_turn` also recognizes the first box. The vermilion-success fixture now uses the real two-box text; all pre-existing pins still pass unchanged.
+- `tests/test_bench_scoring_characterization.py`, `tests/test_harness_bench.py` — pins for the corrected attribution: member captured from the `is not / compatible with` box, `It can't learn` never attributed, same-member retries counted on real text, other members ignored, box-2-only streams unattributed (0).
+
 ## 2026-12-26
 
 ### Added
