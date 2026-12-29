@@ -1187,6 +1187,8 @@ class GymAgent(PokemonAgent):
 
     def _ensure_resume_checkpoint(self) -> None:
         """Give blackout/stall rollback a run-local target after Continue."""
+        if not getattr(self._meta.config, "auto_rollback", True):
+            return
         if self._meta.state.last_checkpoint:
             return
         name = "resume-durable-memory"
@@ -1624,13 +1626,9 @@ class GymAgent(PokemonAgent):
         notes_block = self._format_notes()
         if notes_block:
             lines.append(notes_block)
-        objective = current_objective
-        guidance = self._meta.guidance
-        if objective is None:
-            goal = "Beat the Champion" if guidance.error else self._meta.goal(status)
-            lines.append(f"GOAL: {goal}")
-        else:
-            lines.append(objective.render(guidance.tier if guidance.key == objective.key else 0))
+        guidance_text = self._meta.render_guidance(status, objective=current_objective)
+        if guidance_text:
+            lines.append(guidance_text)
         return "\n".join(lines)
 
     def _perception_lines(
@@ -6094,8 +6092,9 @@ class GymAgent(PokemonAgent):
 
     def _objective_key_order(self) -> tuple[str, ...]:
         milestones = getattr(self._meta, "milestones", None)
-        if milestones is FRLG_MILESTONES and milestones is not None:
-            return tuple(str(item.key) for item in milestones)
+        definitions = getattr(milestones, "definitions", milestones)
+        if definitions is FRLG_MILESTONES and definitions is not None:
+            return tuple(str(item.key) for item in definitions)
         return _OBJECTIVE_KEY_ORDER
 
     def _completed_objective_keys(self, current_key: str) -> set[str]:
@@ -6108,7 +6107,9 @@ class GymAgent(PokemonAgent):
         step = STEPS.get(key)
         if step is not None:
             return (step.title, step.context, step.landmark, step.blocker, step.navigation)
-        for item in getattr(self._meta, "milestones", None) or []:
+        milestones = getattr(self._meta, "milestones", None)
+        definitions = getattr(milestones, "definitions", milestones)
+        for item in definitions or []:
             if str(getattr(item, "key", "") or "") == key:
                 label = str(getattr(item, "label", "") or "")
                 goal = str(getattr(item, "goal", "") or "")
@@ -6616,11 +6617,16 @@ class GymAgent(PokemonAgent):
             self._maybe_commit_boot_snapshot()
             status_now = self._status()
             self._meta.note_status(status_now)
-            stop_badge = self._config.stop_after_badge
-            badges_now = status_now.get("badges") or []
-            if stop_badge is not None and (
-                len(badges_now) >= stop_badge or status_now.get("champion")
-            ):
+            stop_fn = getattr(self._meta, "should_stop_after_badge", None)
+            if callable(stop_fn):
+                stop_reached = bool(stop_fn(status_now))
+            else:
+                stop_badge = self._config.stop_after_badge
+                badges_now = status_now.get("badges") or []
+                stop_reached = stop_badge is not None and (
+                    len(badges_now) >= stop_badge or bool(status_now.get("champion"))
+                )
+            if stop_reached:
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "all_milestones_complete"})
                 return
@@ -7829,6 +7835,8 @@ class GymAgent(PokemonAgent):
         })
 
     def _tick_objective(self, status: dict[str, Any], pokemon: dict[str, Any]) -> None:
+        if getattr(self._meta.config, "guidance_mode", "walkthrough") != "walkthrough":
+            return
         guidance = self._meta.guidance
         hint = (
             guidance.key, guidance.exploration_turns, guidance.objective_turns, guidance.tier,
