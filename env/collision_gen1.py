@@ -19,6 +19,11 @@ ReadRomByte = Callable[[int, int], int]
 
 MAP_BORDER = 3
 OVERWORLD_TILESET = 0
+GYM_TILESET = 7
+CUT_TREE_TILES_BY_TILESET: dict[int, int] = {
+    OVERWORLD_TILESET: 0x3D,
+    GYM_TILESET: 0x50,
+}
 MAX_MAP_BLOCKS = 128
 COLLISION_LIST_LIMIT = 256
 BLOCK_BYTES = 16
@@ -125,6 +130,8 @@ def read_collision_gen1(
     height = height_blocks * 2
     tile_ids = [[0] * width for _ in range(height)]
     impassable: list[list[int]] = []
+    cut_tile = CUT_TREE_TILES_BY_TILESET.get(tileset & 0x7F)
+    cut_trees: list[list[int]] = []
     for y in range(height):
         for x in range(width):
             block_x, block_y = x // 2, y // 2
@@ -137,6 +144,8 @@ def read_collision_gen1(
             tile_ids[y][x] = tile_id
             if tile_id not in passable_tiles:
                 impassable.append([x, y])
+                if cut_tile is not None and tile_id == cut_tile:
+                    cut_trees.append([x, y])
 
     hops: list[dict[str, Any]] = []
     if tileset == OVERWORLD_TILESET:
@@ -180,6 +189,7 @@ def read_collision_gen1(
         "width": width,
         "height": height,
         "impassable": impassable,
+        "cut_trees": cut_trees,
         "hops": hops,
         "pair_edges": pair_edges,
     }

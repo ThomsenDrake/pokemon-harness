@@ -436,6 +436,10 @@ class PokemonRunner(PokemonAgent):
                 ),
                 on_guidance_interaction=lambda key: self._meta.guidance.interaction(key),
                 party_count=lambda: self._party_count(),
+                tool_goto=lambda tx, ty: self._tool_goto(tx, ty),
+                tool_goto_adjacent=lambda tx, ty: self._nav.tool_goto(
+                    tx, ty, approach_adjacent=True
+                ),
             )
         )
         self._tools = ToolRegistry(
@@ -448,6 +452,11 @@ class PokemonRunner(PokemonAgent):
                 tool_run_away=lambda: self._tool_run_away(),
                 tool_note=lambda args: self._tool_note(args),
                 tool_update_memory=lambda args: self._tool_update_memory(args),
+                tool_interact=lambda x, y: self._tool_interact(x, y),
+                tool_battle_switch=lambda party_slot: self._tool_battle_switch(party_slot),
+                tool_battle_use_item=lambda item_name, target_slot: self._tool_battle_use_item(
+                    item_name, target_slot
+                ),
                 dispatch_tool=lambda name, args: self._dispatch_tool(name, args),
                 perception_snapshot=lambda: self._perception_snapshot(),
                 record_last_input=lambda name, args, before, after, result: self._record_last_input(
@@ -1953,6 +1962,11 @@ class PokemonRunner(PokemonAgent):
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         return self._raw_actions.tool_press(buttons)
 
+    def _tool_interact(
+        self, x: int | None = None, y: int | None = None
+    ) -> dict[str, Any]:
+        return self._raw_actions.tool_interact(x=x, y=y)
+
     def _tool_wait(self, frames: int = DEFAULT_WAIT_FRAMES) -> dict[str, Any]:
         return self._raw_actions.tool_wait(frames)
 
@@ -1991,6 +2005,14 @@ class PokemonRunner(PokemonAgent):
 
     def _tool_battle_move(self, slot: int) -> dict[str, Any]:
         return self._battle.battle_move(slot)
+
+    def _tool_battle_switch(self, party_slot: int) -> dict[str, Any]:
+        return self._battle.battle_switch(party_slot)
+
+    def _tool_battle_use_item(
+        self, item_name: str, target_slot: int | None = None
+    ) -> dict[str, Any]:
+        return self._battle.battle_use_item(item_name, target_slot=target_slot)
 
     def _tool_run_away(self) -> dict[str, Any]:
         return self._battle.run_away()

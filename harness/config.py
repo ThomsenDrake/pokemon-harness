@@ -79,6 +79,17 @@ def _parse_non_negative_float(raw: str, default: float) -> float:
     return value if value > 0 else 0.0
 
 
+def _parse_bool(raw: str, default: bool) -> bool:
+    text = raw.strip().lower()
+    if not text:
+        return default
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 def _parse_stop_after_badge(raw: str) -> int | None:
     text = raw.strip().lower()
     if not text or text in {"0", "false", "no", "off"}:
@@ -129,6 +140,7 @@ class HarnessConfig:
     free_memory_turn: bool = False
     factual_journal: bool = False
     destructive_breaker_wipe: bool = True
+    semantic_actions: bool = False
 
     memory_path: str | None = None
     sav_path: str | None = None
@@ -219,6 +231,7 @@ class HarnessConfig:
             "free_memory_turn": False,
             "factual_journal": False,
             "destructive_breaker_wipe": True,
+            "semantic_actions": False,
             "budget_usd": DEFAULT_BUDGET_USD,
         }
         provider_override = overrides.get("provider")
@@ -258,6 +271,7 @@ class HarnessConfig:
             "free_memory_turn": True,
             "factual_journal": True,
             "destructive_breaker_wipe": False,
+            "semantic_actions": True,
             "budget_usd": DEFAULT_BUDGET_USD,
         }
         base.update(overrides)
@@ -386,6 +400,10 @@ class HarnessConfig:
             "history_turns": _parse_positive_int(
                 source.get("POKEMON_HISTORY_TURNS", ""),
                 base.history_turns,
+            ),
+            "semantic_actions": _parse_bool(
+                source.get("POKEMON_SEMANTIC_ACTIONS", ""),
+                base.semantic_actions,
             ),
             "max_turns": _parse_optional_positive_int(source.get("POKEMON_MAX_TURNS", "")),
             "stall_turns": _parse_optional_positive_int(source.get("POKEMON_STALL_TURNS", "")),
