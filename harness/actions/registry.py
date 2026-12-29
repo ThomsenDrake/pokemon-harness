@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from harness.config import HarnessConfig
 
 TRUNCATION_RETRY_PROMPT = "The previous reply hit the length cap. Call exactly one tool now."
+MEMORY_TOOL_NAMES = frozenset({"note", "update_memory"})
 
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
@@ -69,15 +70,17 @@ World and observation format:
 - CONNECTIONS lists outdoor map edges and their known neighbors (`unknown` until crossed).
 - VISIBLE OBJECTS lists nearby sprites and interactable fixtures on the current map.
 - KNOWN WALLS lists directions from nearby tiles that previously did not move.
-- NOTES is your persistent scratchpad across turns.
+- KNOWN FACTS lists auto-recorded game facts that invalidate when state changes.
+- PLAN and NOTES are your persistent working memory across turns.
 
 Tools and turn contract:
-- Call exactly one tool per turn; plain text alone takes no action.
+- Call one game tool per turn; plain text alone takes no action. You may call update_memory in the same turn alongside one game tool without spending a turn.
 - move(direction, steps): walk 1-8 tiles in one direction.
 - goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
 - press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
 - battle_move(slot): select move slot 1-4 during battle.
 - run_away(): attempt to flee a wild battle.
+- update_memory(plan, note_op, note_index, note_text): update PLAN and/or edit NOTES at 0 game frames.
 - note(text, op, index): add, replace, or delete entries in your NOTES scratchpad.
 """
 
@@ -262,6 +265,36 @@ EVAL_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "update_memory",
+            "description": "Update your current PLAN and/or add, replace, or delete an entry in NOTES without spending a game turn. May be called in the same turn alongside one game tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "plan": {
+                        "type": "string",
+                        "maxLength": 400,
+                        "description": "Concise current plan (empty string clears PLAN).",
+                    },
+                    "note_op": {
+                        "type": "string",
+                        "enum": ["add", "replace", "delete"],
+                    },
+                    "note_index": {
+                        "type": "integer",
+                        "minimum": 1,
+                    },
+                    "note_text": {
+                        "type": "string",
+                        "maxLength": 300,
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "note",
             "description": "Add, replace, or delete an entry in your persistent NOTES scratchpad (shown each turn). Indexes refer to the 1-based active NOTES list.",
             "parameters": {
@@ -278,12 +311,24 @@ EVAL_TOOLS: list[dict[str, Any]] = [
 ]
 
 _TEXT_TOOL_RE = re.compile(
-    r"\b(move|goto|press|battle_move|run_away|note|take_starter)\s*\(([^)]*)\)",
+    r"\b(move|goto|press|battle_move|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
+    re.IGNORECASE,
+)
+_TEXT_TOOL_HEAD_RE = re.compile(
+    r"\b(move|goto|press|battle_move|run_away|note|update_memory|take_starter)\s*\(",
     re.IGNORECASE,
 )
 _NOTE_CALL_RE = re.compile(r"\bnote\s*\(", re.IGNORECASE)
+_UPDATE_MEMORY_CALL_RE = re.compile(r"\bupdate_memory\s*\(", re.IGNORECASE)
 _NOTE_KW_RE = re.compile(
     r"""(?P<key>op|index|text)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>-?\d+|add|append|replace|delete))""",
+    re.IGNORECASE,
+)
+_UPDATE_MEMORY_KW_RE = re.compile(
+    r"""(?P<key>plan|note_op|note_index|note_text)\s*[:=]\s*(?:"""
     r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
     r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
     r"""(?P<bare>-?\d+|add|append|replace|delete))""",
@@ -292,7 +337,7 @@ _NOTE_KW_RE = re.compile(
 _BUTTON_RE = re.compile(r"START|SELECT|UP|DOWN|LEFT|RIGHT|A|B", re.IGNORECASE)
 
 
-def _paren_args_at(content: str, open_idx: int) -> str | None:
+def _paren_span_at(content: str, open_idx: int) -> tuple[str, int] | None:
     depth = 0
     quote: str | None = None
     escape = False
@@ -314,8 +359,13 @@ def _paren_args_at(content: str, open_idx: int) -> str | None:
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                return content[open_idx + 1 : i]
+                return content[open_idx + 1 : i], i + 1
     return None
+
+
+def _paren_args_at(content: str, open_idx: int) -> str | None:
+    span = _paren_span_at(content, open_idx)
+    return span[0] if span is not None else None
 
 
 def _parse_note_text_args(raw: str) -> dict[str, Any]:
@@ -345,53 +395,110 @@ def _parse_note_text_args(raw: str) -> dict[str, Any]:
     return {"text": raw.strip("\"'")}
 
 
-def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | None:
-    if not content:
-        return None
-    matches = _TEXT_TOOL_RE.findall(content)
-    if not matches:
-        return None
-    name, raw = matches[-1]
-    name = name.lower()
+def _parse_update_memory_text_args(raw: str) -> dict[str, Any]:
     raw = raw.strip()
-    if name == "note":
-        last_note = None
-        for match in _NOTE_CALL_RE.finditer(content):
-            last_note = match
-        if last_note is not None:
-            extracted = _paren_args_at(content, last_note.end() - 1)
-            if extracted is not None:
-                raw = extracted.strip()
-        return name, _parse_note_text_args(raw)
-    if name in ("run_away", "take_starter"):
-        return name, {}
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+        except (json.JSONDecodeError, ValueError):
+            pass
     try:
         obj = json.loads("{" + raw + "}")
         if isinstance(obj, dict) and obj:
-            return name, obj
+            return obj
+    except (json.JSONDecodeError, ValueError):
+        pass
+    parsed: dict[str, Any] = {}
+    for match in _UPDATE_MEMORY_KW_RE.finditer(raw):
+        key = match.group("key").lower()
+        if match.group("dq") is not None:
+            value: Any = match.group("dq")
+        elif match.group("sq") is not None:
+            value = match.group("sq")
+        else:
+            value = match.group("bare")
+        if key == "note_index" and isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+            value = int(value)
+        parsed[key] = value
+    if parsed:
+        return parsed
+    if raw:
+        return {"plan": raw.strip("\"'")}
+    return {}
+
+
+def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
+    raw = raw.strip()
+    if name == "note":
+        return _parse_note_text_args(raw)
+    if name == "update_memory":
+        return _parse_update_memory_text_args(raw)
+    if name in ("run_away", "take_starter"):
+        return {}
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj:
+                return obj
+        except (json.JSONDecodeError, ValueError):
+            pass
+    try:
+        obj = json.loads("{" + raw + "}")
+        if isinstance(obj, dict) and obj:
+            return obj
     except (json.JSONDecodeError, ValueError):
         pass
     if name == "goto":
         nums = re.findall(r"-?\d+", raw)
         if len(nums) >= 2:
-            return name, {"x": int(nums[0]), "y": int(nums[1])}
+            return {"x": int(nums[0]), "y": int(nums[1])}
     elif name == "battle_move":
         nums = re.findall(r"-?\d+", raw)
         if nums:
-            return name, {"slot": int(nums[0])}
+            return {"slot": int(nums[0])}
     elif name == "move":
         direction = re.search(r"UP|DOWN|LEFT|RIGHT", raw, re.IGNORECASE)
         steps = re.search(r"\d+", raw)
         if direction:
-            return name, {
+            return {
                 "direction": direction.group().upper(),
                 "steps": int(steps.group()) if steps else 1,
             }
     elif name == "press":
         buttons = [b.upper() for b in _BUTTON_RE.findall(raw)]
         if buttons:
-            return name, {"buttons": buttons}
+            return {"buttons": buttons}
     return None
+
+
+def parse_text_tool_calls(content: str | None) -> list[tuple[str, dict[str, Any]]]:
+    if not content:
+        return []
+    calls: list[tuple[str, dict[str, Any]]] = []
+    cursor = 0
+    while cursor < len(content):
+        match = _TEXT_TOOL_HEAD_RE.search(content, cursor)
+        if match is None:
+            break
+        name = match.group(1).lower()
+        open_idx = match.end() - 1
+        span = _paren_span_at(content, open_idx)
+        if span is None:
+            cursor = match.end()
+            continue
+        raw, next_cursor = span
+        cursor = next_cursor
+        args = _parse_single_text_tool_args(name, raw)
+        if args is not None:
+            calls.append((name, args))
+    return calls
+
+
+def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | None:
+    calls = parse_text_tool_calls(content)
+    return calls[-1] if calls else None
 
 
 def _schema_name(schema: Mapping[str, Any]) -> str:
@@ -469,6 +576,7 @@ class ToolRegistryEnv:
     set_last_tool: Callable[[dict[str, Any]], None]
     append_recent_action: Callable[[str], None]
     sync_breaker_after_action: Callable[[dict[str, Any]], None]
+    tool_update_memory: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     dispatch_tool: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
 
 
@@ -501,6 +609,13 @@ class ToolRegistry:
             return None
         return parsed
 
+    def parse_text_calls(self, content: str | None) -> list[tuple[str, dict[str, Any]]]:
+        return [
+            (name, args)
+            for name, args in parse_text_tool_calls(content)
+            if name in self._allowed_names
+        ]
+
     def dispatch_tool(self, name: str, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):
             return {"error": "invalid tool arguments: expected JSON object"}
@@ -526,18 +641,23 @@ class ToolRegistry:
             return self._env.tool_run_away()
         if name == "note":
             return self._env.tool_note(args)
+        if name == "update_memory":
+            if self._env.tool_update_memory is None:
+                return {"error": "unknown tool: update_memory"}
+            return self._env.tool_update_memory(args)
         return {"error": f"unknown tool: {name}"}
 
     def execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        is_memory = name in MEMORY_TOOL_NAMES
         before = None
-        if name != "note":
+        if not is_memory:
             try:
                 before = self._env.perception_snapshot()
             except Exception:
                 before = None
         dispatcher = self._env.dispatch_tool or self.dispatch_tool
         result = dispatcher(name, args)
-        if name != "note":
+        if not is_memory:
             safe_args = dict(args) if isinstance(args, dict) else {}
             self._env.set_last_tool(
                 {

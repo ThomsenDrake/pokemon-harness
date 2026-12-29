@@ -31,6 +31,8 @@ DURABLE_KEYS = (
     "play_minutes",
     "rom",
     "notes",
+    "plan",
+    "factual_journal",
     "note_records",
     "notes_objective_key",
     "last_completed_objective",
@@ -283,6 +285,12 @@ def durable_payload(
         "play_minutes": identity.get("play_minutes"),
         "rom": identity.get("rom"),
         "notes": str(history.get("notes") or ""),
+        "plan": str(history.get("plan") or ""),
+        "factual_journal": (
+            history.get("factual_journal")
+            if isinstance(history.get("factual_journal"), dict)
+            else {}
+        ),
         "note_records": (
             history.get("note_records")
             if isinstance(history.get("note_records"), list)
@@ -384,6 +392,12 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Subset restore_history understands. Conversation history is omitted."""
     return {
         "notes": str(payload.get("notes") or ""),
+        "plan": str(payload.get("plan") or ""),
+        "factual_journal": (
+            payload.get("factual_journal")
+            if isinstance(payload.get("factual_journal"), dict)
+            else {}
+        ),
         "note_records": (
             payload.get("note_records")
             if isinstance(payload.get("note_records"), list)

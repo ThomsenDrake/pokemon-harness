@@ -455,6 +455,11 @@ class ObserverEnv:
         lambda _status, _x, _y: ""
     )
     format_recent_events: Callable[[dict[str, Any]], list[str]] = lambda _status: []
+    observe_factual_journal: Callable[[dict[str, Any], dict[str, Any]], Any] = (
+        lambda _status, _pokemon: None
+    )
+    format_factual_journal: Callable[[], str] = lambda: ""
+    format_plan: Callable[[], str] = lambda: ""
     format_notes: Callable[[], str] = lambda: ""
     render_guidance: Callable[[dict[str, Any], Any], str] = (
         lambda _status, _obj: ""
@@ -550,6 +555,7 @@ class ObservationBuilder:
         x, y = pokemon.get("x"), pokemon.get("y")
         self._env.sync_object_blockers(status)
         self._env.record_recent_events(status, x, y)
+        self._env.observe_factual_journal(status, pokemon)
         lines = [
             f"LOCATION: {status.get('map_name') or f'map {map_id}'} (map {map_id}), position ({x},{y})",
         ]
@@ -655,6 +661,7 @@ class ObservationBuilder:
         walls = self._env.nearby_walls(status, map_id, x, y)
         if walls:
             lines.append(f"KNOWN WALLS (from failed moves): {'; '.join(walls)}")
+        emitted_stall_telemetry = False
         if not self._env.loop_count_paused(status):
             if self._env.is_looping(map_id, x, y):
                 self._env.increment_loop_streak()
@@ -667,6 +674,7 @@ class ObservationBuilder:
                             "position remained within 2 tiles over recent turns"
                         )
                     lines.append(stall_line)
+                    emitted_stall_telemetry = True
                 else:
                     lines.append(
                         "!! LOOP DETECTED: you have hovered around this spot for many turns. "
@@ -677,6 +685,10 @@ class ObservationBuilder:
                 self._env.reset_loop_streak()
         breaker_line = self._env.format_circuit_breaker(status, x, y)
         if breaker_line:
+            if guidance_mode == "none" and not emitted_stall_telemetry:
+                stall_line = self._env.format_stall_telemetry(status, x, y)
+                if stall_line:
+                    lines.append(stall_line)
             lines.append(breaker_line)
             evidence = self._env.breaker_evidence()
             if evidence:
@@ -688,6 +700,12 @@ class ObservationBuilder:
         if event_lines:
             lines.append("RECENT EVENTS:")
             lines.extend(event_lines)
+        facts_block = self._env.format_factual_journal()
+        if facts_block:
+            lines.append(facts_block)
+        plan_line = self._env.format_plan()
+        if plan_line:
+            lines.append(plan_line)
         notes_block = self._env.format_notes()
         if notes_block:
             lines.append(notes_block)

@@ -45,6 +45,7 @@ from harness.actions.raw import (
 )
 from harness.actions.registry import (
     EVAL_SYSTEM_PROMPT,
+    MEMORY_TOOL_NAMES,
     SYSTEM_PROMPT,
     TOOLS,
     TRUNCATION_RETRY_PROMPT,
@@ -234,6 +235,7 @@ class PokemonRunner(PokemonAgent):
                 ),
                 steer_max_turns=lambda: self._config.steer_max_turns,
                 allow_human_steer=lambda: self._config.allow_human_steer,
+                factual_journal=lambda: self._config.factual_journal,
                 emit_safe=lambda event_type, payload: self._emit_safe(event_type, payload),
                 on_dirty=self._mark_durable_dirty,
                 steer_age=lambda hint: self._steer_age(hint),
@@ -334,6 +336,11 @@ class PokemonRunner(PokemonAgent):
                 breaker_evidence=lambda: self._breaker_evidence,
                 format_route_loop=lambda st, x, y: self._format_route_loop(st, x, y),
                 format_recent_events=lambda st: self._format_recent_events(st),
+                observe_factual_journal=lambda st, pk: self._observe_factual_journal(
+                    st, pk
+                ),
+                format_factual_journal=lambda: self._format_factual_journal(),
+                format_plan=lambda: self._format_plan(),
                 format_notes=lambda: self._format_notes(),
                 render_guidance=lambda st, obj: self._meta.render_guidance(
                     st, objective=obj
@@ -440,6 +447,7 @@ class PokemonRunner(PokemonAgent):
                 tool_take_starter=lambda: self._tool_take_starter(),
                 tool_run_away=lambda: self._tool_run_away(),
                 tool_note=lambda args: self._tool_note(args),
+                tool_update_memory=lambda args: self._tool_update_memory(args),
                 dispatch_tool=lambda name, args: self._dispatch_tool(name, args),
                 perception_snapshot=lambda: self._perception_snapshot(),
                 record_last_input=lambda name, args, before, after, result: self._record_last_input(
@@ -542,11 +550,24 @@ class PokemonRunner(PokemonAgent):
         self, record: dict[str, Any] | None, evidence: str
     ) -> None:
         with self._lock:
-            self._history = [self._history[0]] if self._history else []
+            if self._config.destructive_breaker_wipe:
+                self._history = [self._history[0]] if self._history else []
             self._diagnostics.migrate_legacy_breaker_notes()
             self._diagnostics.circuit_breaker_note = record
             self._diagnostics.breaker_evidence = evidence
             self._durable_memory_dirty = True
+
+    @property
+    def _plan(self) -> str:
+        return self._working_memory.plan
+
+    @_plan.setter
+    def _plan(self, value: str) -> None:
+        self._working_memory.plan = value
+
+    @property
+    def _factual_journal(self):
+        return self._working_memory.factual_journal
 
     @property
     def _notes(self) -> str:
@@ -2126,9 +2147,34 @@ class PokemonRunner(PokemonAgent):
     def _note_index(self, raw: Any, count: int) -> tuple[int | None, dict[str, Any] | None]:
         return validate_note_index(raw, count)
 
+    def _format_plan(self) -> str:
+        return self._working_memory.format_plan()
+
+    def _format_factual_journal(self) -> str:
+        return self._working_memory.format_factual_journal()
+
+    def _observe_factual_journal(
+        self,
+        status: dict[str, Any],
+        pokemon: dict[str, Any] | None = None,
+    ) -> bool:
+        with self._lock:
+            return self._working_memory.observe_state(status, pokemon)
+
     def _tool_note(self, args: dict[str, Any] | str) -> dict[str, Any]:
         with self._lock:
             return self._working_memory.tool_note(args)
+
+    def _tool_update_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {"error": "invalid tool arguments: expected JSON object"}
+        with self._lock:
+            return self._working_memory.tool_update_memory(
+                plan=args.get("plan"),
+                note_op=args.get("note_op"),
+                note_index=args.get("note_index"),
+                note_text=args.get("note_text"),
+            )
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         return self._tools.execute_tool(name, args)
@@ -2524,6 +2570,154 @@ class PokemonRunner(PokemonAgent):
             guidance.error = type(exc).__name__
             self._note_objective_error(guidance.last_objective)
 
+    def _execute_structured_tool_calls(
+        self,
+        tool_calls: list[Any],
+        raw_content: Any,
+        messages: list[dict[str, Any]],
+        actions: list[dict[str, Any]],
+        *,
+        memory_already_used: bool = False,
+    ) -> tuple[bool, bool]:
+        messages.append({
+            "role": "assistant",
+            "content": _replay_assistant_content(raw_content),
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
+                }
+                for tc in tool_calls
+            ],
+        })
+        if not self._config.free_memory_turn:
+            for tc in tool_calls:
+                args, args_error = parse_tool_arguments(tc.function.arguments)
+                if args is None:
+                    result: dict[str, Any] = {
+                        "error": args_error or "invalid tool arguments: expected JSON object"
+                    }
+                    actions.append({"tool": tc.function.name, "args": {}, "result": result})
+                else:
+                    result = self._execute_tool(tc.function.name, args)
+                    actions.append({"tool": tc.function.name, "args": args, "result": result})
+                messages.append(
+                    {"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)}
+                )
+            return False, True
+
+        memory_call: tuple[int, Any, dict[str, Any]] | None = None
+        game_call: tuple[int, Any, dict[str, Any]] | None = None
+        results_by_idx: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+        for idx, tc in enumerate(tool_calls):
+            name = tc.function.name
+            args, args_error = parse_tool_arguments(tc.function.arguments)
+            if args is None:
+                results_by_idx[idx] = (
+                    {},
+                    {"error": args_error or "invalid tool arguments: expected JSON object"},
+                )
+                continue
+            if name in MEMORY_TOOL_NAMES:
+                if memory_call is None and not memory_already_used:
+                    memory_call = (idx, tc, args)
+                else:
+                    results_by_idx[idx] = (
+                        args,
+                        {
+                            "error": (
+                                "at most one memory tool (update_memory/note) may be called per turn"
+                            )
+                        },
+                    )
+            else:
+                if game_call is None:
+                    game_call = (idx, tc, args)
+                else:
+                    results_by_idx[idx] = (
+                        args,
+                        {"error": "at most one game tool may be called per turn"},
+                    )
+
+        executed_indices: set[int] = set()
+        if memory_call is not None:
+            idx, tc, args = memory_call
+            result = self._execute_tool(tc.function.name, args)
+            results_by_idx[idx] = (args, result)
+            executed_indices.add(idx)
+            actions.append({"tool": tc.function.name, "args": args, "result": result})
+        if game_call is not None:
+            idx, tc, args = game_call
+            result = self._execute_tool(tc.function.name, args)
+            results_by_idx[idx] = (args, result)
+            executed_indices.add(idx)
+            actions.append({"tool": tc.function.name, "args": args, "result": result})
+
+        for idx, tc in enumerate(tool_calls):
+            args_rec, res_rec = results_by_idx[idx]
+            if idx not in executed_indices:
+                actions.append({"tool": tc.function.name, "args": args_rec, "result": res_rec})
+            messages.append(
+                {"role": "tool", "tool_call_id": tc.id, "content": json.dumps(res_rec)}
+            )
+        return memory_call is not None, game_call is not None
+
+    def _execute_text_tool_calls(
+        self,
+        parsed_calls: list[tuple[str, dict[str, Any]]],
+        actions: list[dict[str, Any]],
+        *,
+        memory_already_used: bool = False,
+    ) -> tuple[bool, bool]:
+        memory_call: tuple[int, str, dict[str, Any]] | None = None
+        game_call: tuple[int, str, dict[str, Any]] | None = None
+        rejected: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+        for idx, (name, args) in enumerate(parsed_calls):
+            if name in MEMORY_TOOL_NAMES:
+                if memory_call is None and not memory_already_used:
+                    memory_call = (idx, name, args)
+                else:
+                    rejected.append(
+                        (
+                            name,
+                            args,
+                            {
+                                "error": (
+                                    "at most one memory tool (update_memory/note) may be called per turn"
+                                )
+                            },
+                        )
+                    )
+            else:
+                if game_call is None:
+                    game_call = (idx, name, args)
+                else:
+                    rejected.append(
+                        (
+                            name,
+                            args,
+                            {"error": "at most one game tool may be called per turn"},
+                        )
+                    )
+
+        if memory_call is not None:
+            _idx, name, args = memory_call
+            result = self._execute_tool(name, args)
+            actions.append({"tool": name, "args": args, "result": result, "via": "text"})
+        if game_call is not None:
+            _idx, name, args = game_call
+            result = self._execute_tool(name, args)
+            actions.append({"tool": name, "args": args, "result": result, "via": "text"})
+        for name, args, err_result in rejected:
+            actions.append({"tool": name, "args": args, "result": err_result, "via": "text"})
+        return memory_call is not None, game_call is not None
+
     def _play_one_turn(self) -> bool:
         """Run one agent turn. False when an LLM failure skipped the decision (not gameplay)."""
         if self._recover_lab_softlock():
@@ -2578,11 +2772,16 @@ class PokemonRunner(PokemonAgent):
         observation_payload.update(self._perception_log_fields(status))
         self.emit("observation", observation_payload)
 
+        turn_prompt = (
+            "\n\nCall one game tool (optionally paired with update_memory in the same turn)."
+            if self._config.free_memory_turn
+            else "\n\nCall exactly one tool."
+        )
         user_msg: dict[str, Any] = {
             "role": "user",
             "content": [
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{base64.b64encode(png).decode()}"}},
-                {"type": "text", "text": observation + "\n\nCall exactly one tool."},
+                {"type": "text", "text": observation + turn_prompt},
             ],
         }
         with self._lock:
@@ -2593,6 +2792,8 @@ class PokemonRunner(PokemonAgent):
         last_response = None
         llm_failed = False
         truncation_retried = False
+        memory_used_this_turn = False
+        game_used_this_turn = False
         completion_cap = self._config.resolved_max_tokens()
         for _ in range(MAX_TOOL_CALLS_PER_TURN):
             if self.should_stop():
@@ -2641,13 +2842,48 @@ class PokemonRunner(PokemonAgent):
                 },
             })
             if not tool_calls:
-                parsed = self._tools.parse_text_call(response.content)
-                if parsed is not None:
-                    name, args = parsed
-                    result = self._execute_tool(name, args)
-                    actions.append({"tool": name, "args": args, "result": result, "via": "text"})
-                    break
-                if actions:
+                if self._config.free_memory_turn:
+                    parsed_calls = self._tools.parse_text_calls(response.content)
+                    if parsed_calls:
+                        did_mem, did_game = self._execute_text_tool_calls(
+                            parsed_calls,
+                            actions,
+                            memory_already_used=memory_used_this_turn,
+                        )
+                        if did_mem:
+                            memory_used_this_turn = True
+                        if did_game:
+                            game_used_this_turn = True
+                        if game_used_this_turn:
+                            break
+                        if memory_used_this_turn:
+                            raw_content = getattr(raw_msg, "content", None)
+                            if assistant_content_present(raw_content):
+                                messages.append({
+                                    "role": "assistant",
+                                    "content": _replay_assistant_content(raw_content),
+                                })
+                            elif assistant_content_present(response.content):
+                                messages.append(
+                                    {"role": "assistant", "content": response.content}
+                                )
+                            messages.append({
+                                "role": "user",
+                                "content": "Memory updated — now call one game tool.",
+                            })
+                            messages = sanitize_chat_messages(messages)
+                            continue
+                        break
+                else:
+                    parsed = self._tools.parse_text_call(response.content)
+                    if parsed is not None:
+                        name, args = parsed
+                        result = self._execute_tool(name, args)
+                        actions.append(
+                            {"tool": name, "args": args, "result": result, "via": "text"}
+                        )
+                        break
+                if game_used_this_turn or (not self._config.free_memory_turn and actions):
                     break
                 # Mistral 400s if an assistant message has neither content nor tool_calls.
                 raw_content = getattr(raw_msg, "content", None)
@@ -2684,34 +2920,34 @@ class PokemonRunner(PokemonAgent):
                         },
                     )
                     continue
+                follow_up = (
+                    "Memory updated — now call one game tool."
+                    if (self._config.free_memory_turn and memory_used_this_turn)
+                    else "Nothing happened — you must call exactly one tool."
+                )
                 messages.append({
                     "role": "user",
-                    "content": "Nothing happened — you must call exactly one tool.",
+                    "content": follow_up,
                 })
                 messages = sanitize_chat_messages(messages)
                 continue
 
-            messages.append({
-                "role": "assistant",
-                "content": _replay_assistant_content(raw_msg.content),
-                "tool_calls": [
-                    {"id": tc.id, "type": "function",
-                     "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
-                    for tc in tool_calls
-                ],
-            })
-            for tc in tool_calls:
-                args, args_error = parse_tool_arguments(tc.function.arguments)
-                if args is None:
-                    result: dict[str, Any] = {
-                        "error": args_error or "invalid tool arguments: expected JSON object"
-                    }
-                    actions.append({"tool": tc.function.name, "args": {}, "result": result})
-                else:
-                    result = self._execute_tool(tc.function.name, args)
-                    actions.append({"tool": tc.function.name, "args": args, "result": result})
-                messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
-            # One tool round per turn is the contract; stop after executing them.
+            did_mem, did_game = self._execute_structured_tool_calls(
+                tool_calls,
+                raw_msg.content,
+                messages,
+                actions,
+                memory_already_used=memory_used_this_turn,
+            )
+            if did_mem:
+                memory_used_this_turn = True
+            if did_game:
+                game_used_this_turn = True
+            if not self._config.free_memory_turn or game_used_this_turn:
+                break
+            if memory_used_this_turn:
+                messages = sanitize_chat_messages(messages)
+                continue
             break
 
         summary = self._history_action_summary(actions)
@@ -2726,6 +2962,7 @@ class PokemonRunner(PokemonAgent):
         after_xy = self.state().get("pokemon") or {}
         # Record before milestone checkpoints and cartridge autosave serialize.
         self._record_recent_events(after_status, after_xy.get("x"), after_xy.get("y"))
+        self._observe_factual_journal(after_status, after_xy)
         self._write_overlay_status(after_status, last_response, summary, reasoning=overlay_reasoning)
 
         # Cross-turn history: live post-action location + action outcome.
