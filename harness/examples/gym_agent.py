@@ -1518,12 +1518,21 @@ class GymAgent(PokemonAgent):
         ]
         lines.extend(self._perception_lines(status, pokemon, x, y))
         current_objective = self._meta.objective(status, set(self._world))
+        lifecycle_objective: Any = current_objective
+        if (
+            lifecycle_objective is None
+            and getattr(self._meta.config, "guidance_mode", "walkthrough") != "walkthrough"
+        ):
+            select_fn = getattr(self._meta, "select_objective", None)
+            if callable(select_fn):
+                lifecycle_objective = select_fn(status, set(self._world))
+        lifecycle_key = getattr(lifecycle_objective, "key", None) if lifecycle_objective is not None else None
         objective_key = (
-            current_objective.key
-            if current_objective is not None
+            str(lifecycle_key)
+            if isinstance(lifecycle_key, str) and lifecycle_key
             else self._current_objective_key(status)
         )
-        self._sync_memory_lifecycle(objective_key, status, current_objective)
+        self._sync_memory_lifecycle(objective_key, status, lifecycle_objective)
         steer_line = self._format_steer_observation(steer)
         if steer_line:
             lines.append(steer_line)
@@ -5911,7 +5920,19 @@ class GymAgent(PokemonAgent):
         key = str(getattr(self._meta.guidance, "key", "") or "")
         if key:
             return key
-        last = self._meta.guidance.last_objective
+        if status is not None and getattr(self._meta.config, "guidance_mode", "walkthrough") != "walkthrough":
+            select_fn = getattr(self._meta, "select_objective", None)
+            if callable(select_fn):
+                try:
+                    selected = select_fn(status, set(self._world))
+                except Exception:
+                    selected = None
+                selected_key = getattr(selected, "key", None) if selected is not None else None
+                if isinstance(selected_key, str) and selected_key:
+                    return selected_key
+        last = self._meta.guidance.last_objective or getattr(
+            self._meta, "last_selected_objective", None
+        )
         last_key = getattr(last, "key", None) if last is not None else None
         if isinstance(last_key, str) and last_key:
             return last_key
@@ -6059,6 +6080,8 @@ class GymAgent(PokemonAgent):
             return "(legacy, age unknown)"
         age = max(0, int(self._memory_turn or 0) - turn)
         unit = "turn" if age == 1 else "turns"
+        if getattr(self._meta.config, "guidance_mode", "walkthrough") == "none":
+            return f"(turn {turn}, {age} {unit} ago)"
         return f"(turn {turn}, obj {objective}, {age} {unit} ago)"
 
     def _note_entries(self) -> list[str]:
@@ -7614,6 +7637,13 @@ class GymAgent(PokemonAgent):
             else "stale notes archived: none"
         )
         map_name = status.get("map_name") or status.get("map_id") or "unknown"
+        if getattr(self._meta.config, "guidance_mode", "walkthrough") == "none":
+            return (
+                "BREAKER EVIDENCE: "
+                f"repeated actions: {pattern}; "
+                f"position spread: {spread} on {map_name}; "
+                f"{archived_bit}"
+            )
         return (
             "BREAKER EVIDENCE: "
             f"current objective: {current}; "

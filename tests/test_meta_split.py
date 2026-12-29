@@ -4,6 +4,7 @@ from typing import Any
 from unittest.mock import patch
 
 from harness.config import HarnessConfig
+from harness.eval.replay import EvalGymAgent
 from harness.examples.gym_agent import GymAgent
 from harness.meta import (
     FRLG_MILESTONES,
@@ -13,6 +14,7 @@ from harness.meta import (
     MilestoneTracker,
     RollbackSupervisor,
 )
+from harness.objectives import EVENT_GOT_SS_TICKET
 
 
 def _overworld(
@@ -334,3 +336,163 @@ def test_stream_preset_preserves_checkpoints_rollback_escalation_and_walkthrough
     rendered = meta.render_guidance(status, set())
     assert "CURRENT OBJECTIVE: Step outside" in rendered
     assert "CHAPTER: Boulder Badge" in rendered
+
+
+def _event_bits_hex(*flags: int) -> str:
+    if not flags:
+        return ""
+    value = 0
+    for flag in flags:
+        value |= 1 << flag
+    byte_len = (max(flags) >> 3) + 1
+    return value.to_bytes(byte_len, "little").hex()
+
+
+def test_eval_preset_replay_until_objective_matches_start_and_in_run_without_guidance() -> None:
+    cfg = HarnessConfig.eval_preset(model="openai/gpt-5-nano")
+    with patch("harness.examples.gym_agent.LLMClient"), patch(
+        "harness.examples.gym_agent.provider_from_env"
+    ):
+        agent = EvalGymAgent(config=cfg)
+
+    bill_status = {
+        **_overworld(36, party=_healthy(level=18), badges=["Boulder", "Cascade"]),
+        "event_bits": _event_bits_hex(),
+    }
+    house_status = {
+        **_overworld(3, party=_healthy(level=18), badges=["Boulder", "Cascade"]),
+        "event_bits": _event_bits_hex(EVENT_GOT_SS_TICKET),
+    }
+    live: dict[str, Any] = {"status": bill_status, "pokemon": {"x": 10, "y": 5}}
+
+    agent._until_objective = "bill"
+    with patch.object(agent, "state", side_effect=lambda: live), patch.object(agent, "emit"):
+        start_match = agent._eval_snapshot()
+        assert start_match["objective"] == "bill"
+        assert agent._eval_target_reached(start_match) is True
+        obs_text = agent._observation_text(bill_status)
+
+    assert "GOAL:" not in obs_text
+    assert "CURRENT OBJECTIVE:" not in obs_text
+    assert "CHAPTER:" not in obs_text
+    assert "HINT:" not in obs_text
+    assert "Sea Cottage" not in obs_text
+    assert agent._meta.guidance.objective_turns == 0
+
+    agent._until_objective = "house"
+    agent._target_hit = False
+
+    def _advance_turn(_self: Any) -> bool:
+        live["status"] = house_status
+        return True
+
+    with patch.object(agent, "state", side_effect=lambda: live), patch.object(
+        GymAgent, "_play_one_turn", _advance_turn
+    ):
+        before = agent._eval_snapshot()
+        assert before["objective"] == "bill"
+        assert agent._eval_target_reached(before) is False
+        assert agent._play_one_turn() is True
+
+    assert agent._target_hit is True
+    assert agent.should_stop() is True
+    assert agent.eval_turns[-1]["after_objective"] == "house"
+
+
+def test_eval_preset_preserves_seeded_substep_notes_without_leaking_objective_keys() -> None:
+    cfg = HarnessConfig.eval_preset(model="openai/gpt-5-nano")
+    with patch("harness.examples.gym_agent.LLMClient"), patch(
+        "harness.examples.gym_agent.provider_from_env"
+    ):
+        agent = GymAgent(config=cfg)
+
+    agent._memory_turn = 12
+    agent._notes_objective_key = "bill"
+    agent._note_records = [
+        {
+            "text": "check cottage computer",
+            "turn": 10,
+            "objective": "bill",
+            "archived": False,
+            "source": "agent",
+        }
+    ]
+    agent._commit_note_records()
+
+    bill_status = {
+        **_overworld(36, party=_healthy(level=18), badges=["Boulder", "Cascade"]),
+        "event_bits": _event_bits_hex(),
+    }
+    state = {"status": bill_status, "pokemon": {"x": 10, "y": 5}}
+    with patch.object(agent, "state", return_value=state), patch.object(agent, "emit"):
+        agent._tick_objective(bill_status, state["pokemon"])
+        key = agent._current_objective_key(bill_status)
+        agent._sync_memory_lifecycle(key, bill_status)
+        obs_text = agent._observation_text(bill_status)
+
+    assert key == "bill"
+    assert agent._notes_objective_key == "bill"
+    assert agent._archived_note_count() == 0
+    assert [item["text"] for item in agent._active_note_records()] == ["check cottage computer"]
+    assert "(turn 10, 2 turns ago) check cottage computer" in obs_text
+    assert "obj bill" not in obs_text
+    assert "GOAL:" not in obs_text
+    assert "CURRENT OBJECTIVE:" not in obs_text
+    assert "CHAPTER:" not in obs_text
+    assert "HINT:" not in obs_text
+
+    house_status = {
+        **_overworld(3, party=_healthy(level=18), badges=["Boulder", "Cascade"]),
+        "event_bits": _event_bits_hex(EVENT_GOT_SS_TICKET),
+    }
+    house_state = {"status": house_status, "pokemon": {"x": 20, "y": 15}}
+    with patch.object(agent, "state", return_value=house_state), patch.object(agent, "emit"):
+        next_key = agent._current_objective_key(house_status)
+        agent._sync_memory_lifecycle(next_key, house_status)
+
+    assert next_key == "house"
+    assert agent._archived_note_count() == 1
+    assert agent._active_note_records() == []
+
+
+def test_same_turn_multi_milestone_checkpoints_serialize_incrementally() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    snapshots: list[tuple[str, list[str]]] = []
+    meta_ref: list[MetaHarness] = []
+
+    def _capture_save(name: str) -> None:
+        snapshots.append((name, list(meta_ref[0].serialize()["reached"])))
+
+    meta = MetaHarness(
+        emit=lambda kind, payload: events.append((kind, payload)),
+        save_checkpoint=_capture_save,
+        load_checkpoint=lambda _name: None,
+        config=HarnessConfig.stream_preset(),
+    )
+    meta_ref.append(meta)
+    meta.restore(
+        {
+            "reached": [
+                "leave-bedroom",
+                "exit-house",
+                "get-starter",
+                "route-1",
+                "viridian-city",
+                "deliver-parcel",
+                "route-2",
+                "viridian-forest",
+            ],
+            "turns": 20,
+        }
+    )
+
+    meta.observe(_overworld(2, party=_healthy(level=12)), 0.25)
+
+    assert [name for name, _ in snapshots] == ["ms-08-pewter-city", "ms-09-ready-for-gym"]
+    pewter_reached = snapshots[0][1]
+    ready_reached = snapshots[1][1]
+    assert "pewter-city" in pewter_reached
+    assert "ready-for-gym" not in pewter_reached
+    assert "pewter-city" in ready_reached
+    assert "ready-for-gym" in ready_reached
+

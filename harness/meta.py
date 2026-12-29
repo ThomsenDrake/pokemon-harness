@@ -817,6 +817,8 @@ class MilestoneTracker:
         run_cost_usd: float = 0.0,
         *,
         emit_milestones: bool = True,
+        on_inferred: Callable[[list[tuple[int, Milestone]]], None] | None = None,
+        on_reached: Callable[[int, Milestone], None] | None = None,
     ) -> MilestoneObservation:
         s = self.state
         self._last_status = status
@@ -860,6 +862,8 @@ class MilestoneTracker:
             run_cost_usd,
             emit_milestones=emit_milestones,
         )
+        if inferred and on_inferred is not None:
+            on_inferred(inferred)
         newly_reached: list[tuple[int, Milestone]] = []
         done = set(s.reached)
         for index, milestone in enumerate(self.definitions):
@@ -874,6 +878,8 @@ class MilestoneTracker:
             self._record_milestone(index, milestone, run_cost_usd, emit=emit_milestones)
             done.add(milestone.key)
             newly_reached.append((index, milestone))
+            if on_reached is not None:
+                on_reached(index, milestone)
 
         return MilestoneObservation(
             newly_reached=tuple(newly_reached),
@@ -1069,6 +1075,7 @@ class MetaHarness:
             state=self.state,
         )
         self.guidance = Guidance()
+        self._last_selected_objective: Objective | None = None
 
     def _dispatch_emit(self, event_type: str, payload: dict[str, Any]) -> None:
         self._emit(event_type, payload)
@@ -1103,11 +1110,32 @@ class MetaHarness:
         if not isinstance(data, dict):
             return
         self.guidance = Guidance()
+        self._last_selected_objective = None
         self._milestones.restore(data)
 
     def observe(self, status: Status, run_cost_usd: float) -> dict[str, Any]:
         """Update progress; returns {'rolled_back': bool, 'over_budget': bool}."""
-        obs = self._milestones.observe(status, run_cost_usd, emit_milestones=False)
+        def _handle_inferred(inferred: list[tuple[int, Milestone]]) -> None:
+            for index, milestone in inferred:
+                self._milestones.emit_milestone(
+                    index, milestone, run_cost_usd, checkpoint=None
+                )
+            last_index, last_milestone = inferred[-1]
+            self._supervisor.on_resume_milestones(last_index, last_milestone)
+
+        def _handle_reached(index: int, milestone: Milestone) -> None:
+            saved_name = self._supervisor.on_milestone_reached(index, milestone)
+            self._milestones.emit_milestone(
+                index, milestone, run_cost_usd, checkpoint=saved_name
+            )
+
+        obs = self._milestones.observe(
+            status,
+            run_cost_usd,
+            emit_milestones=False,
+            on_inferred=_handle_inferred,
+            on_reached=_handle_reached,
+        )
         over_budget = self._supervisor.over_budget(run_cost_usd)
 
         if obs.blackout_respawned:
@@ -1116,20 +1144,6 @@ class MetaHarness:
 
         if obs.wipe_pending:
             return {"rolled_back": False, "over_budget": over_budget}
-
-        if obs.inferred_reached:
-            for index, milestone in obs.inferred_reached:
-                self._milestones.emit_milestone(
-                    index, milestone, run_cost_usd, checkpoint=None
-                )
-            last_index, last_milestone = obs.inferred_reached[-1]
-            self._supervisor.on_resume_milestones(last_index, last_milestone)
-
-        for index, milestone in obs.newly_reached:
-            saved_name = self._supervisor.on_milestone_reached(index, milestone)
-            self._milestones.emit_milestone(
-                index, milestone, run_cost_usd, checkpoint=saved_name
-            )
 
         rolled_back = False
         if not obs.progressed:
@@ -1152,6 +1166,23 @@ class MetaHarness:
     def should_stop_after_badge(self, status: Status | None = None) -> bool:
         return self._milestones.should_stop_after_badge(status)
 
+    @property
+    def last_selected_objective(self) -> Objective | None:
+        return self._last_selected_objective
+
+    def select_objective(self, status: Status, visited: set[int]) -> Objective | None:
+        if self._milestones.definitions is not MILESTONES or (status or {}).get("game_started") is False:
+            return None
+        if not status or status.get("objective_read_error"):
+            return self._last_selected_objective
+        try:
+            current = self._milestones.current_milestone(status)
+            selected = select(status, current.key if current else "complete", visited)
+        except Exception:
+            return self._last_selected_objective
+        self._last_selected_objective = selected
+        return selected
+
     def objective(self, status: Status, visited: set[int]) -> Objective | None:
         if self.config.guidance_mode != "walkthrough":
             return None
@@ -1167,7 +1198,9 @@ class MetaHarness:
                 guidance.error = status.get("objective_read_error")
                 return guidance.last_objective
             current = self._milestones.current_milestone(status)
-            guidance.last_objective = select(status, current.key if current else "complete", visited)
+            selected = select(status, current.key if current else "complete", visited)
+            guidance.last_objective = selected
+            self._last_selected_objective = selected
         except Exception as exc:
             guidance.error = type(exc).__name__
         return guidance.last_objective
