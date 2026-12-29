@@ -12,6 +12,7 @@ from harness.actions import (
     SYSTEM_PROMPT,
     TOOLS,
     parse_text_tool_call,
+    parse_text_tool_calls,
     tool_names,
     tool_schemas_for_config,
 )
@@ -168,9 +169,11 @@ def test_eval_preset_same_turn_update_memory_and_move_executes_memory_first_with
         raw_content: Any,
         messages: list[dict[str, Any]],
         actions: list[dict[str, Any]],
-    ) -> None:
-        orig_exec_structured(tcs, raw_content, messages, actions)
+        **kwargs: Any,
+    ) -> tuple[bool, bool]:
+        res = orig_exec_structured(tcs, raw_content, messages, actions, **kwargs)
         captured_messages.extend(messages)
+        return res
 
     with (
         patch.object(agent, "state", return_value=state),
@@ -358,9 +361,22 @@ def test_standalone_update_memory_plan_notes_cap_text_recovery_and_observation_o
     agent = _make_agent(HarnessConfig.eval_preset())
     agent._history = [gym_system_message(agent._tools.system_prompt, config=agent._config)]
     state = _base_state()
-    agent._llm.chat.return_value = _make_response(
-        [_tc("mem_only", "update_memory", {"plan": "Catch Oddish on Route 11", "note_op": "add", "note_text": "Buy 5 Poke Balls"})]
-    )
+    agent._llm.chat.side_effect = [
+        _make_response(
+            [
+                _tc(
+                    "mem_only",
+                    "update_memory",
+                    {
+                        "plan": "Catch Oddish on Route 11",
+                        "note_op": "add",
+                        "note_text": "Buy 5 Poke Balls",
+                    },
+                )
+            ]
+        ),
+        _make_response([_tc("game_after", "press", {"buttons": ["A"]})]),
+    ]
     with (
         patch.object(agent, "state", return_value=state),
         patch.object(agent, "screenshot_bytes", return_value=b"png"),
@@ -371,13 +387,166 @@ def test_standalone_update_memory_plan_notes_cap_text_recovery_and_observation_o
         patch.object(agent, "_write_overlay_status"),
     ):
         assert agent._play_one_turn() is True
-    mock_press.assert_not_called()
+    assert agent._llm.chat.call_count == 2
+    assert mock_press.call_count == 1
 
     with patch.object(agent, "state", return_value=state):
         obs = agent._observation_text(state["status"])
     assert "PLAN: Catch Oddish on Route 11" in obs
     assert "NOTES:" in obs
     assert obs.index("PLAN: Catch Oddish on Route 11") < obs.index("NOTES:")
+
+
+def test_memory_only_reply_loops_for_game_tool_in_same_turn_and_rejects_second_memory_call() -> None:
+    agent = _make_agent(HarnessConfig.eval_preset())
+    agent._history = [gym_system_message(agent._tools.system_prompt, config=agent._config)]
+    state = _base_state()
+    exec_order: list[str] = []
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    captured_chat_histories: list[list[dict[str, Any]]] = []
+
+    orig_execute = agent._execute_tool
+
+    def tracked_execute(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_order.append(name)
+        if name == "move":
+            return {
+                "moved": True,
+                "position": {"x": 10, "y": 11, "map": 5, "map_name": "Vermilion City"},
+            }
+        return orig_execute(name, args)
+
+    responses = [
+        _make_response(
+            [
+                _tc(
+                    "call_mem_1",
+                    "update_memory",
+                    {"plan": "Step 1: walk east", "note_op": "add", "note_text": "Note A"},
+                )
+            ]
+        ),
+        _make_response(
+            [
+                _tc("call_mem_2", "update_memory", {"plan": "Should be rejected"}),
+                _tc("call_move_1", "move", {"direction": "RIGHT", "steps": 2}),
+            ]
+        ),
+    ]
+
+    def fake_chat(messages: list[dict[str, Any]], **_kwargs: Any) -> LLMResponse:
+        captured_chat_histories.append([dict(m) for m in messages])
+        return responses.pop(0)
+
+    agent._llm.chat.side_effect = fake_chat
+    with (
+        patch.object(agent, "state", return_value=state),
+        patch.object(agent, "screenshot_bytes", return_value=b"png"),
+        patch.object(agent, "sequence"),
+        patch.object(agent, "take_steering", return_value=[]),
+        patch.object(agent, "_execute_tool", side_effect=tracked_execute),
+        patch.object(agent, "emit", side_effect=lambda t, p: emitted.append((t, p))),
+        patch.object(agent, "_write_overlay_status"),
+    ):
+        assert agent._play_one_turn() is True
+
+    assert exec_order == ["update_memory", "move"]
+    assert agent._plan == "Step 1: walk east"
+    assert agent._note_entries() == ["Note A"]
+    assert len(captured_chat_histories) == 2
+    second_call_msgs = captured_chat_histories[1]
+    assert second_call_msgs[-2]["role"] == "assistant"
+    assert second_call_msgs[-1]["role"] == "tool"
+    assert second_call_msgs[-1]["tool_call_id"] == "call_mem_1"
+    assert sanitize_chat_messages(second_call_msgs) == second_call_msgs
+
+    actions_payload = next(p for t, p in emitted if t == "actions")
+    recorded = actions_payload["tool_calls"]
+    assert [a["tool"] for a in recorded] == ["update_memory", "move", "update_memory"]
+    assert recorded[0]["result"]["updated"] is True
+    assert recorded[1]["result"]["moved"] is True
+    assert "at most one memory tool" in recorded[2]["result"]["error"]
+
+
+def test_paired_text_fallback_tool_calls_both_orderings_and_memory_first() -> None:
+    calls_a = parse_text_tool_calls(
+        'move(UP, 1)\nupdate_memory(plan="goto(5, 5) later", note_op="add", note_text="Checked")'
+    )
+    assert calls_a == [
+        ("move", {"direction": "UP", "steps": 1}),
+        (
+            "update_memory",
+            {"plan": "goto(5, 5) later", "note_op": "add", "note_text": "Checked"},
+        ),
+    ]
+    assert parse_text_tool_call('move(UP, 1)\nupdate_memory(plan="Head north")') == (
+        "update_memory",
+        {"plan": "Head north"},
+    )
+
+    for text_reply in (
+        'update_memory(plan="Go north") then move(UP, 1)',
+        'move(UP, 1) and update_memory(plan="Go north")',
+    ):
+        agent = _make_agent(HarnessConfig.eval_preset())
+        agent._history = [
+            gym_system_message(agent._tools.system_prompt, config=agent._config)
+        ]
+        state = _base_state()
+        exec_order: list[str] = []
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        orig_execute = agent._execute_tool
+
+        def tracked_execute(
+            name: str,
+            args: dict[str, Any],
+            _orig: Any = orig_execute,
+            _order: list[str] = exec_order,
+        ) -> dict[str, Any]:
+            _order.append(name)
+            if name == "move":
+                return {"moved": True}
+            return _orig(name, args)
+
+        agent._llm.chat.return_value = _make_response([], content=text_reply)
+        with (
+            patch.object(agent, "state", return_value=state),
+            patch.object(agent, "screenshot_bytes", return_value=b"png"),
+            patch.object(agent, "sequence"),
+            patch.object(agent, "take_steering", return_value=[]),
+            patch.object(agent, "_execute_tool", side_effect=tracked_execute),
+            patch.object(agent, "emit", side_effect=lambda t, p: emitted.append((t, p))),
+            patch.object(agent, "_write_overlay_status"),
+        ):
+            assert agent._play_one_turn() is True
+
+        assert exec_order == ["update_memory", "move"]
+        assert agent._plan == "Go north"
+        recorded = next(p for t, p in emitted if t == "actions")["tool_calls"]
+        assert [a["tool"] for a in recorded] == ["update_memory", "move"]
+        assert all(a["via"] == "text" for a in recorded)
+
+    follow_agent = _make_agent(HarnessConfig.eval_preset())
+    follow_agent._history = [
+        gym_system_message(follow_agent._tools.system_prompt, config=follow_agent._config)
+    ]
+    state = _base_state()
+    follow_agent._llm.chat.side_effect = [
+        _make_response([], content='update_memory(plan="Then press A")'),
+        _make_response([], content='press(["A"])'),
+    ]
+    with (
+        patch.object(follow_agent, "state", return_value=state),
+        patch.object(follow_agent, "screenshot_bytes", return_value=b"png"),
+        patch.object(follow_agent, "sequence"),
+        patch.object(follow_agent, "press") as mock_press,
+        patch.object(follow_agent, "take_steering", return_value=[]),
+        patch.object(follow_agent, "emit"),
+        patch.object(follow_agent, "_write_overlay_status"),
+    ):
+        assert follow_agent._play_one_turn() is True
+    assert follow_agent._plan == "Then press A"
+    assert mock_press.call_count == 1
 
 
 def test_factual_journal_tm_hm_incompatibility_dedup_two_box_and_party_invalidation() -> None:
@@ -457,6 +626,58 @@ def test_factual_journal_tm_hm_incompatibility_dedup_two_box_and_party_invalidat
     assert [e["text"] for e in journal.entries] == ["PIDGEY cannot learn SURF"]
 
 
+def test_factual_journal_nicknamed_evolution_invalidates_tm_incompatibility() -> None:
+    journal = FactualJournal()
+    journal.observe(
+        {
+            "game_started": True,
+            "party": [
+                {"slot": 1, "nickname": "SPLASHY", "species": "Magikarp", "level": 19}
+            ],
+            "control": "DIALOGUE",
+            "screen_text": "SPLASHY is not / compatible with / SURF.",
+        },
+        turn=1,
+    )
+    assert len(journal.entries) == 1
+    assert journal.entries[0]["text"] == "SPLASHY cannot learn SURF"
+    assert journal.entries[0]["species"] == "MAGIKARP"
+
+    journal.observe(
+        {
+            "game_started": True,
+            "party": [
+                {"slot": 1, "nickname": "SPLASHY", "species": "Gyarados", "level": 20}
+            ],
+            "control": "OVERWORLD",
+        },
+        turn=2,
+    )
+    assert journal.entries == []
+
+    journal.observe(
+        {
+            "game_started": True,
+            "party": [{"slot": 1, "nickname": "MYSTERY", "level": 10}],
+            "control": "DIALOGUE",
+            "screen_text": "MYSTERY is not / compatible with / CUT.",
+        },
+        turn=3,
+    )
+    assert len(journal.entries) == 1
+    assert "species" not in journal.entries[0]
+
+    journal.observe(
+        {
+            "game_started": True,
+            "party": [{"slot": 1, "nickname": "OTHER", "level": 10}],
+            "control": "OVERWORLD",
+        },
+        turn=4,
+    )
+    assert journal.entries == []
+
+
 def test_factual_journal_pc_box_empty_contents_and_invalidation() -> None:
     journal = FactualJournal()
     party_1 = [{"slot": 1, "nickname": "BLASTOISE", "species": "Blastoise", "level": 36}]
@@ -519,6 +740,26 @@ def test_factual_journal_pc_box_empty_contents_and_invalidation() -> None:
         turn=13,
     )
     assert [e["text"] for e in journal.entries] == [
+        "PC Box 2 checked (partial, seen 3+): PIKACHU Lv12, PIDGEY Lv5, RATTATA Lv4"
+    ]
+
+    journal.observe(
+        {
+            "game_started": True,
+            "party": party_2,
+            "pc_box": 2,
+            "control": "MENU",
+            "menu": {
+                "kind": "pc",
+                "cursor": 1,
+                "selected": "CANCEL",
+                "items": ["RATTATA Lv4", "CANCEL"],
+                "scroll_offset": 2,
+            },
+        },
+        turn=14,
+    )
+    assert [e["text"] for e in journal.entries] == [
         "PC Box 2 checked: 3 Pokemon (PIKACHU Lv12, PIDGEY Lv5, RATTATA Lv4)"
     ]
 
@@ -529,9 +770,86 @@ def test_factual_journal_pc_box_empty_contents_and_invalidation() -> None:
             "pc_box": 3,
             "control": "OVERWORLD",
         },
-        turn=14,
+        turn=15,
     )
     assert journal.entries == []
+
+
+def test_factual_journal_pc_box_duplicate_species_partial_and_complete_coverage() -> None:
+    journal = FactualJournal()
+    party = [{"slot": 1, "nickname": "BLASTOISE", "species": "Blastoise", "level": 36}]
+
+    journal.observe(
+        {
+            "game_started": True,
+            "party": party,
+            "pc_box": 1,
+            "control": "MENU",
+            "menu": {
+                "kind": "pc",
+                "cursor": 0,
+                "selected": "PIDGEY Lv5",
+                "items": ["PIDGEY Lv5", "PIDGEY Lv5", "RATTATA Lv4", "CATERPIE Lv4"],
+                "scroll_offset": 0,
+            },
+        },
+        turn=1,
+    )
+    assert [e["text"] for e in journal.entries] == [
+        "PC Box 1 checked (partial, seen 4+): PIDGEY Lv5 x2, RATTATA Lv4, CATERPIE Lv4"
+    ]
+    assert journal.entries[0]["pokemon"] == [
+        "PIDGEY Lv5",
+        "PIDGEY Lv5",
+        "RATTATA Lv4",
+        "CATERPIE Lv4",
+    ]
+
+    serialized = journal.serialize()
+    reloaded = FactualJournal()
+    reloaded.restore(serialized)
+    assert reloaded.serialize() == serialized
+
+    reloaded.observe(
+        {
+            "game_started": True,
+            "party": party,
+            "pc_box": 1,
+            "control": "MENU",
+            "menu": {
+                "kind": "pc",
+                "cursor": 2,
+                "selected": "CANCEL",
+                "items": ["RATTATA Lv4", "CATERPIE Lv4", "CANCEL"],
+                "scroll_offset": 2,
+            },
+        },
+        turn=2,
+    )
+    assert [e["text"] for e in reloaded.entries] == [
+        "PC Box 1 checked: 4 Pokemon (PIDGEY Lv5 x2, RATTATA Lv4, CATERPIE Lv4)"
+    ]
+
+    tail_only = FactualJournal()
+    tail_only.observe(
+        {
+            "game_started": True,
+            "party": party,
+            "pc_box": 4,
+            "control": "MENU",
+            "menu": {
+                "kind": "pc",
+                "cursor": 0,
+                "selected": "RATTATA Lv4",
+                "items": ["RATTATA Lv4", "CANCEL"],
+                "scroll_offset": 2,
+            },
+        },
+        turn=3,
+    )
+    assert [e["text"] for e in tail_only.entries] == [
+        "PC Box 4 checked (partial, seen 1+): RATTATA Lv4"
+    ]
 
 
 def test_factual_journal_mart_stock_merges_across_scrolled_pages_and_survives_pruning() -> None:

@@ -314,6 +314,10 @@ _TEXT_TOOL_RE = re.compile(
     r"\b(move|goto|press|battle_move|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
     re.IGNORECASE,
 )
+_TEXT_TOOL_HEAD_RE = re.compile(
+    r"\b(move|goto|press|battle_move|run_away|note|update_memory|take_starter)\s*\(",
+    re.IGNORECASE,
+)
 _NOTE_CALL_RE = re.compile(r"\bnote\s*\(", re.IGNORECASE)
 _UPDATE_MEMORY_CALL_RE = re.compile(r"\bupdate_memory\s*\(", re.IGNORECASE)
 _NOTE_KW_RE = re.compile(
@@ -333,7 +337,7 @@ _UPDATE_MEMORY_KW_RE = re.compile(
 _BUTTON_RE = re.compile(r"START|SELECT|UP|DOWN|LEFT|RIGHT|A|B", re.IGNORECASE)
 
 
-def _paren_args_at(content: str, open_idx: int) -> str | None:
+def _paren_span_at(content: str, open_idx: int) -> tuple[str, int] | None:
     depth = 0
     quote: str | None = None
     escape = False
@@ -355,8 +359,13 @@ def _paren_args_at(content: str, open_idx: int) -> str | None:
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                return content[open_idx + 1 : i]
+                return content[open_idx + 1 : i], i + 1
     return None
+
+
+def _paren_args_at(content: str, open_idx: int) -> str | None:
+    span = _paren_span_at(content, open_idx)
+    return span[0] if span is not None else None
 
 
 def _parse_note_text_args(raw: str) -> dict[str, Any]:
@@ -420,62 +429,76 @@ def _parse_update_memory_text_args(raw: str) -> dict[str, Any]:
     return {}
 
 
-def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | None:
-    if not content:
-        return None
-    matches = _TEXT_TOOL_RE.findall(content)
-    if not matches:
-        return None
-    name, raw = matches[-1]
-    name = name.lower()
+def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
     raw = raw.strip()
     if name == "note":
-        last_note = None
-        for match in _NOTE_CALL_RE.finditer(content):
-            last_note = match
-        if last_note is not None:
-            extracted = _paren_args_at(content, last_note.end() - 1)
-            if extracted is not None:
-                raw = extracted.strip()
-        return name, _parse_note_text_args(raw)
+        return _parse_note_text_args(raw)
     if name == "update_memory":
-        last_call = None
-        for match in _UPDATE_MEMORY_CALL_RE.finditer(content):
-            last_call = match
-        if last_call is not None:
-            extracted = _paren_args_at(content, last_call.end() - 1)
-            if extracted is not None:
-                raw = extracted.strip()
-        return name, _parse_update_memory_text_args(raw)
+        return _parse_update_memory_text_args(raw)
     if name in ("run_away", "take_starter"):
-        return name, {}
+        return {}
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj:
+                return obj
+        except (json.JSONDecodeError, ValueError):
+            pass
     try:
         obj = json.loads("{" + raw + "}")
         if isinstance(obj, dict) and obj:
-            return name, obj
+            return obj
     except (json.JSONDecodeError, ValueError):
         pass
     if name == "goto":
         nums = re.findall(r"-?\d+", raw)
         if len(nums) >= 2:
-            return name, {"x": int(nums[0]), "y": int(nums[1])}
+            return {"x": int(nums[0]), "y": int(nums[1])}
     elif name == "battle_move":
         nums = re.findall(r"-?\d+", raw)
         if nums:
-            return name, {"slot": int(nums[0])}
+            return {"slot": int(nums[0])}
     elif name == "move":
         direction = re.search(r"UP|DOWN|LEFT|RIGHT", raw, re.IGNORECASE)
         steps = re.search(r"\d+", raw)
         if direction:
-            return name, {
+            return {
                 "direction": direction.group().upper(),
                 "steps": int(steps.group()) if steps else 1,
             }
     elif name == "press":
         buttons = [b.upper() for b in _BUTTON_RE.findall(raw)]
         if buttons:
-            return name, {"buttons": buttons}
+            return {"buttons": buttons}
     return None
+
+
+def parse_text_tool_calls(content: str | None) -> list[tuple[str, dict[str, Any]]]:
+    if not content:
+        return []
+    calls: list[tuple[str, dict[str, Any]]] = []
+    cursor = 0
+    while cursor < len(content):
+        match = _TEXT_TOOL_HEAD_RE.search(content, cursor)
+        if match is None:
+            break
+        name = match.group(1).lower()
+        open_idx = match.end() - 1
+        span = _paren_span_at(content, open_idx)
+        if span is None:
+            cursor = match.end()
+            continue
+        raw, next_cursor = span
+        cursor = next_cursor
+        args = _parse_single_text_tool_args(name, raw)
+        if args is not None:
+            calls.append((name, args))
+    return calls
+
+
+def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | None:
+    calls = parse_text_tool_calls(content)
+    return calls[-1] if calls else None
 
 
 def _schema_name(schema: Mapping[str, Any]) -> str:
@@ -585,6 +608,13 @@ class ToolRegistry:
         if parsed is not None and parsed[0] not in self._allowed_names:
             return None
         return parsed
+
+    def parse_text_calls(self, content: str | None) -> list[tuple[str, dict[str, Any]]]:
+        return [
+            (name, args)
+            for name, args in parse_text_tool_calls(content)
+            if name in self._allowed_names
+        ]
 
     def dispatch_tool(self, name: str, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):

@@ -2576,7 +2576,9 @@ class PokemonRunner(PokemonAgent):
         raw_content: Any,
         messages: list[dict[str, Any]],
         actions: list[dict[str, Any]],
-    ) -> None:
+        *,
+        memory_already_used: bool = False,
+    ) -> tuple[bool, bool]:
         messages.append({
             "role": "assistant",
             "content": _replay_assistant_content(raw_content),
@@ -2606,7 +2608,7 @@ class PokemonRunner(PokemonAgent):
                 messages.append(
                     {"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)}
                 )
-            return
+            return False, True
 
         memory_call: tuple[int, Any, dict[str, Any]] | None = None
         game_call: tuple[int, Any, dict[str, Any]] | None = None
@@ -2622,7 +2624,7 @@ class PokemonRunner(PokemonAgent):
                 )
                 continue
             if name in MEMORY_TOOL_NAMES:
-                if memory_call is None:
+                if memory_call is None and not memory_already_used:
                     memory_call = (idx, tc, args)
                 else:
                     results_by_idx[idx] = (
@@ -2663,6 +2665,58 @@ class PokemonRunner(PokemonAgent):
             messages.append(
                 {"role": "tool", "tool_call_id": tc.id, "content": json.dumps(res_rec)}
             )
+        return memory_call is not None, game_call is not None
+
+    def _execute_text_tool_calls(
+        self,
+        parsed_calls: list[tuple[str, dict[str, Any]]],
+        actions: list[dict[str, Any]],
+        *,
+        memory_already_used: bool = False,
+    ) -> tuple[bool, bool]:
+        memory_call: tuple[int, str, dict[str, Any]] | None = None
+        game_call: tuple[int, str, dict[str, Any]] | None = None
+        rejected: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+        for idx, (name, args) in enumerate(parsed_calls):
+            if name in MEMORY_TOOL_NAMES:
+                if memory_call is None and not memory_already_used:
+                    memory_call = (idx, name, args)
+                else:
+                    rejected.append(
+                        (
+                            name,
+                            args,
+                            {
+                                "error": (
+                                    "at most one memory tool (update_memory/note) may be called per turn"
+                                )
+                            },
+                        )
+                    )
+            else:
+                if game_call is None:
+                    game_call = (idx, name, args)
+                else:
+                    rejected.append(
+                        (
+                            name,
+                            args,
+                            {"error": "at most one game tool may be called per turn"},
+                        )
+                    )
+
+        if memory_call is not None:
+            _idx, name, args = memory_call
+            result = self._execute_tool(name, args)
+            actions.append({"tool": name, "args": args, "result": result, "via": "text"})
+        if game_call is not None:
+            _idx, name, args = game_call
+            result = self._execute_tool(name, args)
+            actions.append({"tool": name, "args": args, "result": result, "via": "text"})
+        for name, args, err_result in rejected:
+            actions.append({"tool": name, "args": args, "result": err_result, "via": "text"})
+        return memory_call is not None, game_call is not None
 
     def _play_one_turn(self) -> bool:
         """Run one agent turn. False when an LLM failure skipped the decision (not gameplay)."""
@@ -2738,6 +2792,8 @@ class PokemonRunner(PokemonAgent):
         last_response = None
         llm_failed = False
         truncation_retried = False
+        memory_used_this_turn = False
+        game_used_this_turn = False
         completion_cap = self._config.resolved_max_tokens()
         for _ in range(MAX_TOOL_CALLS_PER_TURN):
             if self.should_stop():
@@ -2786,13 +2842,48 @@ class PokemonRunner(PokemonAgent):
                 },
             })
             if not tool_calls:
-                parsed = self._tools.parse_text_call(response.content)
-                if parsed is not None:
-                    name, args = parsed
-                    result = self._execute_tool(name, args)
-                    actions.append({"tool": name, "args": args, "result": result, "via": "text"})
-                    break
-                if actions:
+                if self._config.free_memory_turn:
+                    parsed_calls = self._tools.parse_text_calls(response.content)
+                    if parsed_calls:
+                        did_mem, did_game = self._execute_text_tool_calls(
+                            parsed_calls,
+                            actions,
+                            memory_already_used=memory_used_this_turn,
+                        )
+                        if did_mem:
+                            memory_used_this_turn = True
+                        if did_game:
+                            game_used_this_turn = True
+                        if game_used_this_turn:
+                            break
+                        if memory_used_this_turn:
+                            raw_content = getattr(raw_msg, "content", None)
+                            if assistant_content_present(raw_content):
+                                messages.append({
+                                    "role": "assistant",
+                                    "content": _replay_assistant_content(raw_content),
+                                })
+                            elif assistant_content_present(response.content):
+                                messages.append(
+                                    {"role": "assistant", "content": response.content}
+                                )
+                            messages.append({
+                                "role": "user",
+                                "content": "Memory updated — now call one game tool.",
+                            })
+                            messages = sanitize_chat_messages(messages)
+                            continue
+                        break
+                else:
+                    parsed = self._tools.parse_text_call(response.content)
+                    if parsed is not None:
+                        name, args = parsed
+                        result = self._execute_tool(name, args)
+                        actions.append(
+                            {"tool": name, "args": args, "result": result, "via": "text"}
+                        )
+                        break
+                if game_used_this_turn or (not self._config.free_memory_turn and actions):
                     break
                 # Mistral 400s if an assistant message has neither content nor tool_calls.
                 raw_content = getattr(raw_msg, "content", None)
@@ -2829,17 +2920,34 @@ class PokemonRunner(PokemonAgent):
                         },
                     )
                     continue
+                follow_up = (
+                    "Memory updated — now call one game tool."
+                    if (self._config.free_memory_turn and memory_used_this_turn)
+                    else "Nothing happened — you must call exactly one tool."
+                )
                 messages.append({
                     "role": "user",
-                    "content": "Nothing happened — you must call exactly one tool.",
+                    "content": follow_up,
                 })
                 messages = sanitize_chat_messages(messages)
                 continue
 
-            self._execute_structured_tool_calls(
-                tool_calls, raw_msg.content, messages, actions
+            did_mem, did_game = self._execute_structured_tool_calls(
+                tool_calls,
+                raw_msg.content,
+                messages,
+                actions,
+                memory_already_used=memory_used_this_turn,
             )
-            # One tool round per turn is the contract; stop after executing them.
+            if did_mem:
+                memory_used_this_turn = True
+            if did_game:
+                game_used_this_turn = True
+            if not self._config.free_memory_turn or game_used_this_turn:
+                break
+            if memory_used_this_turn:
+                messages = sanitize_chat_messages(messages)
+                continue
             break
 
         summary = self._history_action_summary(actions)

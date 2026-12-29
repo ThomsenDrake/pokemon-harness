@@ -307,25 +307,51 @@ def _clean_move_or_item(raw: str | None) -> str:
     return cleaned
 
 
-def _party_member_names(status: Mapping[str, Any]) -> tuple[set[str], dict[str, tuple[str, str]]]:
-    names: set[str] = set()
+def _party_member_info(
+    status: Mapping[str, Any],
+) -> tuple[set[str], set[str], dict[str, tuple[str, str]]]:
+    species_set: set[str] = set()
+    nickname_set: set[str] = set()
     lookup: dict[str, tuple[str, str]] = {}
     party = status.get("party")
     if not isinstance(party, list):
-        return names, lookup
+        return species_set, nickname_set, lookup
     for mon in party:
         if not isinstance(mon, Mapping):
             continue
         species = str(mon.get("species") or "").strip().upper()
         nickname = str(mon.get("nickname") or "").strip().upper()
-        pair = (species or nickname, nickname or species)
         if species:
-            names.add(species)
-            lookup[species] = pair
+            species_set.add(species)
+            lookup.setdefault(species, (species, nickname))
         if nickname:
-            names.add(nickname)
-            lookup[nickname] = pair
-    return names, lookup
+            nickname_set.add(nickname)
+    for mon in party:
+        if not isinstance(mon, Mapping):
+            continue
+        species = str(mon.get("species") or "").strip().upper()
+        nickname = str(mon.get("nickname") or "").strip().upper()
+        if nickname:
+            lookup[nickname] = (species, nickname)
+    return species_set, nickname_set, lookup
+
+
+def _format_pc_mon_counts(ordered_mons: list[str]) -> str:
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for label in ordered_mons:
+        if label not in counts:
+            order.append(label)
+            counts[label] = 0
+        counts[label] += 1
+    parts = [
+        f"{label} x{counts[label]}" if counts[label] > 1 else label
+        for label in order[:6]
+    ]
+    shown = ", ".join(parts)
+    if len(order) > 6:
+        shown += ", ..."
+    return shown
 
 
 def _status_party_count(
@@ -431,8 +457,18 @@ class FactualJournal:
         self._in_pc_session = False
 
     def serialize(self) -> dict[str, Any]:
+        serialized_entries: list[dict[str, Any]] = []
+        for item in self.entries:
+            copy_item = dict(item)
+            if isinstance(copy_item.get("slots"), dict):
+                copy_item["slots"] = dict(copy_item["slots"])
+            if isinstance(copy_item.get("items"), list):
+                copy_item["items"] = list(copy_item["items"])
+            if isinstance(copy_item.get("pokemon"), list):
+                copy_item["pokemon"] = list(copy_item["pokemon"])
+            serialized_entries.append(copy_item)
         return {
-            "entries": [dict(item) for item in self.entries],
+            "entries": serialized_entries,
             "active_box_num": int(self._active_box_num),
         }
 
@@ -477,7 +513,15 @@ class FactualJournal:
                 val = item.get(str_field)
                 if isinstance(val, str) and val:
                     cleaned[str_field] = val
-            for int_field in ("map_id", "tx", "ty", "badge_count", "box_num", "party_count"):
+            for int_field in (
+                "map_id",
+                "tx",
+                "ty",
+                "badge_count",
+                "box_num",
+                "party_count",
+                "end_index",
+            ):
                 val = item.get(int_field)
                 if isinstance(val, int) and not isinstance(val, bool):
                     cleaned[int_field] = val
@@ -489,6 +533,14 @@ class FactualJournal:
                 val = item.get(list_field)
                 if isinstance(val, list):
                     cleaned[list_field] = [str(x) for x in val if isinstance(x, str) and x]
+            raw_slots = item.get("slots")
+            if isinstance(raw_slots, Mapping):
+                cleaned_slots: dict[str, str] = {}
+                for sk, sv in raw_slots.items():
+                    if isinstance(sk, str) and sk.isdigit() and isinstance(sv, str) and sv.strip():
+                        cleaned_slots[sk] = sv.strip()
+                if cleaned_slots:
+                    cleaned["slots"] = cleaned_slots
             self.entries.append(cleaned)
         self._enforce_cap()
 
@@ -524,7 +576,7 @@ class FactualJournal:
             return False
         changed = False
         has_party_field = isinstance(status.get("party"), list)
-        party_names, _ = _party_member_names(status)
+        party_species, party_nicknames, _ = _party_member_info(status)
         party_count = _status_party_count(status, pokemon)
         explicit_box = _status_box_num(status)
         badges = status.get("badges")
@@ -539,8 +591,14 @@ class FactualJournal:
             if kind == "tm_incompat" and has_party_field:
                 species = str(entry.get("species") or "").upper()
                 nickname = str(entry.get("nickname") or "").upper()
-                if (species and species not in party_names) and (
-                    not nickname or nickname not in party_names
+                if species:
+                    if species not in party_species:
+                        changed = True
+                        continue
+                elif (
+                    nickname
+                    and nickname not in party_nicknames
+                    and nickname not in party_species
                 ):
                     changed = True
                     continue
@@ -659,7 +717,7 @@ class FactualJournal:
     ) -> bool:
         if not screen_text:
             return False
-        _, party_lookup = _party_member_names(status)
+        _, _, party_lookup = _party_member_info(status)
         raw_party = status.get("party")
         party: list[Any] = raw_party if isinstance(raw_party, list) else []
 
@@ -681,8 +739,31 @@ class FactualJournal:
                 return None
             if candidate in party_lookup:
                 species, nickname = party_lookup[candidate]
-                return candidate, species, nickname
-            return candidate, candidate, candidate
+                return candidate, species, nickname or candidate
+            return candidate, "", candidate
+
+        def _make_entry(
+            mon_display: str,
+            species: str,
+            nickname: str,
+            move_raw: str,
+            *,
+            from_pending_item: bool = False,
+        ) -> dict[str, Any]:
+            key_mon = species or nickname
+            entry: dict[str, Any] = {
+                "key": f"tm_incompat:{key_mon}:{move_raw}",
+                "kind": "tm_incompat",
+                "nickname": nickname,
+                "move": move_raw,
+                "text": f"{mon_display} cannot learn {move_raw}",
+                "turn": turn,
+            }
+            if species:
+                entry["species"] = species
+            if from_pending_item:
+                entry["from_pending_item"] = True
+            return entry
 
         changed = False
         compat_match = _TM_NOT_COMPATIBLE_RE.search(screen_text)
@@ -700,17 +781,13 @@ class FactualJournal:
                         move_raw = self._pending_tm_item
                         from_pending_item = True
                 if move_raw:
-                    entry: dict[str, Any] = {
-                        "key": f"tm_incompat:{species}:{move_raw}",
-                        "kind": "tm_incompat",
-                        "species": species,
-                        "nickname": nickname,
-                        "move": move_raw,
-                        "text": f"{mon_display} cannot learn {move_raw}",
-                        "turn": turn,
-                    }
-                    if from_pending_item:
-                        entry["from_pending_item"] = True
+                    entry = _make_entry(
+                        mon_display,
+                        species,
+                        nickname,
+                        move_raw,
+                        from_pending_item=from_pending_item,
+                    )
                     if self._upsert(entry):
                         changed = True
 
@@ -729,21 +806,16 @@ class FactualJournal:
                         for item in self.entries
                         if not (
                             item.get("kind") == "tm_incompat"
-                            and item.get("species") == species
+                            and (
+                                (species and item.get("species") == species)
+                                or (not species and item.get("nickname") == nickname)
+                            )
                             and item.get("from_pending_item") is True
                         )
                     ]
                     if len(self.entries) != before_len:
                         changed = True
-                entry = {
-                    "key": f"tm_incompat:{species}:{move_raw}",
-                    "kind": "tm_incompat",
-                    "species": species,
-                    "nickname": nickname,
-                    "move": move_raw,
-                    "text": f"{mon_display} cannot learn {move_raw}",
-                    "turn": turn,
-                }
+                entry = _make_entry(mon_display, species, nickname, move_raw)
                 if self._upsert(entry):
                     changed = True
 
@@ -775,12 +847,17 @@ class FactualJournal:
                 or (_PC_NOTHING_HERE_RE.search(screen_text) and self._in_pc_session)
             )
         )
+        raw_scroll = menu.get("scroll_offset") if isinstance(menu, Mapping) else None
+        has_scroll = isinstance(raw_scroll, int) and not isinstance(raw_scroll, bool) and raw_scroll >= 0
+        offset: int = raw_scroll if isinstance(raw_scroll, int) and not isinstance(raw_scroll, bool) and raw_scroll >= 0 else 0
+
         empty_menu = bool(
             menu_kind == "pc"
+            and offset == 0
             and (not items or [item.upper() for item in items] == ["CANCEL"])
             and (
                 any(tok in upper_text for tok in ("WITHDRAW", "RELEASE", "BOX", "PKMN", "POK"))
-                or (isinstance(menu, Mapping) and menu.get("scroll_offset") is not None)
+                or has_scroll
             )
         )
         if empty_text or empty_menu:
@@ -789,6 +866,8 @@ class FactualJournal:
                 "kind": "pc_box",
                 "box_num": box_num,
                 "pokemon": [],
+                "slots": {},
+                "end_index": 0,
                 "text": f"PC Box {box_num} checked: empty (0 Pokemon)",
                 "turn": turn,
             }
@@ -797,35 +876,73 @@ class FactualJournal:
             return self._upsert(entry)
 
         if menu_kind == "pc" and items:
-            mon_labels: list[str] = []
-            for item in items:
-                if item.upper() in _PC_TOP_COMMANDS:
+            observed_slots: dict[int, str] = {}
+            observed_cancel_idx: int | None = None
+            for row_idx, item in enumerate(items):
+                abs_idx = offset + row_idx
+                upper_item = item.upper()
+                if upper_item == "CANCEL":
+                    observed_cancel_idx = abs_idx
+                    continue
+                if upper_item in _PC_TOP_COMMANDS:
                     continue
                 match = _PC_MON_ITEM_RE.match(item)
                 if match is not None:
-                    mon_labels.append(f"{match.group(1).strip()} {match.group(2).strip()}")
-            if mon_labels:
+                    observed_slots[abs_idx] = f"{match.group(1).strip()} {match.group(2).strip()}"
+
+            if observed_slots or (observed_cancel_idx is not None and offset > 0):
                 key = f"pc_box:{box_num}"
                 existing = next((e for e in self.entries if e.get("key") == key), None)
-                merged: list[str] = []
-                if existing is not None and isinstance(existing.get("pokemon"), list):
-                    for prev in existing["pokemon"]:
-                        if isinstance(prev, str) and prev and prev not in merged:
-                            merged.append(prev)
-                for label in mon_labels:
-                    if label not in merged:
-                        merged.append(label)
-                shown = ", ".join(merged[:6])
-                if len(merged) > 6:
-                    shown += ", ..."
+                merged_slots: dict[int, str] = {}
+                end_index: int | None = None
+                if existing is not None:
+                    prev_slots = existing.get("slots")
+                    if isinstance(prev_slots, Mapping):
+                        for sk, sv in prev_slots.items():
+                            if isinstance(sk, str) and sk.isdigit() and isinstance(sv, str) and sv:
+                                merged_slots[int(sk)] = sv
+                    prev_end = existing.get("end_index")
+                    if isinstance(prev_end, int) and not isinstance(prev_end, bool) and prev_end >= 0:
+                        end_index = prev_end
+
+                for abs_idx, label in observed_slots.items():
+                    merged_slots[abs_idx] = label
+
+                if observed_cancel_idx is not None:
+                    end_index = observed_cancel_idx
+                elif not has_scroll and observed_slots:
+                    end_index = max(observed_slots) + 1
+
+                if end_index is not None:
+                    merged_slots = {k: v for k, v in merged_slots.items() if k < end_index}
+
+                if not merged_slots:
+                    return False
+
+                ordered_indices = sorted(merged_slots)
+                ordered_mons = [merged_slots[i] for i in ordered_indices]
+                shown = _format_pc_mon_counts(ordered_mons)
+                complete = (
+                    end_index is not None
+                    and len(merged_slots) == end_index
+                    and all(i in merged_slots for i in range(end_index))
+                )
+                if complete and end_index is not None:
+                    text = f"PC Box {box_num} checked: {end_index} Pokemon ({shown})"
+                else:
+                    text = f"PC Box {box_num} checked (partial, seen {len(ordered_mons)}+): {shown}"
+
                 entry = {
                     "key": key,
                     "kind": "pc_box",
                     "box_num": box_num,
-                    "pokemon": merged,
-                    "text": f"PC Box {box_num} checked: {len(merged)} Pokemon ({shown})",
+                    "pokemon": ordered_mons,
+                    "slots": {str(i): merged_slots[i] for i in ordered_indices},
+                    "text": text,
                     "turn": turn,
                 }
+                if end_index is not None:
+                    entry["end_index"] = end_index
                 if party_count is not None:
                     entry["party_count"] = party_count
                 return self._upsert(entry)
