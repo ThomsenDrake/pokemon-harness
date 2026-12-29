@@ -18,6 +18,7 @@ from harness.llm import (
 
 MANIFEST_SCHEMA_VERSION = 1
 DEFAULT_HISTORY_TURNS = 10
+DEFAULT_EVAL_HISTORY_TURNS = 18
 DEFAULT_STEER_MAX_TURNS = 20
 DEFAULT_INGAME_SAVE_INTERVAL_SEC = 1800.0
 DEFAULT_LLM_TIMEOUT_S = 60.0
@@ -125,6 +126,9 @@ class HarnessConfig:
     memory_dir: str | None = None
     stop_after_badge: int | None = None
     history_turns: int = DEFAULT_HISTORY_TURNS
+    free_memory_turn: bool = False
+    factual_journal: bool = False
+    destructive_breaker_wipe: bool = True
 
     memory_path: str | None = None
     sav_path: str | None = None
@@ -212,6 +216,9 @@ class HarnessConfig:
             "memory_dir": None,
             "stop_after_badge": None,
             "history_turns": DEFAULT_HISTORY_TURNS,
+            "free_memory_turn": False,
+            "factual_journal": False,
+            "destructive_breaker_wipe": True,
             "budget_usd": DEFAULT_BUDGET_USD,
         }
         provider_override = overrides.get("provider")
@@ -247,7 +254,10 @@ class HarnessConfig:
             "durable_memory": False,
             "memory_dir": None,
             "stop_after_badge": None,
-            "history_turns": DEFAULT_HISTORY_TURNS,
+            "history_turns": DEFAULT_EVAL_HISTORY_TURNS,
+            "free_memory_turn": True,
+            "factual_journal": True,
+            "destructive_breaker_wipe": False,
             "budget_usd": DEFAULT_BUDGET_USD,
         }
         base.update(overrides)
@@ -375,7 +385,7 @@ class HarnessConfig:
             "stop_after_badge": _parse_stop_after_badge(source.get("POKEMON_STOP_AFTER_BADGE", "")),
             "history_turns": _parse_positive_int(
                 source.get("POKEMON_HISTORY_TURNS", ""),
-                DEFAULT_HISTORY_TURNS,
+                base.history_turns,
             ),
             "max_turns": _parse_optional_positive_int(source.get("POKEMON_MAX_TURNS", "")),
             "stall_turns": _parse_optional_positive_int(source.get("POKEMON_STALL_TURNS", "")),

@@ -51,6 +51,9 @@ def test_stream_preset_defaults_and_overrides() -> None:
     assert cfg.memory_dir is None
     assert cfg.stop_after_badge is None
     assert cfg.history_turns == 10
+    assert cfg.free_memory_turn is False
+    assert cfg.factual_journal is False
+    assert cfg.destructive_breaker_wipe is True
 
     mistral = HarnessConfig.stream_preset(provider="mistral", model="mistral-5-flash", history_turns=6)
     assert mistral.provider == "mistral"
@@ -73,7 +76,10 @@ def test_eval_preset_defaults_and_overrides() -> None:
     assert cfg.durable_memory is False
     assert cfg.memory_dir is None
     assert cfg.stop_after_badge is None
-    assert cfg.history_turns == 10
+    assert cfg.history_turns == 18
+    assert cfg.free_memory_turn is True
+    assert cfg.factual_journal is True
+    assert cfg.destructive_breaker_wipe is False
     assert cfg.budget_usd == 5.0
 
     custom = HarnessConfig.eval_preset(model="openai/gpt-5-nano", stop_after_badge=1, budget_usd=1.25)

@@ -608,7 +608,7 @@ class LoopDiagnostics:
             raw_x, raw_y = args.get("x"), args.get("y")
             if isinstance(raw_x, int) and isinstance(raw_y, int):
                 tx, ty = raw_x, raw_y
-        if name == "note":
+        if name in {"note", "update_memory"}:
             return "repeated overworld actions", None, None
         if result.get("moved") is True or result.get("arrived") is True:
             return "repeated overworld actions", tx, ty

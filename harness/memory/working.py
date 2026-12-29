@@ -1,15 +1,20 @@
-"""Working memory for stamped notes, legacy repair/archiving, and human steering."""
+"""Working memory for stamped notes, plan, factual journal, and human steering."""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from env.text_gen1 import FACING_DELTA, facing_name
 from harness.memory.diagnostics import CIRCUIT_BREAKER_PREFIX
 from harness.meta import FRLG_MILESTONES
 from harness.objectives import STEPS
 
 MAX_NOTES_CHARS = 1200
+MAX_ACTIVE_NOTES = 12
+MAX_PLAN_CHARS = 400
+MAX_JOURNAL_ENTRIES = 16
+MAX_MART_ITEMS_PER_MAP = 12
 DEFAULT_STEER_MAX_TURNS = 20
 HUMAN_NOTE_PREFIX = "[HUMAN]"
 OBJECTIVE_KEY_ORDER = tuple(STEPS)
@@ -215,6 +220,784 @@ def validate_note_index(
     return index, None
 
 
+def normalize_plan_text(text: str) -> str:
+    cleaned = normalize_note_text(text)
+    if len(cleaned) > MAX_PLAN_CHARS:
+        return cleaned[:MAX_PLAN_CHARS].rstrip()
+    return cleaned
+
+
+_TM_ITEM_RE = re.compile(r"\b((?:HM|TM)\s*0?\d{1,2})\b", re.IGNORECASE)
+_TM_CONTAINED_RE = re.compile(
+    r"(?i)(?:it\s+contained|teach)\s+(?:/\s*)?([A-Z][A-Z0-9 .'-]{1,15}?)(?:\s*[!?.]|\s+to\b|\s*/|$)"
+)
+_TM_NOT_COMPATIBLE_RE = re.compile(
+    r"(?:^|/|[^\w♀♂.'-])\s*"
+    r"([A-Z0-9♀♂.'-]{1,12}(?:\s+(?!is\b|not\b)[A-Z0-9♀♂.'-]{1,12})?)"
+    r"\s+is\s+not\s*(?:/\s*)?compatible\s+with"
+    r"(?:\s*(?:/\s*)?([A-Z0-9][A-Z0-9 .'-]{1,15}?))?"
+    r"(?:\s*[!?.]|\s*/|$)",
+    re.IGNORECASE,
+)
+_TM_CANT_LEARN_RE = re.compile(
+    r"(?:^|/|[^\w♀♂.'-])\s*"
+    r"([A-Z0-9♀♂.'-]{1,12}(?:\s+(?!is\b|can'?t\b|cannot\b|not\b)[A-Z0-9♀♂.'-]{1,12})?)"
+    r"\s+(?:can'?t|cannot|(?:is\s+)?not\s+able\s+to|is\s+unable\s+to)\s*(?:/\s*)?learn"
+    r"(?:\s*(?:/\s*)?([A-Z0-9][A-Z0-9 .'-]{1,15}?))?"
+    r"(?:\s*[!?.]|\s*/|$)",
+    re.IGNORECASE,
+)
+_PC_BOX_NUM_RE = re.compile(r"\bBOX\s*#?\s*(\d{1,2})\b", re.IGNORECASE)
+_PC_NO_POKEMON_RE = re.compile(r"(?i)\bno\s+pok[eé]mon\b")
+_PC_NOTHING_HERE_RE = re.compile(r"(?i)there'?s\s+nothing\s+here\b")
+_PC_MON_ITEM_RE = re.compile(
+    r"^([A-Z0-9♀♂.' -]{1,12}?)\s+((?::?L|LV)\s*\d+)$",
+    re.IGNORECASE,
+)
+_PC_TOP_COMMANDS = frozenset(
+    {
+        "WITHDRAW PKMN",
+        "DEPOSIT PKMN",
+        "RELEASE PKMN",
+        "CHANGE BOX",
+        "SEE YA!",
+        "LOG OFF",
+        "CANCEL",
+        "WITHDRAW",
+        "DEPOSIT",
+        "RELEASE",
+        "WITHDRAW ITEM",
+        "DEPOSIT ITEM",
+        "TOSS ITEM",
+    }
+)
+_MART_PRICE_RE = re.compile(r"^(.+?)\s+([¥₽]\s*[\d,]+)$")
+_FRONT_TILE_RE = re.compile(r"\((\d+)\s*,\s*(\d+)\)")
+_BLOCKED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)this\s+tree\s+can\s+be\s*(?:/\s*)?cut\b"), "tree requires CUT"),
+    (
+        re.compile(
+            r"(?i)(?:a\s+new\s+badge\s+(?:is\s*(?:/\s*)?)?required|needs?\s+a\s+new\s+badge|badge\s+is\s*(?:/\s*)?required)"
+        ),
+        "requires a new BADGE",
+    ),
+    (
+        re.compile(r"(?i)may\s+be\s*(?:/\s*)?able\s+to\s+move\s+this"),
+        "boulder requires STRENGTH",
+    ),
+    (
+        re.compile(
+            r"(?i)(?:\b(?:the\s+)?(?:gym'?s\s+)?doors?\s+(?:is|are)\s+locked\b|\bit'?s\s+locked\b|\bis\s+locked\b)"
+        ),
+        "door is locked",
+    ),
+)
+
+
+def _normalize_tm_code(raw: str) -> str:
+    return re.sub(r"\s+", "", raw.strip().upper())
+
+
+def _clean_move_or_item(raw: str | None) -> str:
+    if not raw:
+        return ""
+    cleaned = " ".join(raw.strip(" .!?,/").split()).upper()
+    if cleaned in {"IT", "A", "THE", "THIS", "THAT"}:
+        return ""
+    return cleaned
+
+
+def _party_member_names(status: Mapping[str, Any]) -> tuple[set[str], dict[str, tuple[str, str]]]:
+    names: set[str] = set()
+    lookup: dict[str, tuple[str, str]] = {}
+    party = status.get("party")
+    if not isinstance(party, list):
+        return names, lookup
+    for mon in party:
+        if not isinstance(mon, Mapping):
+            continue
+        species = str(mon.get("species") or "").strip().upper()
+        nickname = str(mon.get("nickname") or "").strip().upper()
+        pair = (species or nickname, nickname or species)
+        if species:
+            names.add(species)
+            lookup[species] = pair
+        if nickname:
+            names.add(nickname)
+            lookup[nickname] = pair
+    return names, lookup
+
+
+def _status_party_count(
+    status: Mapping[str, Any], pokemon: Mapping[str, Any] | None = None
+) -> int | None:
+    party = status.get("party")
+    if isinstance(party, list):
+        return len(party)
+    if pokemon is not None:
+        raw_pc = pokemon.get("party_count")
+        if isinstance(raw_pc, int) and not isinstance(raw_pc, bool) and raw_pc >= 0:
+            return raw_pc
+    raw = status.get("party_count")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return None
+
+
+def _status_box_num(status: Mapping[str, Any]) -> int | None:
+    for key in ("pc_box", "current_box", "box_num"):
+        raw = status.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+            return raw
+    return None
+
+
+def _tile_impassable_or_occupied(
+    status: Mapping[str, Any], tx: int, ty: int
+) -> tuple[bool, bool]:
+    """Return (collision_known, blocked_now) for tile (tx, ty)."""
+    collision = status.get("collision")
+    if not isinstance(collision, Mapping):
+        return False, False
+    width = collision.get("width")
+    height = collision.get("height")
+    if not (isinstance(width, int) and isinstance(height, int)):
+        return False, False
+    if not (0 <= tx < width and 0 <= ty < height):
+        return True, True
+    impassable = collision.get("impassable")
+    if isinstance(impassable, list):
+        for pair in impassable:
+            if (
+                isinstance(pair, (list, tuple))
+                and len(pair) >= 2
+                and pair[0] == tx
+                and pair[1] == ty
+            ):
+                return True, True
+    objects = status.get("objects")
+    if isinstance(objects, list):
+        for obj in objects:
+            if isinstance(obj, Mapping) and obj.get("x") == tx and obj.get("y") == ty:
+                return True, True
+    return True, False
+
+
+def _resolve_target_tile(
+    status: Mapping[str, Any], pokemon: Mapping[str, Any] | None
+) -> tuple[int | None, int | None]:
+    in_front = status.get("in_front")
+    if isinstance(in_front, str) and in_front:
+        match = _FRONT_TILE_RE.search(in_front)
+        if match is not None:
+            return int(match.group(1)), int(match.group(2))
+    px = pokemon.get("x") if isinstance(pokemon, Mapping) else status.get("x")
+    py = pokemon.get("y") if isinstance(pokemon, Mapping) else status.get("y")
+    if isinstance(px, int) and isinstance(py, int):
+        facing_raw = status.get("facing")
+        facing: str | None = (
+            facing_raw.upper()
+            if isinstance(facing_raw, str) and facing_raw.upper() in FACING_DELTA
+            else None
+        )
+        if facing is None and isinstance(pokemon, Mapping):
+            facing = facing_name(pokemon.get("facing"))
+        if facing in FACING_DELTA:
+            dx, dy = FACING_DELTA[facing]
+            return px + dx, py + dy
+        return px, py
+    return None, None
+
+
+class FactualJournal:
+    """Auto-recorded objective game facts with state-based invalidation."""
+
+    def __init__(self) -> None:
+        self.entries: list[dict[str, Any]] = []
+        self._active_box_num: int = 1
+        self._pending_tm_item: str = ""
+        self._pending_tm_move: str = ""
+        self._pending_incompat_mon: str = ""
+        self._last_party_selected: str = ""
+        self._in_pc_session: bool = False
+
+    def clear(self) -> None:
+        self.entries = []
+        self._active_box_num = 1
+        self._pending_tm_item = ""
+        self._pending_tm_move = ""
+        self._pending_incompat_mon = ""
+        self._last_party_selected = ""
+        self._in_pc_session = False
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            "entries": [dict(item) for item in self.entries],
+            "active_box_num": int(self._active_box_num),
+        }
+
+    def restore(self, raw: Any) -> None:
+        self.clear()
+        if not isinstance(raw, Mapping):
+            return
+        box_num = raw.get("active_box_num")
+        if isinstance(box_num, int) and not isinstance(box_num, bool) and box_num >= 1:
+            self._active_box_num = box_num
+        raw_entries = raw.get("entries")
+        if not isinstance(raw_entries, list):
+            return
+        seen_keys: set[str] = set()
+        for item in raw_entries:
+            if not isinstance(item, Mapping):
+                continue
+            key = item.get("key")
+            kind = item.get("kind")
+            text = item.get("text")
+            if not (
+                isinstance(key, str)
+                and key
+                and isinstance(kind, str)
+                and kind
+                and isinstance(text, str)
+                and text.strip()
+            ):
+                continue
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            cleaned: dict[str, Any] = {
+                "key": key,
+                "kind": kind,
+                "text": normalize_note_text(text),
+            }
+            turn = item.get("turn")
+            if isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0:
+                cleaned["turn"] = turn
+            for str_field in ("species", "nickname", "move", "map_name"):
+                val = item.get(str_field)
+                if isinstance(val, str) and val:
+                    cleaned[str_field] = val
+            for int_field in ("map_id", "tx", "ty", "badge_count", "box_num", "party_count"):
+                val = item.get(int_field)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    cleaned[int_field] = val
+            for bool_field in ("was_impassable", "from_pending_item"):
+                val = item.get(bool_field)
+                if isinstance(val, bool):
+                    cleaned[bool_field] = val
+            for list_field in ("items", "pokemon"):
+                val = item.get(list_field)
+                if isinstance(val, list):
+                    cleaned[list_field] = [str(x) for x in val if isinstance(x, str) and x]
+            self.entries.append(cleaned)
+        self._enforce_cap()
+
+    def _enforce_cap(self) -> None:
+        while len(self.entries) > MAX_JOURNAL_ENTRIES:
+            non_mart_idx = next(
+                (i for i, item in enumerate(self.entries) if item.get("kind") != "mart"),
+                None,
+            )
+            if non_mart_idx is not None:
+                self.entries.pop(non_mart_idx)
+            else:
+                self.entries.pop(0)
+
+    def _upsert(self, entry: dict[str, Any]) -> bool:
+        key = entry["key"]
+        for i, existing in enumerate(self.entries):
+            if existing.get("key") == key:
+                existing_cmp = {k: v for k, v in existing.items() if k != "turn"}
+                new_cmp = {k: v for k, v in entry.items() if k != "turn"}
+                if existing_cmp == new_cmp:
+                    return False
+                self.entries[i] = entry
+                return True
+        self.entries.append(entry)
+        self._enforce_cap()
+        return True
+
+    def _invalidate(
+        self, status: Mapping[str, Any], pokemon: Mapping[str, Any] | None
+    ) -> bool:
+        if status.get("game_started") is False:
+            return False
+        changed = False
+        has_party_field = isinstance(status.get("party"), list)
+        party_names, _ = _party_member_names(status)
+        party_count = _status_party_count(status, pokemon)
+        explicit_box = _status_box_num(status)
+        badges = status.get("badges")
+        badge_count = len(badges) if isinstance(badges, list) else None
+        map_id = status.get("map_id")
+        px = pokemon.get("x") if isinstance(pokemon, Mapping) else status.get("x")
+        py = pokemon.get("y") if isinstance(pokemon, Mapping) else status.get("y")
+
+        kept: list[dict[str, Any]] = []
+        for entry in self.entries:
+            kind = entry.get("kind")
+            if kind == "tm_incompat" and has_party_field:
+                species = str(entry.get("species") or "").upper()
+                nickname = str(entry.get("nickname") or "").upper()
+                if (species and species not in party_names) and (
+                    not nickname or nickname not in party_names
+                ):
+                    changed = True
+                    continue
+            elif kind == "pc_box":
+                recorded_pc = entry.get("party_count")
+                if (
+                    party_count is not None
+                    and isinstance(recorded_pc, int)
+                    and party_count != recorded_pc
+                ):
+                    changed = True
+                    continue
+                recorded_box = entry.get("box_num")
+                if (
+                    explicit_box is not None
+                    and isinstance(recorded_box, int)
+                    and explicit_box != recorded_box
+                ):
+                    changed = True
+                    continue
+            elif kind == "blocked":
+                recorded_badges = entry.get("badge_count")
+                if (
+                    badge_count is not None
+                    and isinstance(recorded_badges, int)
+                    and badge_count != recorded_badges
+                ):
+                    changed = True
+                    continue
+                entry_map = entry.get("map_id")
+                etx = entry.get("tx")
+                ety = entry.get("ty")
+                if (
+                    isinstance(map_id, int)
+                    and entry_map == map_id
+                    and isinstance(etx, int)
+                    and isinstance(ety, int)
+                ):
+                    if px == etx and py == ety:
+                        changed = True
+                        continue
+                    if entry.get("was_impassable"):
+                        known, blocked_now = _tile_impassable_or_occupied(status, etx, ety)
+                        if known and not blocked_now:
+                            changed = True
+                            continue
+            kept.append(entry)
+        if changed:
+            self.entries = kept
+        return changed
+
+    def _update_transient_context(
+        self,
+        status: Mapping[str, Any],
+        screen_text: str,
+        menu: Mapping[str, Any] | None,
+    ) -> int | None:
+        control = str(status.get("control") or "").upper()
+        in_front = str(status.get("in_front") or "").lower()
+        menu_kind = str(menu.get("kind") or "").lower() if isinstance(menu, Mapping) else ""
+        selected = str(menu.get("selected") or "").strip() if isinstance(menu, Mapping) else ""
+
+        if menu_kind == "bag" and selected:
+            tm_match = _TM_ITEM_RE.search(selected)
+            if tm_match is not None:
+                self._pending_tm_item = _normalize_tm_code(tm_match.group(1))
+        elif menu_kind == "party" and selected:
+            self._last_party_selected = selected.split()[0].strip().upper()
+        elif control == "OVERWORLD" and not screen_text and not menu_kind:
+            self._pending_tm_item = ""
+            self._pending_tm_move = ""
+            self._pending_incompat_mon = ""
+            self._last_party_selected = ""
+
+        if screen_text:
+            tm_in_text = _TM_ITEM_RE.search(screen_text)
+            if tm_in_text is not None:
+                self._pending_tm_item = _normalize_tm_code(tm_in_text.group(1))
+            contained = _TM_CONTAINED_RE.search(screen_text)
+            if contained is not None:
+                move_name = _clean_move_or_item(contained.group(1))
+                if move_name:
+                    self._pending_tm_move = move_name
+
+        explicit_box = _status_box_num(status)
+        if explicit_box is None and menu_kind == "pc" and selected:
+            box_sel = _PC_BOX_NUM_RE.search(selected)
+            if box_sel is not None:
+                explicit_box = int(box_sel.group(1))
+        if explicit_box is None and screen_text:
+            box_txt = _PC_BOX_NUM_RE.search(screen_text)
+            if box_txt is not None:
+                explicit_box = int(box_txt.group(1))
+        if explicit_box is not None and explicit_box >= 1:
+            self._active_box_num = explicit_box
+
+        upper_text = screen_text.upper()
+        pc_now = (
+            menu_kind == "pc"
+            or "pc" in in_front
+            or "computer" in in_front
+            or any(token in upper_text for token in ("PC", "BOX", "WITHDRAW", "DEPOSIT", "RELEASE"))
+        )
+        if pc_now:
+            self._in_pc_session = True
+        elif control == "OVERWORLD" and not menu_kind and not screen_text:
+            self._in_pc_session = False
+
+        return explicit_box
+
+    def _record_tm_incompat(
+        self,
+        status: Mapping[str, Any],
+        screen_text: str,
+        turn: int,
+    ) -> bool:
+        if not screen_text:
+            return False
+        _, party_lookup = _party_member_names(status)
+        raw_party = status.get("party")
+        party: list[Any] = raw_party if isinstance(raw_party, list) else []
+
+        def _resolve_mon(raw_mon: str) -> tuple[str, str, str] | None:
+            candidate = " ".join(raw_mon.strip().split()).upper()
+            if not candidate:
+                return None
+            if candidate == "IT":
+                if self._pending_incompat_mon:
+                    candidate = self._pending_incompat_mon
+                elif self._last_party_selected:
+                    candidate = self._last_party_selected
+                elif len(party) == 1 and isinstance(party[0], Mapping):
+                    sole = str(party[0].get("nickname") or party[0].get("species") or "").strip().upper()
+                    candidate = sole
+                else:
+                    return None
+            if not candidate or candidate == "IT":
+                return None
+            if candidate in party_lookup:
+                species, nickname = party_lookup[candidate]
+                return candidate, species, nickname
+            return candidate, candidate, candidate
+
+        changed = False
+        compat_match = _TM_NOT_COMPATIBLE_RE.search(screen_text)
+        if compat_match is not None:
+            resolved = _resolve_mon(compat_match.group(1))
+            if resolved is not None:
+                mon_display, species, nickname = resolved
+                self._pending_incompat_mon = mon_display
+                move_raw = _clean_move_or_item(compat_match.group(2))
+                from_pending_item = False
+                if not move_raw:
+                    if self._pending_tm_move:
+                        move_raw = self._pending_tm_move
+                    elif self._pending_tm_item:
+                        move_raw = self._pending_tm_item
+                        from_pending_item = True
+                if move_raw:
+                    entry: dict[str, Any] = {
+                        "key": f"tm_incompat:{species}:{move_raw}",
+                        "kind": "tm_incompat",
+                        "species": species,
+                        "nickname": nickname,
+                        "move": move_raw,
+                        "text": f"{mon_display} cannot learn {move_raw}",
+                        "turn": turn,
+                    }
+                    if from_pending_item:
+                        entry["from_pending_item"] = True
+                    if self._upsert(entry):
+                        changed = True
+
+        cant_match = _TM_CANT_LEARN_RE.search(screen_text)
+        if cant_match is not None:
+            resolved = _resolve_mon(cant_match.group(1))
+            move_raw = _clean_move_or_item(cant_match.group(2))
+            if not move_raw:
+                move_raw = self._pending_tm_move or self._pending_tm_item
+            if resolved is not None and move_raw:
+                mon_display, species, nickname = resolved
+                if not _TM_ITEM_RE.fullmatch(move_raw):
+                    before_len = len(self.entries)
+                    self.entries = [
+                        item
+                        for item in self.entries
+                        if not (
+                            item.get("kind") == "tm_incompat"
+                            and item.get("species") == species
+                            and item.get("from_pending_item") is True
+                        )
+                    ]
+                    if len(self.entries) != before_len:
+                        changed = True
+                entry = {
+                    "key": f"tm_incompat:{species}:{move_raw}",
+                    "kind": "tm_incompat",
+                    "species": species,
+                    "nickname": nickname,
+                    "move": move_raw,
+                    "text": f"{mon_display} cannot learn {move_raw}",
+                    "turn": turn,
+                }
+                if self._upsert(entry):
+                    changed = True
+
+        return changed
+
+    def _record_pc_box(
+        self,
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any] | None,
+        screen_text: str,
+        menu: Mapping[str, Any] | None,
+        turn: int,
+    ) -> bool:
+        menu_kind = str(menu.get("kind") or "").lower() if isinstance(menu, Mapping) else ""
+        raw_items = menu.get("items") if isinstance(menu, Mapping) else None
+        items = (
+            [str(item).strip() for item in raw_items if isinstance(item, str) and item.strip()]
+            if isinstance(raw_items, list)
+            else []
+        )
+        box_num = self._active_box_num
+        party_count = _status_party_count(status, pokemon)
+        upper_text = screen_text.upper()
+
+        empty_text = bool(
+            screen_text
+            and (
+                _PC_NO_POKEMON_RE.search(screen_text)
+                or (_PC_NOTHING_HERE_RE.search(screen_text) and self._in_pc_session)
+            )
+        )
+        empty_menu = bool(
+            menu_kind == "pc"
+            and (not items or [item.upper() for item in items] == ["CANCEL"])
+            and (
+                any(tok in upper_text for tok in ("WITHDRAW", "RELEASE", "BOX", "PKMN", "POK"))
+                or (isinstance(menu, Mapping) and menu.get("scroll_offset") is not None)
+            )
+        )
+        if empty_text or empty_menu:
+            entry: dict[str, Any] = {
+                "key": f"pc_box:{box_num}",
+                "kind": "pc_box",
+                "box_num": box_num,
+                "pokemon": [],
+                "text": f"PC Box {box_num} checked: empty (0 Pokemon)",
+                "turn": turn,
+            }
+            if party_count is not None:
+                entry["party_count"] = party_count
+            return self._upsert(entry)
+
+        if menu_kind == "pc" and items:
+            mon_labels: list[str] = []
+            for item in items:
+                if item.upper() in _PC_TOP_COMMANDS:
+                    continue
+                match = _PC_MON_ITEM_RE.match(item)
+                if match is not None:
+                    mon_labels.append(f"{match.group(1).strip()} {match.group(2).strip()}")
+            if mon_labels:
+                key = f"pc_box:{box_num}"
+                existing = next((e for e in self.entries if e.get("key") == key), None)
+                merged: list[str] = []
+                if existing is not None and isinstance(existing.get("pokemon"), list):
+                    for prev in existing["pokemon"]:
+                        if isinstance(prev, str) and prev and prev not in merged:
+                            merged.append(prev)
+                for label in mon_labels:
+                    if label not in merged:
+                        merged.append(label)
+                shown = ", ".join(merged[:6])
+                if len(merged) > 6:
+                    shown += ", ..."
+                entry = {
+                    "key": key,
+                    "kind": "pc_box",
+                    "box_num": box_num,
+                    "pokemon": merged,
+                    "text": f"PC Box {box_num} checked: {len(merged)} Pokemon ({shown})",
+                    "turn": turn,
+                }
+                if party_count is not None:
+                    entry["party_count"] = party_count
+                return self._upsert(entry)
+
+        return False
+
+    def _record_mart_stock(
+        self,
+        status: Mapping[str, Any],
+        menu: Mapping[str, Any] | None,
+        turn: int,
+    ) -> bool:
+        if not isinstance(menu, Mapping) or str(menu.get("kind") or "").lower() != "mart":
+            return False
+        raw_items = menu.get("items")
+        if not isinstance(raw_items, list):
+            return False
+        priced: list[tuple[str, str]] = []
+        for raw in raw_items:
+            if not isinstance(raw, str):
+                continue
+            item = raw.strip()
+            if not item or item.startswith("×"):
+                continue
+            match = _MART_PRICE_RE.match(item)
+            if match is None:
+                continue
+            name = " ".join(match.group(1).split())
+            price = re.sub(r"\s+", "", match.group(2))
+            if not name or name.upper() in {"BUY", "SELL", "QUIT", "CANCEL"}:
+                continue
+            priced.append((name.upper(), f"{name} {price}"))
+        if not priced:
+            return False
+        map_id = status.get("map_id")
+        map_name = str(
+            status.get("map_name")
+            or (f"map {map_id}" if isinstance(map_id, int) else "Unknown")
+        )
+        key = f"mart:{map_id}" if isinstance(map_id, int) else f"mart:{map_name}"
+        existing = next((e for e in self.entries if e.get("key") == key), None)
+        merged: list[str] = []
+        seen_names: set[str] = set()
+        if existing is not None and isinstance(existing.get("items"), list):
+            for prev in existing["items"]:
+                if not isinstance(prev, str):
+                    continue
+                prev_match = _MART_PRICE_RE.match(prev)
+                norm = prev_match.group(1).strip().upper() if prev_match else prev.upper()
+                if norm not in seen_names:
+                    seen_names.add(norm)
+                    merged.append(prev)
+        for norm, formatted in priced:
+            if norm in seen_names:
+                continue
+            if len(merged) >= MAX_MART_ITEMS_PER_MAP:
+                break
+            seen_names.add(norm)
+            merged.append(formatted)
+        label = map_name if "mart" in map_name.lower() else f"{map_name} Mart"
+        entry: dict[str, Any] = {
+            "key": key,
+            "kind": "mart",
+            "map_name": map_name,
+            "items": merged,
+            "text": f"{label}: {', '.join(merged)}",
+            "turn": turn,
+        }
+        if isinstance(map_id, int):
+            entry["map_id"] = map_id
+        return self._upsert(entry)
+
+    def _record_blocked(
+        self,
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any] | None,
+        screen_text: str,
+        turn: int,
+    ) -> bool:
+        if not screen_text:
+            return False
+        reason = ""
+        for pattern, label in _BLOCKED_PATTERNS:
+            if pattern.search(screen_text):
+                reason = label
+                break
+        if not reason:
+            return False
+        map_id = status.get("map_id")
+        map_name = str(
+            status.get("map_name")
+            or (f"map {map_id}" if isinstance(map_id, int) else "Unknown")
+        )
+        tx, ty = _resolve_target_tile(status, pokemon)
+        badges = status.get("badges")
+        badge_count = len(badges) if isinstance(badges, list) else None
+        if isinstance(tx, int) and isinstance(ty, int):
+            key = f"blocked:{map_id}:{tx},{ty}"
+            text = f"{map_name} ({tx},{ty}): {reason}"
+            _, was_impassable = _tile_impassable_or_occupied(status, tx, ty)
+        else:
+            key = f"blocked:{map_id}:{reason}"
+            text = f"{map_name}: {reason}"
+            was_impassable = False
+        entry: dict[str, Any] = {
+            "key": key,
+            "kind": "blocked",
+            "map_name": map_name,
+            "text": text,
+            "was_impassable": was_impassable,
+            "turn": turn,
+        }
+        if isinstance(map_id, int):
+            entry["map_id"] = map_id
+        if isinstance(tx, int) and isinstance(ty, int):
+            entry["tx"] = tx
+            entry["ty"] = ty
+        if badge_count is not None:
+            entry["badge_count"] = badge_count
+        return self._upsert(entry)
+
+    def observe(
+        self,
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any] | None = None,
+        *,
+        turn: int = 0,
+    ) -> bool:
+        if not isinstance(status, Mapping):
+            return False
+        raw_text = status.get("screen_text")
+        screen_text = raw_text.strip() if isinstance(raw_text, str) else ""
+        raw_menu = status.get("menu")
+        menu: Mapping[str, Any] | None = raw_menu if isinstance(raw_menu, Mapping) else None
+
+        explicit_box = self._update_transient_context(status, screen_text, menu)
+        changed = self._invalidate(status, pokemon)
+        if explicit_box is not None:
+            before_box = len(self.entries)
+            self.entries = [
+                item
+                for item in self.entries
+                if not (
+                    item.get("kind") == "pc_box"
+                    and isinstance(item.get("box_num"), int)
+                    and item.get("box_num") != explicit_box
+                )
+            ]
+            if len(self.entries) != before_box:
+                changed = True
+
+        if self._record_tm_incompat(status, screen_text, turn):
+            changed = True
+        if self._record_pc_box(status, pokemon, screen_text, menu, turn):
+            changed = True
+        if self._record_mart_stock(status, menu, turn):
+            changed = True
+        if self._record_blocked(status, pokemon, screen_text, turn):
+            changed = True
+        return changed
+
+    def format_facts(self) -> str:
+        if not self.entries:
+            return ""
+        lines = ["KNOWN FACTS:"]
+        for entry in self.entries:
+            text = str(entry.get("text") or "").strip()
+            if text:
+                lines.append(f"- {text}")
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+
 @dataclass
 class WorkingMemoryEnv:
     current_objective_key: Callable[[dict[str, Any] | None], str] = lambda _status=None: "goal"
@@ -222,6 +1005,7 @@ class WorkingMemoryEnv:
     milestone_definitions: Callable[[], Any] = lambda: None
     steer_max_turns: Callable[[], int] = lambda: DEFAULT_STEER_MAX_TURNS
     allow_human_steer: Callable[[], bool] = lambda: True
+    factual_journal: Callable[[], bool] = lambda: False
     emit_safe: Callable[[str, dict[str, Any]], None] = lambda _kind, _payload: None
     on_dirty: Callable[[], None] = lambda: None
     steer_age: Callable[[dict[str, Any]], int] | None = None
@@ -230,30 +1014,36 @@ class WorkingMemoryEnv:
 class WorkingMemory:
     def __init__(self, env: WorkingMemoryEnv | None = None) -> None:
         self._env = env if env is not None else WorkingMemoryEnv()
+        self.plan: str = ""
         self.notes: str = ""
         self.note_records: list[dict[str, Any]] = []
         self.notes_objective_key: str = ""
         self.last_completed_objective: str = ""
         self.steer_hint: dict[str, Any] | None = None
         self.memory_turn: int = 0
+        self.factual_journal: FactualJournal = FactualJournal()
 
     def clear(self) -> None:
+        self.plan = ""
         self.notes = ""
         self.note_records = []
         self.notes_objective_key = ""
         self.last_completed_objective = ""
         self.steer_hint = None
         self.memory_turn = 0
+        self.factual_journal.clear()
 
     def serialize(self) -> dict[str, Any]:
         self.sync_records_from_notes()
         return {
+            "plan": self.plan,
             "notes": self.notes,
             "note_records": [dict(item) for item in self.note_records],
             "notes_objective_key": self.notes_objective_key,
             "last_completed_objective": self.last_completed_objective,
             "steer_hint": dict(self.steer_hint) if self.steer_hint else None,
             "memory_turn": int(self.memory_turn or 0),
+            "factual_journal": self.factual_journal.serialize(),
         }
 
     def restore(
@@ -262,6 +1052,8 @@ class WorkingMemory:
         *,
         on_before_commit: Callable[[], None] | None = None,
     ) -> None:
+        raw_plan = data.get("plan")
+        self.plan = normalize_plan_text(raw_plan) if isinstance(raw_plan, str) else ""
         self.notes = str(data.get("notes") or "")
         self.note_records = parse_note_records(data.get("note_records"), self.notes)
         if on_before_commit is not None:
@@ -280,6 +1072,7 @@ class WorkingMemory:
         self.memory_turn = (
             memory_turn if isinstance(memory_turn, int) and memory_turn >= 0 else 0
         )
+        self.factual_journal.restore(data.get("factual_journal"))
 
     def record_texts(self) -> list[str]:
         return [str(item.get("text") or "") for item in self.note_records]
@@ -355,6 +1148,37 @@ class WorkingMemory:
 
     def note_entries(self) -> list[str]:
         return [str(item.get("text") or "") for item in self.active_note_records()]
+
+    def format_plan(self) -> str:
+        return f"PLAN: {self.plan}" if self.plan else ""
+
+    def format_factual_journal(self) -> str:
+        if not self._env.factual_journal():
+            return ""
+        return self.factual_journal.format_facts()
+
+    def observe_state(
+        self,
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if not self._env.factual_journal():
+            return False
+        changed = self.factual_journal.observe(
+            status,
+            pokemon,
+            turn=int(self.memory_turn or 0),
+        )
+        if changed:
+            self._env.on_dirty()
+        return changed
+
+    def record_turn_facts(
+        self,
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any] | None = None,
+    ) -> bool:
+        return self.observe_state(status, pokemon)
 
     def format_notes(self) -> str:
         active = self.active_note_records()
@@ -726,3 +1550,106 @@ class WorkingMemory:
         self.commit_note_records()
         self._env.on_dirty()
         return {"deleted": index}
+
+    def enforce_active_note_count(self, max_active: int = MAX_ACTIVE_NOTES) -> None:
+        active = [item for item in self.note_records if not record_is_archived(item)]
+        if len(active) <= max_active:
+            return
+        self.replace_active_records(active[-max_active:])
+
+    def tool_update_memory(
+        self,
+        *,
+        plan: Any = None,
+        note_op: Any = None,
+        note_index: Any = None,
+        note_text: Any = None,
+    ) -> dict[str, Any]:
+        if plan is not None and not isinstance(plan, str):
+            return {"error": "plan must be a string"}
+        if note_text is not None and not isinstance(note_text, str):
+            return {"error": "note_text must be a string"}
+        if note_op is not None and not isinstance(note_op, str):
+            return {"error": "note_op must be a string"}
+
+        resolved_op: str | None = None
+        if isinstance(note_op, str) and note_op.strip():
+            resolved_op = note_op.strip().lower()
+            if resolved_op == "append":
+                resolved_op = "add"
+        elif note_text is not None:
+            resolved_op = "add"
+
+        if plan is None and resolved_op is None:
+            return {"error": "update_memory requires plan or note_op"}
+
+        self.sync_records_from_notes()
+        note_result: dict[str, Any] | None = None
+        if resolved_op is not None:
+            cleaned_text = normalize_note_text(note_text or "")
+            if resolved_op == "add":
+                if not cleaned_text:
+                    return {"error": "note_text is required for add"}
+            elif resolved_op in {"replace", "delete"}:
+                active = self.active_note_records()
+                index, err = validate_note_index(note_index, len(active))
+                if err is not None or index is None:
+                    return err or {"error": "note index is required"}
+                if resolved_op == "replace" and not cleaned_text:
+                    return {"error": "replace requires note_text"}
+                if resolved_op == "replace":
+                    target = active[index - 1]
+                    record_at = next(
+                        i for i, item in enumerate(self.note_records) if item is target
+                    )
+                    updated = [dict(item) for item in self.note_records]
+                    updated[record_at] = self.new_note_record(cleaned_text)
+                    active_joined = "\n".join(
+                        item["text"] for item in updated if not record_is_archived(item)
+                    ).strip()
+                    if len(active_joined) > MAX_NOTES_CHARS:
+                        return {
+                            "error": (
+                                f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
+                            )
+                        }
+            else:
+                return {"error": f"unknown note_op: {resolved_op}"}
+
+        if plan is not None:
+            self.plan = normalize_plan_text(plan)
+
+        if resolved_op == "add":
+            cleaned_text = normalize_note_text(note_text or "")
+            self.note_records.append(self.new_note_record(cleaned_text))
+            self.enforce_active_note_count(MAX_ACTIVE_NOTES)
+            self.enforce_active_note_cap()
+            self.commit_note_records()
+            note_result = {"saved": True}
+        elif resolved_op in {"replace", "delete"}:
+            active = self.active_note_records()
+            index, _ = validate_note_index(note_index, len(active))
+            assert index is not None
+            target = active[index - 1]
+            record_at = next(
+                i for i, item in enumerate(self.note_records) if item is target
+            )
+            if resolved_op == "replace":
+                cleaned_text = normalize_note_text(note_text or "")
+                self.note_records[record_at] = self.new_note_record(cleaned_text)
+                self.commit_note_records()
+                note_result = {"replaced": index}
+            else:
+                del self.note_records[record_at]
+                self.commit_note_records()
+                note_result = {"deleted": index}
+
+        self._env.on_dirty()
+        result: dict[str, Any] = {
+            "updated": True,
+            "plan": self.plan,
+            "active_notes": len(self.active_note_records()),
+        }
+        if note_result is not None:
+            result["note"] = note_result
+        return result

@@ -124,6 +124,7 @@ from harness.actions.raw import (
 from harness.actions.registry import (
     EVAL_SYSTEM_PROMPT,
     EVAL_TOOLS,
+    MEMORY_TOOL_NAMES,
     SYSTEM_PROMPT,
     TOOLS,
     TRUNCATION_RETRY_PROMPT,
@@ -174,6 +175,7 @@ __all__ = [
     "MAX_UNEXPLORED_EDGES",
     "MAX_WAIT_FRAMES",
     "MAX_WARP_SETTLE_POLLS",
+    "MEMORY_TOOL_NAMES",
     "MOVE_SETTLE_FRAMES",
     "NavigationController",
     "NavigationEnv",
