@@ -2685,9 +2685,15 @@ class PokemonRunner(PokemonAgent):
                 ],
             })
             for tc in tool_calls:
-                args = parse_tool_arguments(tc.function.arguments)
-                result = self._execute_tool(tc.function.name, args)
-                actions.append({"tool": tc.function.name, "args": args, "result": result})
+                args, args_error = parse_tool_arguments(tc.function.arguments)
+                if args is None:
+                    result: dict[str, Any] = {
+                        "error": args_error or "invalid tool arguments: expected JSON object"
+                    }
+                    actions.append({"tool": tc.function.name, "args": {}, "result": result})
+                else:
+                    result = self._execute_tool(tc.function.name, args)
+                    actions.append({"tool": tc.function.name, "args": args, "result": result})
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
             # One tool round per turn is the contract; stop after executing them.
             break

@@ -303,16 +303,23 @@ def tool_schemas_for_config(config: HarnessConfig | None = None) -> list[dict[st
     return [dict(schema) for schema in TOOLS]
 
 
-def parse_tool_arguments(raw: Any) -> dict[str, Any]:
+def parse_tool_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if raw is None:
+        return {}, None
     if isinstance(raw, dict):
-        return dict(raw)
-    if not isinstance(raw, str) or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        return dict(raw), None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}, None
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            return None, f"invalid tool arguments: malformed JSON ({exc.msg})"
+        if not isinstance(parsed, dict):
+            return None, "invalid tool arguments: expected JSON object"
+        return parsed, None
+    return None, "invalid tool arguments: expected JSON object"
 
 
 @dataclass(frozen=True)
@@ -362,28 +369,29 @@ class ToolRegistry:
     def parse_text_call(self, content: str | None) -> tuple[str, dict[str, Any]] | None:
         return parse_text_tool_call(content)
 
-    def dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        safe_args = args if isinstance(args, dict) else {}
+    def dispatch_tool(self, name: str, args: Any) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {"error": "invalid tool arguments: expected JSON object"}
         if name == "move":
             return self._env.tool_move(
-                safe_args.get("direction", "UP"),
-                safe_args.get("steps", 1),
+                args.get("direction", "UP"),
+                args.get("steps", 1),
             )
         if name == "goto":
             return self._env.tool_goto(
-                int(safe_args.get("x", 0)),
-                int(safe_args.get("y", 0)),
+                int(args.get("x", 0)),
+                int(args.get("y", 0)),
             )
         if name == "press":
-            return self._env.tool_press(list(safe_args.get("buttons") or ["A"]))
+            return self._env.tool_press(list(args.get("buttons") or ["A"]))
         if name == "battle_move":
-            return self._env.tool_battle_move(safe_args.get("slot", 1))
+            return self._env.tool_battle_move(args.get("slot", 1))
         if name == "take_starter":
             return self._env.tool_take_starter()
         if name == "run_away":
             return self._env.tool_run_away()
         if name == "note":
-            return self._env.tool_note(safe_args)
+            return self._env.tool_note(args)
         return {"error": f"unknown tool: {name}"}
 
     def execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:

@@ -267,11 +267,19 @@ def test_registry_schemas_filtering_and_text_call_identity() -> None:
     assert tool_schemas_for_config(HarnessConfig.stream_preset()) == TOOLS
     assert tool_schemas_for_config(HarnessConfig.eval_preset()) == TOOLS
 
-    assert parse_tool_arguments('{"x": 4, "y": 5}') == {"x": 4, "y": 5}
-    assert parse_tool_arguments({"slot": 2}) == {"slot": 2}
-    assert parse_tool_arguments("not json") == {}
-    assert parse_tool_arguments("[1, 2]") == {}
-    assert parse_tool_arguments(None) == {}
+    assert parse_tool_arguments('{"x": 4, "y": 5}') == ({"x": 4, "y": 5}, None)
+    assert parse_tool_arguments({"slot": 2}) == ({"slot": 2}, None)
+    assert parse_tool_arguments(None) == ({}, None)
+    assert parse_tool_arguments("") == ({}, None)
+    assert parse_tool_arguments("   ") == ({}, None)
+    assert parse_tool_arguments("{}") == ({}, None)
+
+    bad_json, bad_json_err = parse_tool_arguments("not json")
+    assert bad_json is None and bad_json_err is not None and "malformed JSON" in bad_json_err
+    for non_obj in ('["B"]', "123", '"foo"', "null", [1, 2], 123):
+        parsed_val, err_msg = parse_tool_arguments(non_obj)
+        assert parsed_val is None
+        assert err_msg == "invalid tool arguments: expected JSON object"
 
     assert parse_text_tool_call('I will walk now: goto(7, 1)') == ("goto", {"x": 7, "y": 1})
     assert parse_text_tool_call('note(op="replace", index=2, text="keep (this)")') == (
@@ -317,6 +325,12 @@ def test_tool_registry_dispatch_and_execute_lifecycle() -> None:
     assert registry.execute_tool("run_away", {}) == {"fled": True}
     assert registry.execute_tool("note", {"text": "remember"}) == {"saved": True}
     assert registry.execute_tool("unknown_tool", {}) == {"error": "unknown tool: unknown_tool"}
+    assert registry.dispatch_tool("press", ["B"]) == {
+        "error": "invalid tool arguments: expected JSON object"
+    }
+    assert registry.dispatch_tool("move", 123) == {
+        "error": "invalid tool arguments: expected JSON object"
+    }
 
     assert calls == [
         ("move", ("RIGHT", 2)),
@@ -459,6 +473,74 @@ def test_pokemon_runner_turn_truncation_retry_and_text_recovery() -> None:
     actions_payload = next(p for t, p in emitted if t == "actions")
     assert actions_payload["tool_calls"][0]["tool"] == "press"
     assert actions_payload["tool_calls"][0]["via"] == "text"
+
+
+def test_pokemon_runner_rejects_non_object_tool_arguments_without_emulator_input() -> None:
+    with patch("harness.runtime.loop.LLMClient") as mock_llm_cls, patch(
+        "harness.runtime.loop.provider_from_env"
+    ):
+        runner = PokemonRunner(config=HarnessConfig.eval_preset())
+
+    bad_tool_calls = [
+        SimpleNamespace(
+            id="call_non_obj",
+            function=SimpleNamespace(name="press", arguments='["B"]'),
+        ),
+        SimpleNamespace(
+            id="call_bad_json",
+            function=SimpleNamespace(name="move", arguments='{"direction":'),
+        ),
+    ]
+    resp = LLMResponse(
+        content="",
+        reasoning=None,
+        model="test-model",
+        provider="test",
+        usage={"prompt_tokens": 10, "completion_tokens": 10},
+        latency_ms=4.0,
+        cost_usd=0.001,
+        attempts=1,
+        finish_reason="tool_calls",
+        raw_response=SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=bad_tool_calls))]
+        ),
+    )
+    mock_llm_cls.return_value.chat.return_value = resp
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    state = {
+        "pokemon": {"x": 3, "y": 6, "facing": 0x00, "party_count": 0},
+        "status": {
+            "map_id": 38,
+            "map_name": "Red's House 2F",
+            "party": [],
+            "badges": [],
+            "money": 0,
+            "control": "OVERWORLD",
+        },
+    }
+    with (
+        patch.object(runner, "state", return_value=state),
+        patch.object(runner, "screenshot_bytes", return_value=b"png"),
+        patch.object(runner, "sequence"),
+        patch.object(runner, "press") as mock_press,
+        patch.object(runner, "_execute_tool") as mock_exec,
+        patch.object(runner, "take_steering", return_value=[]),
+        patch.object(runner, "emit", side_effect=lambda t, p: emitted.append((t, p))),
+        patch.object(runner, "_write_overlay_status"),
+    ):
+        counted = runner._play_one_turn()
+
+    assert counted is True
+    mock_press.assert_not_called()
+    mock_exec.assert_not_called()
+    actions_payload = next(p for t, p in emitted if t == "actions")
+    recorded = actions_payload["tool_calls"]
+    assert len(recorded) == 2
+    assert recorded[0]["tool"] == "press"
+    assert recorded[0]["result"] == {"error": "invalid tool arguments: expected JSON object"}
+    assert recorded[1]["tool"] == "move"
+    assert "malformed JSON" in recorded[1]["result"]["error"]
 
 
 def test_extracted_modules_never_import_gym_agent() -> None:
