@@ -123,6 +123,52 @@ from harness.durable_memory import (
     play_time_minutes,
     rom_stem,
 )
+from harness.memory.diagnostics import (
+    CIRCUIT_BREAKER_IDLE_TURNS,
+    CIRCUIT_BREAKER_NEIGHBORHOOD,
+    CIRCUIT_BREAKER_PREFIX,
+    LEGACY_BREAKER_AT as _LEGACY_BREAKER_AT,
+    MAX_RECENT_ACTIONS,
+    ROUTE_LOOP_CYCLE_MAX,
+    ROUTE_LOOP_CYCLE_MIN,
+    ROUTE_LOOP_CYCLE_REPEATS,
+    ROUTE_LOOP_HISTORY,
+    ROUTE_LOOP_IDLE_TURNS,
+    ROUTE_LOOP_PINGPONG_TRIPS,
+    ROUTE_LOOP_PREFIX,
+    ROUTE_LOOP_WINDOW,
+    DiagnosticsEnv,
+    LoopDiagnostics,
+    breaker_in_neighborhood,
+    breaker_map_matches,
+    parse_circuit_breaker,
+    parse_legacy_breaker_line,
+    parse_map_transitions,
+    parse_route_loop_note,
+    turn_span,
+)
+from harness.memory.working import (
+    DEFAULT_STEER_MAX_TURNS,
+    HUMAN_NOTE_PREFIX,
+    MAX_NOTES_CHARS,
+    OBJECTIVE_GENERIC_WORDS as _OBJECTIVE_GENERIC_WORDS,
+    OBJECTIVE_KEY_ORDER as _OBJECTIVE_KEY_ORDER,
+    OBJECTIVE_STOPWORDS as _OBJECTIVE_STOPWORDS,
+    WorkingMemory,
+    WorkingMemoryEnv,
+    normalize_note_text,
+    normalize_objective_text as _normalize_objective_text,
+    objective_text_has_phrase as _objective_text_has_phrase,
+    parse_note_records,
+    parse_one_note_record,
+    parse_steer_hint,
+    realign_active_records,
+    record_has_stamp,
+    record_is_archived,
+    record_is_legacy,
+    records_from_notes_blob,
+    validate_note_index,
+)
 from harness.memory.world import (
     DELTA as _DELTA,
     MAX_FAILED_GOTO_LINES,
@@ -176,7 +222,6 @@ from harness.meta import (
     MetaHarness,
     default_escalation_model,
 )
-from harness.objectives import STEPS
 from harness.runtime.autoplay import (
     AUTO_SAVE_HINT,
     BIT_DISABLE_JOYPAD,
@@ -228,10 +273,6 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-MAX_NOTES_CHARS = 1200
-DEFAULT_STEER_MAX_TURNS = 20
-MAX_RECENT_ACTIONS = 20
-HUMAN_NOTE_PREFIX = "[HUMAN]"
 MAX_RECENT_EVENTS = 8
 MAX_RECENT_EVENT_CHARS = 160
 RECENT_EVENT_RECENT_COUNT = 3
@@ -241,86 +282,6 @@ MAX_SHOWN_INTERACTIONS = 4
 INTERACTION_REPEAT_TIERS = (2, 3, 5, 8)
 _TILE_IN_FRONT = re.compile(r"^tile \(\d+,\d+\)$")
 _IN_FRONT_AT = re.compile(r"^(.*) at \((-?\d+),(-?\d+)\)$")
-_OBJECTIVE_KEY_ORDER = tuple(STEPS)
-_OBJECTIVE_STOPWORDS = frozenset(
-    {
-        "a",
-        "an",
-        "the",
-        "and",
-        "or",
-        "to",
-        "of",
-        "from",
-        "in",
-        "on",
-        "at",
-        "for",
-        "with",
-        "by",
-        "into",
-        "through",
-        "past",
-    }
-)
-_OBJECTIVE_GENERIC_WORDS = frozenset(
-    {
-        "route",
-        "city",
-        "town",
-        "gym",
-        "pokemon",
-        "badge",
-        "island",
-        "reach",
-        "beat",
-        "enter",
-        "obtain",
-        "teach",
-        "find",
-        "pass",
-        "return",
-        "open",
-        "free",
-        "rescue",
-        "leave",
-        "step",
-        "get",
-        "deliver",
-        "take",
-        "help",
-        "party",
-        "member",
-        "path",
-        "house",
-        "outside",
-        "bedroom",
-        "current",
-        "objective",
-    }
-)
-CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
-# Same Manhattan radius `_is_looping` uses for "still at this spot".
-CIRCUIT_BREAKER_NEIGHBORHOOD = 2
-# Settled overworld observations near the recorded tile without a local hover
-# loop. Longer than the 8-position loop window so a load can re-detect a live
-# stall before the note expires. Battle/menu/dialogue/warp turns do not count.
-CIRCUIT_BREAKER_IDLE_TURNS = 24
-ROUTE_LOOP_PREFIX = "ROUTE LOOP:"
-# Rolling map-transition window used to spot cross-map cycles.
-ROUTE_LOOP_HISTORY = 40
-ROUTE_LOOP_WINDOW = 30
-# Same two maps crossed both ways this many times inside the window.
-ROUTE_LOOP_PINGPONG_TRIPS = 4
-ROUTE_LOOP_CYCLE_MIN = 2
-ROUTE_LOOP_CYCLE_MAX = 6
-ROUTE_LOOP_CYCLE_REPEATS = 3
-# Settled overworld observations with no new cycle crossing. Battle/menu/
-# dialogue/warp turns hold the line so it does not flap between crossings.
-ROUTE_LOOP_IDLE_TURNS = 24
-_LEGACY_BREAKER_AT = re.compile(
-    r"at \((\d+),(\d+)\)(?: on (.+?) for many turns)?"
-)
 
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
@@ -536,19 +497,6 @@ def _interaction_key(map_id: Any, target: str) -> str:
     return f"{map_id}|{target}"
 
 
-def _normalize_objective_text(text: str) -> str:
-    blob = str(text or "").lower().replace("pokémon", "pokemon").replace("poké", "poke")
-    blob = re.sub(r"[^a-z0-9]+", " ", blob)
-    words = [word for word in blob.split() if word not in _OBJECTIVE_STOPWORDS]
-    return " ".join(words)
-
-
-def _objective_text_has_phrase(haystack: str, phrase: str) -> bool:
-    if not haystack or not phrase:
-        return False
-    return f" {phrase} " in f" {haystack} "
-
-
 def _overworld_control(snapshot: dict[str, Any]) -> bool:
     control = snapshot.get("control")
     if control:
@@ -606,23 +554,46 @@ class GymAgent(PokemonAgent):
         )
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
-        self._notes: str = ""
-        # Structured note records (text, turn, objective, archived). `_notes` stays
-        # the joined text blob so old memory files keep loading.
-        self._note_records: list[dict[str, Any]] = []
-        self._notes_objective_key: str = ""
-        self._last_completed_objective: str = ""
-        # Active human steer/hint. Not copied into NOTES.
-        self._steer_hint: dict[str, Any] | None = None
-        # Rewindable clock for note/steer ages. Independent of the run turn
-        # counter, which resets on Play and checkpoint resume.
-        self._memory_turn: int = 0
-        self._recent_actions: list[str] = []
-        self._breaker_evidence: str = ""
+        self._working_memory = WorkingMemory(
+            WorkingMemoryEnv(
+                current_objective_key=self._current_objective_key,
+                guidance_mode=lambda: getattr(self._meta.config, "guidance_mode", "walkthrough"),
+                milestone_definitions=lambda: getattr(
+                    getattr(self._meta, "milestones", None),
+                    "definitions",
+                    getattr(self._meta, "milestones", None),
+                ),
+                steer_max_turns=lambda: self._config.steer_max_turns,
+                allow_human_steer=lambda: self._config.allow_human_steer,
+                emit_safe=lambda event_type, payload: self._emit_safe(event_type, payload),
+                on_dirty=self._mark_durable_dirty,
+                steer_age=lambda hint: self._steer_age(hint),
+            )
+        )
         self._world_memory = WorldMemory(on_dirty=self._mark_durable_dirty)
-        # Scoped same-spot stall observation. Factual; expires from live state.
-        self._circuit_breaker_note: dict[str, Any] | None = None
-        self._last_tool: dict[str, Any] | None = None
+        self._diagnostics = LoopDiagnostics(
+            DiagnosticsEnv(
+                state=lambda: self.state(),
+                status=lambda: self._status(),
+                position=lambda st: self._position(st),
+                turn_counter=lambda: int(self._turn_counter or 0),
+                script_holds_movement=lambda pokemon=None: self._script_holds_movement(pokemon),
+                text_box_holds_control=lambda pokemon=None: self._text_box_holds_control(pokemon),
+                warp_in_progress=lambda pokemon=None: self._warp_in_progress(pokemon),
+                history_action_summary=lambda actions: self._history_action_summary(actions),
+                current_objective_key=self._current_objective_key,
+                last_completed_objective=lambda: self._working_memory.last_completed_objective,
+                reached_milestones=lambda: list(self._meta.state.reached),
+                archived_note_count=lambda: self._archived_note_count(),
+                guidance_mode=lambda: getattr(self._meta.config, "guidance_mode", "walkthrough"),
+                migrate_legacy_notes=lambda: self._working_memory.strip_prefixed_notes(
+                    CIRCUIT_BREAKER_PREFIX
+                ),
+                on_breaker_commit=self._commit_circuit_breaker,
+                emit=lambda event_type, payload: self.emit(event_type, payload),
+                on_dirty=self._mark_durable_dirty,
+            )
+        )
         # Compact outcome of the previous game action, shown as LAST INPUT.
         self._last_input_line: str | None = None
         # Open and recently completed overworld interactions (A on a faced target).
@@ -635,17 +606,6 @@ class GymAgent(PokemonAgent):
         self._recent_events: list[str] = []
         self._wild_battles: dict[str, int] = {"won": 0, "fled": 0}
         self._event_prev: dict[str, Any] | None = None
-        # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
-        self._recent_positions: list[tuple[Any, Any, Any]] = []
-        self._loop_streak = 0
-        # Cross-map warp/connection history and the latched ROUTE LOOP fact.
-        self._map_transitions: list[dict[str, Any]] = []
-        self._route_loop_note: dict[str, Any] | None = None
-        self._route_epoch = 0
-        self._route_tick = 0
-        self._last_settled_pose: tuple[int, int, int] | None = None
-        self._pending_warp_transition: dict[str, int] | None = None
-        self._route_crossed = False
         self._run_cost = 0.0
         self._max_turns = resolved_config.max_turns
         self._stall_turns = resolved_config.stall_turns
@@ -764,6 +724,168 @@ class GymAgent(PokemonAgent):
     def _mark_durable_dirty(self) -> None:
         self._durable_memory_dirty = True
 
+    def _commit_circuit_breaker(
+        self, record: dict[str, Any] | None, evidence: str
+    ) -> None:
+        with self._lock:
+            self._history = [self._history[0]] if self._history else []
+            self._diagnostics.migrate_legacy_breaker_notes()
+            self._diagnostics.circuit_breaker_note = record
+            self._diagnostics.breaker_evidence = evidence
+            self._durable_memory_dirty = True
+
+    @property
+    def _notes(self) -> str:
+        return self._working_memory.notes
+
+    @_notes.setter
+    def _notes(self, value: str) -> None:
+        self._working_memory.notes = value
+
+    @property
+    def _note_records(self) -> list[dict[str, Any]]:
+        return self._working_memory.note_records
+
+    @_note_records.setter
+    def _note_records(self, value: list[dict[str, Any]]) -> None:
+        self._working_memory.note_records = value
+
+    @property
+    def _notes_objective_key(self) -> str:
+        return self._working_memory.notes_objective_key
+
+    @_notes_objective_key.setter
+    def _notes_objective_key(self, value: str) -> None:
+        self._working_memory.notes_objective_key = value
+
+    @property
+    def _last_completed_objective(self) -> str:
+        return self._working_memory.last_completed_objective
+
+    @_last_completed_objective.setter
+    def _last_completed_objective(self, value: str) -> None:
+        self._working_memory.last_completed_objective = value
+
+    @property
+    def _steer_hint(self) -> dict[str, Any] | None:
+        return self._working_memory.steer_hint
+
+    @_steer_hint.setter
+    def _steer_hint(self, value: dict[str, Any] | None) -> None:
+        self._working_memory.steer_hint = value
+
+    @property
+    def _memory_turn(self) -> int:
+        return self._working_memory.memory_turn
+
+    @_memory_turn.setter
+    def _memory_turn(self, value: int) -> None:
+        self._working_memory.memory_turn = value
+
+    @property
+    def _recent_actions(self) -> list[str]:
+        return self._diagnostics.recent_actions
+
+    @_recent_actions.setter
+    def _recent_actions(self, value: list[str]) -> None:
+        self._diagnostics.recent_actions = value
+
+    @property
+    def _breaker_evidence(self) -> str:
+        return self._diagnostics.breaker_evidence
+
+    @_breaker_evidence.setter
+    def _breaker_evidence(self, value: str) -> None:
+        self._diagnostics.breaker_evidence = value
+
+    @property
+    def _circuit_breaker_note(self) -> dict[str, Any] | None:
+        return self._diagnostics.circuit_breaker_note
+
+    @_circuit_breaker_note.setter
+    def _circuit_breaker_note(self, value: dict[str, Any] | None) -> None:
+        self._diagnostics.circuit_breaker_note = value
+
+    @property
+    def _last_tool(self) -> dict[str, Any] | None:
+        return self._diagnostics.last_tool
+
+    @_last_tool.setter
+    def _last_tool(self, value: dict[str, Any] | None) -> None:
+        self._diagnostics.last_tool = value
+
+    @property
+    def _recent_positions(self) -> list[tuple[Any, Any, Any]]:
+        return self._diagnostics.recent_positions
+
+    @_recent_positions.setter
+    def _recent_positions(self, value: list[tuple[Any, Any, Any]]) -> None:
+        self._diagnostics.recent_positions = value
+
+    @property
+    def _loop_streak(self) -> int:
+        return self._diagnostics.loop_streak
+
+    @_loop_streak.setter
+    def _loop_streak(self, value: int) -> None:
+        self._diagnostics.loop_streak = value
+
+    @property
+    def _map_transitions(self) -> list[dict[str, Any]]:
+        return self._diagnostics.map_transitions
+
+    @_map_transitions.setter
+    def _map_transitions(self, value: list[dict[str, Any]]) -> None:
+        self._diagnostics.map_transitions = value
+
+    @property
+    def _route_loop_note(self) -> dict[str, Any] | None:
+        return self._diagnostics.route_loop_note
+
+    @_route_loop_note.setter
+    def _route_loop_note(self, value: dict[str, Any] | None) -> None:
+        self._diagnostics.route_loop_note = value
+
+    @property
+    def _route_epoch(self) -> int:
+        return self._diagnostics.route_epoch
+
+    @_route_epoch.setter
+    def _route_epoch(self, value: int) -> None:
+        self._diagnostics.route_epoch = value
+
+    @property
+    def _route_tick(self) -> int:
+        return self._diagnostics.route_tick
+
+    @_route_tick.setter
+    def _route_tick(self, value: int) -> None:
+        self._diagnostics.route_tick = value
+
+    @property
+    def _last_settled_pose(self) -> tuple[int, int, int] | None:
+        return self._diagnostics.last_settled_pose
+
+    @_last_settled_pose.setter
+    def _last_settled_pose(self, value: tuple[int, int, int] | None) -> None:
+        self._diagnostics.last_settled_pose = value
+
+    @property
+    def _pending_warp_transition(self) -> dict[str, int] | None:
+        return self._diagnostics.pending_warp_transition
+
+    @_pending_warp_transition.setter
+    def _pending_warp_transition(self, value: dict[str, int] | None) -> None:
+        self._diagnostics.pending_warp_transition = value
+
+    @property
+    def _route_crossed(self) -> bool:
+        return self._diagnostics.route_crossed
+
+    @_route_crossed.setter
+    def _route_crossed(self, value: bool) -> None:
+        self._diagnostics.route_crossed = value
+
     @property
     def _walls(self) -> dict[int, set[str]]:
         return self._world_memory.walls
@@ -845,9 +967,7 @@ class GymAgent(PokemonAgent):
         dst_x: int,
         dst_y: int,
     ) -> None:
-        self._append_map_transition(src_map, src_x, src_y, dst_map, dst_x, dst_y)
-        self._last_settled_pose = (dst_map, dst_x, dst_y)
-        self._pending_warp_transition = None
+        self._diagnostics.on_warp_recorded(src_map, src_x, src_y, dst_map, dst_x, dst_y)
 
     def _on_tile_visited(self, status: dict[str, Any], x: int, y: int) -> None:
         if self._circuit_breaker_note is not None:
@@ -857,22 +977,11 @@ class GymAgent(PokemonAgent):
 
     def serialize_history(self) -> dict[str, Any]:
         with self._lock:
-            self._sync_records_from_notes()
             return {
                 "history": sanitize_chat_messages(list(self._history)),
-                "notes": self._notes,
-                "note_records": [dict(item) for item in self._note_records],
-                "notes_objective_key": self._notes_objective_key,
-                "last_completed_objective": self._last_completed_objective,
-                "steer_hint": dict(self._steer_hint) if self._steer_hint else None,
-                "memory_turn": int(self._memory_turn or 0),
-                "breaker_evidence": self._breaker_evidence,
+                **self._working_memory.serialize(),
                 **self._world_memory.serialize(),
-                "circuit_breaker": (
-                    dict(self._circuit_breaker_note) if self._circuit_breaker_note else None
-                ),
-                "map_transitions": [dict(item) for item in self._map_transitions],
-                "route_loop": self._encode_route_loop(),
+                **self._diagnostics.serialize(),
                 "recent_events": list(self._recent_events),
                 "wild_battles": dict(self._wild_battles),
                 "recent_interactions": [
@@ -899,50 +1008,13 @@ class GymAgent(PokemonAgent):
             history = data.get("history")
             if isinstance(history, list):
                 self._history = sanitize_chat_messages(list(history))
-            self._notes = str(data.get("notes") or "")
-            self._note_records = self._parse_note_records(
-                data.get("note_records"), self._notes
+            self._diagnostics.restore(data)
+            self._working_memory.restore(
+                data,
+                on_before_commit=self._migrate_legacy_breaker_notes,
             )
-            # Legacy CIRCUIT BREAKER lines live in the notes blob. Migrate them
-            # before rewriting the blob from records, which skip those lines.
-            self._circuit_breaker_note = self._parse_circuit_breaker(
-                data.get("circuit_breaker")
-            )
-            self._migrate_legacy_breaker_notes()
-            self._repair_fabricated_legacy_stamps()
-            if self._note_records:
-                self._commit_note_records()
-            else:
-                self._sync_records_from_notes()
-            key = data.get("notes_objective_key")
-            self._notes_objective_key = key if isinstance(key, str) else ""
-            completed = data.get("last_completed_objective")
-            self._last_completed_objective = (
-                completed if isinstance(completed, str) else ""
-            )
-            self._steer_hint = self._parse_steer_hint(data.get("steer_hint"))
-            memory_turn = data.get("memory_turn")
-            self._memory_turn = (
-                memory_turn if isinstance(memory_turn, int) and memory_turn >= 0 else 0
-            )
-            evidence = data.get("breaker_evidence")
-            self._breaker_evidence = evidence if isinstance(evidence, str) else ""
-            self._recent_actions = []
             self._world_memory.restore(data)
-            self._map_transitions = self._parse_map_transitions(
-                data.get("map_transitions")
-            )
-            self._restore_route_loop(data.get("route_loop"))
-            # Loop streak, recent tiles, last pose, and last tool are
-            # process-local. A rewind must not invent a transition from the
-            # discarded branch or reuse it to re-fire the breaker.
-            self._recent_positions = []
-            self._loop_streak = 0
-            self._last_tool = None
             self._last_input_line = None
-            self._last_settled_pose = None
-            self._pending_warp_transition = None
-            self._route_crossed = False
             self._recent_events = self._parse_recent_events(data.get("recent_events"))
             self._wild_battles = self._parse_wild_battles(data.get("wild_battles"))
             self._recent_interactions = self._parse_recent_interactions(
@@ -1083,17 +1155,9 @@ class GymAgent(PokemonAgent):
 
     def _clear_durable_fields(self) -> None:
         with self._lock:
-            self._notes = ""
-            self._note_records = []
-            self._notes_objective_key = ""
-            self._last_completed_objective = ""
-            self._steer_hint = None
-            self._memory_turn = 0
-            self._recent_actions = []
-            self._breaker_evidence = ""
+            self._working_memory.clear()
             self._world_memory.clear()
-            self._circuit_breaker_note = None
-            self._last_tool = None
+            self._diagnostics.clear()
             self._last_input_line = None
             self._open_interaction = None
             self._recent_interactions = []
@@ -1101,15 +1165,6 @@ class GymAgent(PokemonAgent):
             self._interaction_totals = {}
             self._interaction_repeat_note = None
             self._autoplay.clear_save_history()
-            self._recent_positions = []
-            self._loop_streak = 0
-            self._map_transitions = []
-            self._route_loop_note = None
-            self._route_epoch = 0
-            self._route_tick = 0
-            self._last_settled_pose = None
-            self._pending_warp_transition = None
-            self._route_crossed = False
             self._recent_events = []
             self._wild_battles = {"won": 0, "fled": 0}
             self._event_prev = None
@@ -2455,108 +2510,28 @@ class GymAgent(PokemonAgent):
         return events
 
     def _loop_count_paused(self, status: dict[str, Any], pokemon: dict[str, Any] | None = None) -> bool:
-        """Battle, dialogue, and menus are not overworld movement turns."""
-        if status.get("battle"):
-            return True
-        return self._script_holds_movement(pokemon) or self._text_box_holds_control(pokemon)
+        return self._diagnostics.loop_count_paused(status, pokemon)
 
     def _is_looping(self, map_id: Any, x: Any, y: Any) -> bool:
-        self._recent_positions.append((map_id, x, y))
-        self._recent_positions = self._recent_positions[-10:]
-        if len(self._recent_positions) < 8 or not isinstance(x, int) or not isinstance(y, int):
-            return False
-        recent = self._recent_positions[-8:]
-        return all(
-            m == map_id and isinstance(px, int) and isinstance(py, int)
-            and abs(px - x) + abs(py - y) <= 2
-            for m, px, py in recent
-        )
+        return self._diagnostics.is_looping(map_id, x, y)
 
     def _mark_route_discovery(self) -> None:
-        """A new tile, warp, or map ends the current no-progress cycle."""
-        self._route_epoch += 1
-        self._clear_route_loop()
+        self._diagnostics.mark_route_discovery()
 
     def _clear_route_loop(self) -> None:
-        if self._route_loop_note is None:
-            return
-        self._route_loop_note = None
-        self._durable_memory_dirty = True
+        self._diagnostics.clear_route_loop()
 
     def _encode_route_loop(self) -> dict[str, Any]:
-        return {
-            "epoch": int(self._route_epoch),
-            "tick": int(self._route_tick),
-            "note": dict(self._route_loop_note) if self._route_loop_note else None,
-        }
+        return self._diagnostics.encode_route_loop()
 
     def _parse_map_transitions(self, raw: Any) -> list[dict[str, Any]]:
-        if not isinstance(raw, list):
-            return []
-        parsed: list[dict[str, Any]] = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            keys = ("from_map", "from_x", "from_y", "to_map", "to_x", "to_y")
-            if not all(isinstance(item.get(key), int) for key in keys):
-                continue
-            turn = item.get("turn")
-            tick = item.get("tick")
-            epoch = item.get("epoch")
-            parsed.append(
-                {
-                    "from_map": item["from_map"],
-                    "from_x": item["from_x"],
-                    "from_y": item["from_y"],
-                    "to_map": item["to_map"],
-                    "to_x": item["to_x"],
-                    "to_y": item["to_y"],
-                    "turn": turn if isinstance(turn, int) and turn >= 0 else 0,
-                    "tick": tick if isinstance(tick, int) and tick >= 0 else 0,
-                    "epoch": epoch if isinstance(epoch, int) and epoch >= 0 else 0,
-                }
-            )
-        return parsed[-ROUTE_LOOP_HISTORY:]
+        return parse_map_transitions(raw)
 
     def _parse_route_loop_note(self, raw: Any) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        line = raw.get("line")
-        maps = raw.get("maps")
-        if not isinstance(line, str) or not line.startswith(ROUTE_LOOP_PREFIX):
-            return None
-        if not isinstance(maps, list) or not maps:
-            return None
-        parsed_maps = [m for m in maps if isinstance(m, int)]
-        if not parsed_maps:
-            return None
-        idle = raw.get("idle")
-        count = raw.get("count")
-        return {
-            "line": line[:240],
-            "maps": parsed_maps,
-            "count": count if isinstance(count, int) and count > 0 else 1,
-            "idle": idle if isinstance(idle, int) and idle >= 0 else 0,
-        }
+        return parse_route_loop_note(raw)
 
     def _restore_route_loop(self, raw: Any) -> None:
-        self._route_loop_note = None
-        self._route_epoch = 0
-        self._route_tick = 0
-        if self._map_transitions:
-            last = self._map_transitions[-1]
-            self._route_epoch = int(last.get("epoch") or 0)
-            self._route_tick = int(last.get("tick") or 0)
-        if not isinstance(raw, dict):
-            return
-        epoch = raw.get("epoch")
-        tick = raw.get("tick")
-        if isinstance(epoch, int) and epoch >= 0:
-            self._route_epoch = epoch
-        if isinstance(tick, int) and tick >= 0:
-            self._route_tick = tick
-        note = raw.get("note") if "note" in raw else raw
-        self._route_loop_note = self._parse_route_loop_note(note)
+        self._diagnostics.restore_route_loop(raw)
 
     def _append_map_transition(
         self,
@@ -2567,187 +2542,39 @@ class GymAgent(PokemonAgent):
         to_x: int,
         to_y: int,
     ) -> None:
-        if from_map == to_map:
-            return
-        self._map_transitions.append(
-            {
-                "from_map": from_map,
-                "from_x": from_x,
-                "from_y": from_y,
-                "to_map": to_map,
-                "to_x": to_x,
-                "to_y": to_y,
-                "turn": int(self._turn_counter or 0),
-                "tick": int(self._route_tick),
-                "epoch": int(self._route_epoch),
-            }
+        self._diagnostics.append_map_transition(
+            from_map, from_x, from_y, to_map, to_x, to_y
         )
-        self._map_transitions = self._map_transitions[-ROUTE_LOOP_HISTORY:]
-        self._route_crossed = True
-        self._durable_memory_dirty = True
 
     def _record_settled_transition(self, map_id: int, x: int, y: int) -> None:
-        prev = self._last_settled_pose
-        self._last_settled_pose = (map_id, x, y)
-        self._pending_warp_transition = None
-        if prev is None or prev[0] == map_id:
-            return
-        # Warp crossings are recorded when they settle. This catches outdoor
-        # connections and any other map change the warp recorder did not see.
-        self._append_map_transition(prev[0], prev[1], prev[2], map_id, x, y)
+        self._diagnostics.record_settled_transition(map_id, x, y)
 
     def _segment_clean(self, segment: list[dict[str, Any]]) -> bool:
-        if not segment:
-            return False
-        return all(item.get("epoch") == self._route_epoch for item in segment)
+        return self._diagnostics.segment_clean(segment)
 
     def _turn_span(self, segment: list[dict[str, Any]]) -> int:
-        first = int(segment[0].get("turn") or 0)
-        last = int(segment[-1].get("turn") or 0)
-        span = last - first
-        return span if span > 0 else len(segment)
+        return turn_span(segment)
 
     def _detect_pingpong(
         self, window: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
-        groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
-        for item in window:
-            a, b = item["from_map"], item["to_map"]
-            if a == b:
-                continue
-            key = (a, b) if a < b else (b, a)
-            groups.setdefault(key, []).append(item)
-        best: dict[str, Any] | None = None
-        for (lo, hi), items in groups.items():
-            forward = [item for item in items if item["from_map"] == lo]
-            back = [item for item in items if item["from_map"] == hi]
-            trips = min(len(forward), len(back))
-            if trips < ROUTE_LOOP_PINGPONG_TRIPS:
-                continue
-            if not self._segment_clean(items):
-                continue
-            forward_tiles = {(item["from_x"], item["from_y"]) for item in forward}
-            back_tiles = {(item["from_x"], item["from_y"]) for item in back}
-            via = ""
-            if len(forward_tiles) == 1 and len(back_tiles) == 1:
-                fx, fy = next(iter(forward_tiles))
-                bx, by = next(iter(back_tiles))
-                via = f" via ({fx},{fy})/({bx},{by})"
-            span = self._turn_span(items)
-            line = (
-                f"{ROUTE_LOOP_PREFIX} visited maps {lo}<->{hi}{via} "
-                f"{trips} times in last {span} turns; no new tiles or exits "
-                f"found during it."
-            )
-            candidate = {
-                "line": line,
-                "maps": [lo, hi],
-                "count": trips,
-                "idle": 0,
-            }
-            if best is None or trips > int(best["count"]):
-                best = candidate
-        return best
+        return self._diagnostics.detect_pingpong(window)
 
     def _detect_cycle(self, window: list[dict[str, Any]]) -> dict[str, Any] | None:
-        for period in range(ROUTE_LOOP_CYCLE_MIN, ROUTE_LOOP_CYCLE_MAX + 1):
-            max_repeats = len(window) // period
-            if max_repeats < ROUTE_LOOP_CYCLE_REPEATS:
-                continue
-            for repeats in range(max_repeats, ROUTE_LOOP_CYCLE_REPEATS - 1, -1):
-                tail = window[-(period * repeats) :]
-                pattern = [
-                    (item["from_map"], item["to_map"]) for item in tail[:period]
-                ]
-                if len(set(pattern)) < 2:
-                    continue
-                if any(
-                    (item["from_map"], item["to_map"]) != pattern[index % period]
-                    for index, item in enumerate(tail)
-                ):
-                    continue
-                if not self._segment_clean(tail):
-                    continue
-                maps: list[int] = [pattern[0][0]]
-                for _src, dst in pattern:
-                    maps.append(dst)
-                seq = ">".join(str(map_id) for map_id in maps)
-                span = self._turn_span(tail)
-                unique_maps: list[int] = []
-                for map_id in maps:
-                    if map_id not in unique_maps:
-                        unique_maps.append(map_id)
-                line = (
-                    f"{ROUTE_LOOP_PREFIX} visited maps {seq} repeated {repeats} "
-                    f"times in last {span} turns; no new tiles or exits found "
-                    f"during it."
-                )
-                return {
-                    "line": line,
-                    "maps": unique_maps,
-                    "count": repeats,
-                    "idle": 0,
-                }
-        return None
+        return self._diagnostics.detect_cycle(window)
 
     def _detect_route_loop(self, map_id: int | None = None) -> dict[str, Any] | None:
-        window = self._map_transitions[-ROUTE_LOOP_WINDOW:]
-        pingpong = self._detect_pingpong(window)
-        cycle = self._detect_cycle(window)
-        chosen: dict[str, Any] | None = None
-        for candidate in (pingpong, cycle):
-            if candidate is None:
-                continue
-            maps = candidate.get("maps") or []
-            if isinstance(map_id, int) and map_id not in maps:
-                continue
-            if chosen is None or len(maps) > len(chosen.get("maps") or []):
-                chosen = candidate
-        return chosen
+        return self._diagnostics.detect_route_loop(map_id)
 
     def _sync_route_loop(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> dict[str, Any] | None:
-        """Latch a cross-map cycle fact; hold it through pauses so it cannot flap."""
-        note = self._route_loop_note
-        if status.get("battle") or self._loop_count_paused(status) or self._warp_in_progress():
-            return note
-        if status.get("game_started") is False:
-            return note
-        map_id = status.get("map_id")
-        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
-            return note
-        self._route_tick += 1
-        self._record_settled_transition(map_id, x, y)
-        crossed = self._route_crossed
-        self._route_crossed = False
-        if crossed:
-            detected = self._detect_route_loop(map_id)
-            if detected is not None:
-                self._route_loop_note = detected
-                self._durable_memory_dirty = True
-                return detected
-        if note is None:
-            return None
-        maps = note.get("maps") or []
-        if map_id not in maps:
-            self._clear_route_loop()
-            return None
-        idle = int(note.get("idle") or 0) + 1
-        note["idle"] = idle
-        self._durable_memory_dirty = True
-        if idle >= ROUTE_LOOP_IDLE_TURNS:
-            self._clear_route_loop()
-            return None
-        return note
+        return self._diagnostics.sync_route_loop(status, x, y)
 
     def _format_route_loop(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> str:
-        note = self._sync_route_loop(status, x, y)
-        if note is None:
-            return ""
-        return str(note.get("line") or "")
+        return self._diagnostics.format_route_loop(status, x, y)
 
     def _nearby_walls(
         self, status: dict[str, Any], map_id: Any, x: Any, y: Any
@@ -3375,437 +3202,112 @@ class GymAgent(PokemonAgent):
         return self._notes_objective_key or "goal"
 
     def _normalize_note_text(self, text: str) -> str:
-        return " ".join(str(text or "").split())
+        return normalize_note_text(text)
 
     def _record_is_archived(self, item: dict[str, Any]) -> bool:
-        return bool(item.get("archived") or item.get("source") == "human")
+        return record_is_archived(item)
 
     def _parse_note_records(self, raw: Any, blob: str) -> list[dict[str, Any]]:
-        parsed: list[dict[str, Any]] = []
-        if isinstance(raw, list):
-            for item in raw:
-                record = self._parse_one_note_record(item)
-                if record is not None:
-                    parsed.append(record)
-        if parsed:
-            return parsed
-        return self._records_from_notes_blob(blob)
+        return parse_note_records(raw, blob)
 
     def _parse_one_note_record(self, raw: Any) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        text = self._normalize_note_text(str(raw.get("text") or ""))
-        if not text:
-            return None
-        turn = raw.get("turn")
-        objective = raw.get("objective")
-        source = raw.get("source")
-        if source not in {"agent", "human", "legacy"}:
-            # Agent notes store source. A missing source is a legacy record,
-            # including PR 53 restamps that kept a fabricated turn/objective.
-            source = "human" if text.startswith(HUMAN_NOTE_PREFIX) else "legacy"
-        archived = bool(raw.get("archived")) or source == "human"
-        return {
-            "text": text,
-            "turn": turn if isinstance(turn, int) and turn >= 0 else None,
-            "objective": objective if isinstance(objective, str) and objective else None,
-            "archived": archived,
-            "source": source,
-        }
+        return parse_one_note_record(raw)
 
     def _records_from_notes_blob(self, blob: str) -> list[dict[str, Any]]:
-        records: list[dict[str, Any]] = []
-        for line in str(blob or "").splitlines():
-            text = line.strip()
-            if not text or text.startswith(CIRCUIT_BREAKER_PREFIX):
-                continue
-            human = text.startswith(HUMAN_NOTE_PREFIX)
-            records.append(
-                {
-                    "text": text,
-                    "turn": None,
-                    "objective": None,
-                    "archived": human,
-                    "source": "human" if human else "legacy",
-                }
-            )
-        return records
+        return records_from_notes_blob(blob)
 
     def _record_texts(self) -> list[str]:
-        return [str(item.get("text") or "") for item in self._note_records]
+        return self._working_memory.record_texts()
 
     def _sync_records_from_notes(self) -> None:
-        blob = str(self._notes or "").strip()
-        committed = "\n".join(self._record_texts()).strip()
-        if blob == committed:
-            return
-        self._note_records = self._records_from_notes_blob(self._notes)
+        self._working_memory.sync_records_from_notes()
 
     def _commit_note_records(self) -> None:
-        self._notes = "\n".join(self._record_texts()).strip()
+        self._working_memory.commit_note_records()
 
     def _realign_active_records(
         self, blob: str, previous: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        lines = [line.strip() for line in str(blob or "").splitlines() if line.strip()]
-        unused = list(previous)
-        aligned: list[dict[str, Any]] = []
-        for line in lines:
-            match_at = next(
-                (i for i, item in enumerate(unused) if item.get("text") == line),
-                None,
-            )
-            if match_at is None:
-                aligned.append(
-                    {
-                        "text": line,
-                        "turn": None,
-                        "objective": None,
-                        "archived": False,
-                        "source": "legacy",
-                    }
-                )
-                continue
-            aligned.append(unused.pop(match_at))
-        return aligned
+        return realign_active_records(blob, previous)
 
     def _replace_active_records(self, active: list[dict[str, Any]]) -> None:
-        rebuilt: list[dict[str, Any]] = []
-        remaining = list(active)
-        for item in self._note_records:
-            if self._record_is_archived(item):
-                rebuilt.append(item)
-                continue
-            if remaining:
-                rebuilt.append(remaining.pop(0))
-        rebuilt.extend(remaining)
-        self._note_records = rebuilt
+        self._working_memory.replace_active_records(active)
 
     def _enforce_active_note_cap(self) -> None:
-        active = [
-            item for item in self._note_records if not self._record_is_archived(item)
-        ]
-        blob = "\n".join(str(item.get("text") or "") for item in active)
-        if len(blob) <= MAX_NOTES_CHARS:
-            return
-        truncated = blob[-MAX_NOTES_CHARS:]
-        self._replace_active_records(self._realign_active_records(truncated, active))
+        self._working_memory.enforce_active_note_cap()
 
     def _active_note_records(self) -> list[dict[str, Any]]:
-        self._sync_records_from_notes()
-        return [
-            item
-            for item in self._note_records
-            if not self._record_is_archived(item)
-        ]
+        return self._working_memory.active_note_records()
 
     def _archived_note_count(self) -> int:
-        self._sync_records_from_notes()
-        return sum(1 for item in self._note_records if self._record_is_archived(item))
+        return self._working_memory.archived_note_count()
 
     def _note_age_label(self, record: dict[str, Any]) -> str:
-        turn = record.get("turn")
-        objective = record.get("objective")
-        if not isinstance(turn, int) or not objective:
-            return "(legacy, age unknown)"
-        age = max(0, int(self._memory_turn or 0) - turn)
-        unit = "turn" if age == 1 else "turns"
-        if getattr(self._meta.config, "guidance_mode", "walkthrough") == "none":
-            return f"(turn {turn}, {age} {unit} ago)"
-        return f"(turn {turn}, obj {objective}, {age} {unit} ago)"
+        return self._working_memory.note_age_label(record)
 
     def _note_entries(self) -> list[str]:
-        return [str(item.get("text") or "") for item in self._active_note_records()]
+        return self._working_memory.note_entries()
 
     def _format_notes(self) -> str:
-        active = self._active_note_records()
-        archived = self._archived_note_count()
-        if not active and not archived:
-            return ""
-        lines: list[str] = []
-        if active:
-            numbered = "\n".join(
-                f"{i}. {self._note_age_label(item)} {item['text']}"
-                for i, item in enumerate(active, start=1)
-            )
-            lines.append("NOTES:\n" + numbered)
-        if archived:
-            noun = "note" if archived == 1 else "notes"
-            lines.append(f"ARCHIVED NOTES: {archived} {noun}")
-        return "\n".join(lines)
+        return self._working_memory.format_notes()
 
     def _new_note_record(self, text: str) -> dict[str, Any]:
-        return {
-            "text": text,
-            "turn": int(self._memory_turn or 0),
-            "objective": self._notes_objective_key or self._current_objective_key(),
-            "archived": False,
-            "source": "agent",
-        }
+        return self._working_memory.new_note_record(text)
 
     def _objective_key_order(self) -> tuple[str, ...]:
-        milestones = getattr(self._meta, "milestones", None)
-        definitions = getattr(milestones, "definitions", milestones)
-        if definitions is FRLG_MILESTONES and definitions is not None:
-            return tuple(str(item.key) for item in definitions)
-        return _OBJECTIVE_KEY_ORDER
+        return self._working_memory.objective_key_order()
 
     def _completed_objective_keys(self, current_key: str) -> set[str]:
-        order = self._objective_key_order()
-        if current_key not in order:
-            return set()
-        return set(order[: order.index(current_key)])
+        return self._working_memory.completed_objective_keys(current_key)
 
     def _objective_fields(self, key: str) -> tuple[str, ...]:
-        step = STEPS.get(key)
-        if step is not None:
-            return (step.title, step.context, step.landmark, step.blocker, step.navigation)
-        milestones = getattr(self._meta, "milestones", None)
-        definitions = getattr(milestones, "definitions", milestones)
-        for item in definitions or []:
-            if str(getattr(item, "key", "") or "") == key:
-                label = str(getattr(item, "label", "") or "")
-                goal = str(getattr(item, "goal", "") or "")
-                return tuple(part for part in (label, goal) if part)
-        return (key,)
+        return self._working_memory.objective_fields(key)
 
     def _objective_corpus(self, key: str) -> str:
-        return _normalize_objective_text(" ".join((key, *self._objective_fields(key))))
+        return self._working_memory.objective_corpus(key)
 
     def _objective_reference_phrases(self, key: str) -> set[str]:
-        phrases: set[str] = set()
-        if "-" in key:
-            phrases.add(_normalize_objective_text(key))
-            phrases.add(_normalize_objective_text(key.replace("-", " ")))
-        fields = self._objective_fields(key)
-        title = fields[0] if fields else ""
-        title_norm = _normalize_objective_text(title)
-        if title_norm:
-            phrases.add(title_norm)
-        words = title_norm.split()
-        for size in range(2, len(words) + 1):
-            for index in range(0, len(words) - size + 1):
-                gram = words[index : index + size]
-                if all(word in _OBJECTIVE_GENERIC_WORDS for word in gram):
-                    continue
-                phrases.add(" ".join(gram))
-        for raw in re.findall(r"[A-Za-z0-9]+", title):
-            token = _normalize_objective_text(raw)
-            if (
-                token
-                and raw[:1].isupper()
-                and token not in _OBJECTIVE_GENERIC_WORDS
-                and (len(token) >= 4 or any(ch.isdigit() for ch in token))
-            ):
-                phrases.add(token)
-        return {phrase for phrase in phrases if phrase}
+        return self._working_memory.objective_reference_phrases(key)
 
     def _later_objective_corpus(self, current_key: str) -> str:
-        order = self._objective_key_order()
-        if current_key not in order:
-            return self._objective_corpus(current_key) if current_key else ""
-        return " ".join(self._objective_corpus(key) for key in order[order.index(current_key) :])
+        return self._working_memory.later_objective_corpus(current_key)
 
     def _phrase_still_needed(self, phrase: str, later_corpus: str) -> bool:
-        if not later_corpus or not phrase:
-            return False
-        if _objective_text_has_phrase(later_corpus, phrase):
-            return True
-        words = [
-            word
-            for word in phrase.split()
-            if word not in _OBJECTIVE_GENERIC_WORDS
-            and (len(word) >= 4 or any(ch.isdigit() for ch in word))
-        ]
-        return bool(words) and all(
-            _objective_text_has_phrase(later_corpus, word) for word in words
-        )
+        return self._working_memory.phrase_still_needed(phrase, later_corpus)
 
     def _legacy_note_mentions_completed(
         self, text: str, completed_keys: set[str], current_key: str
     ) -> bool:
-        blob = str(text or "")
-        note = _normalize_objective_text(blob)
-        if not completed_keys:
-            return False
-        for key in completed_keys:
-            # Hyphenated keys are exact identifiers. Later place-name mentions
-            # such as "Route 1" must not hide a completed `route-1` tag.
-            if "-" in key and re.search(rf"\b{re.escape(key)}\b", blob, re.IGNORECASE):
-                return True
-        if not note:
-            return False
-        later_corpus = self._later_objective_corpus(current_key)
-        for key in completed_keys:
-            for phrase in self._objective_reference_phrases(key):
-                if self._phrase_still_needed(phrase, later_corpus):
-                    continue
-                if _objective_text_has_phrase(note, phrase):
-                    return True
-        return False
+        return self._working_memory.legacy_note_mentions_completed(
+            text, completed_keys, current_key
+        )
 
     def _record_is_legacy(self, item: dict[str, Any]) -> bool:
-        if item.get("source") == "human":
-            return False
-        if item.get("source") == "legacy":
-            return True
-        return not isinstance(item.get("turn"), int) or not item.get("objective")
+        return record_is_legacy(item)
 
     def _record_has_stamp(self, item: dict[str, Any]) -> bool:
-        return isinstance(item.get("turn"), int) and bool(item.get("objective"))
+        return record_has_stamp(item)
 
     def _repair_fabricated_legacy_stamps(self) -> int:
-        """Undo PR 53 restamps. Legacy notes keep unknown age; text is preserved."""
-        self._sync_records_from_notes()
-        groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
-        for item in self._note_records:
-            if item.get("source") == "human" or not self._record_has_stamp(item):
-                continue
-            key = (int(item["turn"]), str(item["objective"]))
-            groups.setdefault(key, []).append(item)
-        reverted = 0
-        for item in self._note_records:
-            if item.get("source") == "human":
-                continue
-            stamped = self._record_has_stamp(item)
-            source = item.get("source")
-            fabricated = source == "legacy" and (
-                stamped
-                or isinstance(item.get("turn"), int)
-                or bool(item.get("objective"))
-            )
-            if not fabricated and stamped and source != "agent":
-                siblings = groups.get((int(item["turn"]), str(item["objective"])), [])
-                fabricated = len(siblings) >= 2 and all(
-                    sibling.get("source") != "agent" for sibling in siblings
-                )
-            if not fabricated:
-                continue
-            item["turn"] = None
-            item["objective"] = None
-            item["source"] = "legacy"
-            # PR 53 archived restamped notes on the next objective change.
-            # Reopen them so the text-based archive pass can decide.
-            item["archived"] = False
-            reverted += 1
-        if reverted:
-            self._durable_memory_dirty = True
-            self._emit_safe(
-                "lifecycle",
-                {"status": "notes_legacy_repaired", "count": reverted},
-            )
-        return reverted
+        return self._working_memory.repair_fabricated_legacy_stamps()
 
     def _archive_legacy_notes(self, objective_key: str, completed_keys: set[str]) -> None:
-        if not objective_key and not completed_keys:
-            return
-        self._repair_fabricated_legacy_stamps()
-        self._sync_records_from_notes()
-        archived = 0
-        for item in self._note_records:
-            if self._record_is_archived(item):
-                continue
-            stamped = isinstance(item.get("objective"), str) and bool(item.get("objective"))
-            if stamped and item.get("source") != "legacy":
-                if item.get("objective") in completed_keys:
-                    item["archived"] = True
-                    archived += 1
-                continue
-            if self._record_is_legacy(item) and completed_keys and self._legacy_note_mentions_completed(
-                str(item.get("text") or ""), completed_keys, objective_key
-            ):
-                item["archived"] = True
-                item["source"] = "legacy"
-                item["turn"] = None
-                item["objective"] = None
-                archived += 1
-        if archived:
-            self._durable_memory_dirty = True
-            self._emit_safe(
-                "lifecycle",
-                {
-                    "status": "notes_archived",
-                    "count": archived,
-                    "objective": objective_key,
-                    "reason": "legacy",
-                },
-            )
+        self._working_memory.archive_legacy_notes(objective_key, completed_keys)
 
     def _archive_notes_for_objective(self, old_key: str, new_key: str) -> int:
-        self._sync_records_from_notes()
-        archived = 0
-        for item in self._note_records:
-            if self._record_is_archived(item):
-                continue
-            objective = item.get("objective")
-            if item.get("source") == "legacy" or not objective:
-                continue
-            if objective == old_key:
-                item["archived"] = True
-                archived += 1
-        if archived:
-            self._durable_memory_dirty = True
-            self._emit_safe(
-                "lifecycle",
-                {
-                    "status": "notes_archived",
-                    "count": archived,
-                    "objective": old_key,
-                    "next_objective": new_key,
-                },
-            )
-        return archived
+        return self._working_memory.archive_notes_for_objective(old_key, new_key)
 
     def _parse_steer_hint(self, raw: Any) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        text = self._normalize_note_text(str(raw.get("text") or ""))
-        if not text:
-            return None
-        turn = raw.get("turn")
-        objective = raw.get("objective")
-        return {
-            "text": text,
-            "turn": turn if isinstance(turn, int) and turn >= 0 else 0,
-            "objective": objective if isinstance(objective, str) else "",
-            "urgent": False,
-        }
+        return parse_steer_hint(raw)
 
     def _steer_age(self, hint: dict[str, Any]) -> int:
-        created = hint.get("turn")
-        if not isinstance(created, int):
-            created = 0
-        return max(0, int(self._memory_turn or 0) - created)
+        return self._working_memory.steer_age(hint)
 
     def _expire_steer(self, reason: str) -> None:
-        hint = self._steer_hint
-        if hint is None:
-            return
-        self._emit_safe(
-            "lifecycle",
-            {
-                "status": "steer_expired",
-                "reason": reason,
-                "age": self._steer_age(hint),
-                "text": str(hint.get("text") or "")[:160],
-            },
-        )
-        self._steer_hint = None
-        self._durable_memory_dirty = True
+        self._working_memory.expire_steer(reason)
 
     def _accept_steer(self, messages: list[str], objective_key: str) -> None:
-        text = " | ".join(item.strip() for item in messages if str(item).strip())
-        if not text:
-            return
-        if self._steer_hint is not None:
-            self._expire_steer("replaced")
-        self._steer_hint = {
-            "text": text,
-            "turn": int(self._memory_turn or 0),
-            "objective": objective_key,
-            "urgent": True,
-        }
-        self._durable_memory_dirty = True
+        self._working_memory.accept_steer(messages, objective_key)
 
     def _sync_memory_lifecycle(
         self,
@@ -3813,111 +3315,17 @@ class GymAgent(PokemonAgent):
         status: dict[str, Any] | None = None,
         objective: Any = None,
     ) -> None:
-        key = objective_key or self._current_objective_key()
-        previous = self._notes_objective_key
-        if previous and key and key != previous:
-            self._last_completed_objective = previous
-            self._archive_notes_for_objective(previous, key)
-            if self._steer_hint is not None:
-                self._expire_steer("objective")
-        if key:
-            self._notes_objective_key = key
-        self._archive_legacy_notes(key, self._completed_objective_keys(key))
-        hint = self._steer_hint
-        if hint is None:
-            return
-        hint_key = str(hint.get("objective") or "")
-        if hint_key and key and hint_key != key:
-            self._expire_steer("objective")
-            return
-        if self._steer_age(hint) >= self._config.steer_max_turns:
-            self._expire_steer("turns")
+        self._working_memory.sync_memory_lifecycle(objective_key, status, objective)
 
     def _format_steer_observation(self, steer: list[str] | None) -> str:
-        if steer:
-            return (
-                "!! HUMAN STEER (a person is watching — follow this instruction NOW, "
-                "above the GOAL): " + " | ".join(steer)
-            )
-        hint = self._steer_hint
-        if hint is None:
-            return ""
-        text = str(hint.get("text") or "")
-        age = self._steer_age(hint)
-        if hint.get("urgent"):
-            hint["urgent"] = False
-            return (
-                "!! HUMAN STEER (a person is watching — follow this instruction NOW, "
-                "above the GOAL): " + text
-            )
-        unit = "turn" if age == 1 else "turns"
-        return f"HUMAN HINT ({age} {unit} ago, human steer): {text}"
+        return self._working_memory.format_steer_observation(steer)
 
     def _note_index(self, raw: Any, count: int) -> tuple[int | None, dict[str, Any] | None]:
-        if raw is None:
-            return None, {"error": "note index is required"}
-        if type(raw) is not int:
-            return None, {"error": "note index must be an integer"}
-        index = raw
-        if index < 1 or index > count:
-            noun = "note" if count == 1 else "notes"
-            return None, {
-                "error": f"note index {index} is out of range; there are {count} {noun}"
-            }
-        return index, None
+        return validate_note_index(raw, count)
 
     def _tool_note(self, args: dict[str, Any] | str) -> dict[str, Any]:
-        if isinstance(args, str):
-            args = {"text": args}
-        if not isinstance(args, dict):
-            args = {}
-        op = str(args.get("op") or "add").strip().lower()
-        if op == "append":
-            op = "add"
-        text = self._normalize_note_text(str(args.get("text") or ""))
         with self._lock:
-            self._sync_records_from_notes()
-            if op == "add":
-                if text:
-                    self._note_records.append(self._new_note_record(text))
-                self._enforce_active_note_cap()
-                self._commit_note_records()
-                self._durable_memory_dirty = True
-                return {"saved": True}
-            if op not in {"replace", "delete"}:
-                return {"error": f"unknown note op: {op}"}
-            active = self._active_note_records()
-            index, error = self._note_index(args.get("index"), len(active))
-            if error is not None or index is None:
-                return error or {"error": "note index is required"}
-            target = active[index - 1]
-            record_at = next(
-                i for i, item in enumerate(self._note_records) if item is target
-            )
-            if op == "replace":
-                if not text:
-                    return {"error": "replace requires text"}
-                updated = [dict(item) for item in self._note_records]
-                updated[record_at] = self._new_note_record(text)
-                active_joined = "\n".join(
-                    item["text"]
-                    for item in updated
-                    if not self._record_is_archived(item)
-                ).strip()
-                if len(active_joined) > MAX_NOTES_CHARS:
-                    return {
-                        "error": (
-                            f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
-                        )
-                    }
-                self._note_records = updated
-                self._commit_note_records()
-                self._durable_memory_dirty = True
-                return {"replaced": index}
-            del self._note_records[record_at]
-            self._commit_note_records()
-            self._durable_memory_dirty = True
-            return {"deleted": index}
+            return self._working_memory.tool_note(args)
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         before = None
@@ -4245,135 +3653,29 @@ class GymAgent(PokemonAgent):
         return self._autoplay.autoplay_cutscene()
 
     def _parse_circuit_breaker(self, raw: Any) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        x, y = raw.get("x"), raw.get("y")
-        if not (isinstance(x, int) and isinstance(y, int) and x >= 0 and y >= 0):
-            return None
-        map_id = raw.get("map_id")
-        if map_id is not None and not isinstance(map_id, int):
-            return None
-        tx, ty = raw.get("tx"), raw.get("ty")
-        if tx is not None and not isinstance(tx, int):
-            tx = None
-        if ty is not None and not isinstance(ty, int):
-            ty = None
-        action = raw.get("action")
-        if not isinstance(action, str) or not action.strip():
-            action = "repeated overworld actions"
-        count = raw.get("count")
-        if not isinstance(count, int) or count < 1:
-            count = 1
-        idle = raw.get("idle")
-        if not isinstance(idle, int) or idle < 0:
-            idle = 0
-        map_name = raw.get("map_name")
-        return {
-            "map_id": map_id if isinstance(map_id, int) else None,
-            "map_name": map_name if isinstance(map_name, str) and map_name else None,
-            "x": x,
-            "y": y,
-            "tx": tx if isinstance(tx, int) and tx >= 0 else None,
-            "ty": ty if isinstance(ty, int) and ty >= 0 else None,
-            "action": action.strip()[:160],
-            "count": count,
-            "idle": idle,
-        }
+        return parse_circuit_breaker(raw)
 
     def _parse_legacy_breaker_line(self, line: str) -> dict[str, Any] | None:
-        match = _LEGACY_BREAKER_AT.search(line)
-        if match is None:
-            return None
-        map_name = match.group(3).strip() if match.group(3) else None
-        return {
-            "map_id": None,
-            "map_name": map_name,
-            "x": int(match.group(1)),
-            "y": int(match.group(2)),
-            "tx": None,
-            "ty": None,
-            "action": "repeated overworld actions",
-            "count": 10,
-            "idle": 0,
-        }
+        return parse_legacy_breaker_line(line)
 
     def _migrate_legacy_breaker_notes(self) -> None:
-        kept: list[str] = []
-        found: list[str] = []
-        for line in self._notes.splitlines():
-            if line.startswith(CIRCUIT_BREAKER_PREFIX):
-                found.append(line)
-            else:
-                kept.append(line)
-        if not found:
-            return
-        self._notes = "\n".join(kept).strip()
-        self._note_records = [
-            item
-            for item in self._note_records
-            if not str(item.get("text") or "").startswith(CIRCUIT_BREAKER_PREFIX)
-        ]
-        self._sync_records_from_notes()
-        self._durable_memory_dirty = True
-        if self._circuit_breaker_note is not None:
-            return
-        for line in reversed(found):
-            parsed = self._parse_legacy_breaker_line(line)
-            if parsed is not None:
-                self._circuit_breaker_note = parsed
-                return
+        self._diagnostics.migrate_legacy_breaker_notes()
 
     def _clear_circuit_breaker(self) -> None:
-        if self._circuit_breaker_note is None and not self._breaker_evidence:
-            return
-        self._circuit_breaker_note = None
-        self._breaker_evidence = ""
-        self._durable_memory_dirty = True
+        self._diagnostics.clear_circuit_breaker()
 
     def _breaker_map_matches(
         self, breaker: dict[str, Any], map_id: Any, map_name: Any
     ) -> bool:
-        recorded_id = breaker.get("map_id")
-        if isinstance(recorded_id, int) and isinstance(map_id, int):
-            return recorded_id == map_id
-        recorded_name = breaker.get("map_name")
-        if isinstance(recorded_name, str) and recorded_name and isinstance(map_name, str):
-            return recorded_name == map_name
-        return True
+        return breaker_map_matches(breaker, map_id, map_name)
 
     def _breaker_in_neighborhood(
         self, breaker: dict[str, Any], x: Any, y: Any
     ) -> bool:
-        if not (isinstance(x, int) and isinstance(y, int)):
-            return True
-        return (
-            abs(x - int(breaker["x"])) + abs(y - int(breaker["y"]))
-            <= CIRCUIT_BREAKER_NEIGHBORHOOD
-        )
+        return breaker_in_neighborhood(breaker, x, y)
 
     def _last_breaker_action(self) -> tuple[str, int | None, int | None]:
-        last = self._last_tool
-        if not last:
-            return "repeated overworld actions", None, None
-        name = str(last.get("name") or "")
-        raw_args = last.get("args")
-        args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
-        raw_result = last.get("result")
-        result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
-        summary = self._history_action_summary(
-            [{"tool": name, "args": args, "result": result}]
-        )
-        tx = ty = None
-        if name == "goto":
-            raw_x, raw_y = args.get("x"), args.get("y")
-            if isinstance(raw_x, int) and isinstance(raw_y, int):
-                tx, ty = raw_x, raw_y
-        if name == "note":
-            return "repeated overworld actions", None, None
-        if result.get("moved") is True or result.get("arrived") is True:
-            # A successful step is not the stall. Keep the target if this was goto.
-            return "repeated overworld actions", tx, ty
-        return (summary or name or "repeated overworld actions"), tx, ty
+        return self._diagnostics.last_breaker_action()
 
     def _sync_circuit_breaker(
         self,
@@ -4383,183 +3685,23 @@ class GymAgent(PokemonAgent):
         *,
         count_idle: bool = True,
     ) -> dict[str, Any] | None:
-        """Drop a breaker observation that live game state has made obsolete.
-
-        Hold through battle, dialogue, menus, cutscenes, and warps so the note
-        cannot flap off and on while the same stall is still in progress. Clear
-        when the player leaves the recorded map, walks outside the loop
-        neighborhood, or spends CIRCUIT_BREAKER_IDLE_TURNS settled overworld
-        observations nearby without that hover loop still being active.
-        """
-        self._migrate_legacy_breaker_notes()
-        breaker = self._circuit_breaker_note
-        if breaker is None:
-            return None
-        map_id = status.get("map_id")
-        map_name = status.get("map_name")
-        if not self._breaker_map_matches(breaker, map_id, map_name):
-            self._clear_circuit_breaker()
-            return None
-        warping = self._warp_in_progress()
-        if (
-            not warping
-            and isinstance(x, int)
-            and isinstance(y, int)
-            and not self._breaker_in_neighborhood(breaker, x, y)
-        ):
-            self._clear_circuit_breaker()
-            return None
-        if warping or status.get("battle") or self._loop_count_paused(status):
-            return breaker
-        if self._loop_streak > 0 and self._breaker_in_neighborhood(breaker, x, y):
-            if breaker.get("idle"):
-                breaker["idle"] = 0
-                self._durable_memory_dirty = True
-            return breaker
-        if not count_idle:
-            return breaker
-        idle = int(breaker.get("idle") or 0) + 1
-        breaker["idle"] = idle
-        self._durable_memory_dirty = True
-        if idle >= CIRCUIT_BREAKER_IDLE_TURNS:
-            self._clear_circuit_breaker()
-            return None
-        return breaker
+        return self._diagnostics.sync_circuit_breaker(
+            status, x, y, count_idle=count_idle
+        )
 
     def _format_circuit_breaker(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> str:
-        breaker = self._sync_circuit_breaker(status, x, y)
-        if breaker is None:
-            return ""
-        place = (
-            f"map {breaker['map_id']}"
-            if isinstance(breaker.get("map_id"), int)
-            else (breaker.get("map_name") or "unknown map")
-        )
-        line = (
-            f"{CIRCUIT_BREAKER_PREFIX} {place} ({breaker['x']},{breaker['y']})"
-        )
-        if isinstance(breaker.get("tx"), int) and isinstance(breaker.get("ty"), int):
-            line += f" target ({breaker['tx']},{breaker['ty']})"
-        action = breaker.get("action") or "repeated overworld actions"
-        count = int(breaker.get("count") or 1)
-        return f"{line} | action: {action} | count: {count}"
+        return self._diagnostics.format_circuit_breaker(status, x, y)
 
     def _sync_breaker_after_action(self, result: dict[str, Any]) -> None:
-        if self._circuit_breaker_note is None:
-            return
-        if result.get("entered_new_map"):
-            self._clear_circuit_breaker()
-            return
-        status = self._status()
-        x, y = self._position(status)
-        self._sync_circuit_breaker(status, x, y, count_idle=False)
+        self._diagnostics.sync_breaker_after_action(result)
 
     def _circuit_breaker(self, status: dict[str, Any]) -> bool:
-        """When the agent has looped for a long stretch, wipe parroting history
-        and keep a scoped factual observation plus a deterministic evidence summary."""
-        if self._loop_streak < 10:
-            return False
-        if status.get("battle") or self._loop_count_paused(status):
-            return False
-        state = self.state()
-        pokemon = state.get("pokemon") or {}
-        x, y = pokemon.get("x"), pokemon.get("y")
-        position = f"({x},{y}) on {status.get('map_name')}"
-        action, tx, ty = self._last_breaker_action()
-        streak = max(int(self._loop_streak), 1)
-        existing = self._circuit_breaker_note
-        count = streak
-        if (
-            existing is not None
-            and self._breaker_map_matches(
-                existing, status.get("map_id"), status.get("map_name")
-            )
-            and self._breaker_in_neighborhood(existing, x, y)
-            and existing.get("action") == action
-            and existing.get("tx") == tx
-            and existing.get("ty") == ty
-        ):
-            count = int(existing.get("count") or 0) + streak
-        record = {
-            "map_id": status.get("map_id") if isinstance(status.get("map_id"), int) else None,
-            "map_name": status.get("map_name")
-            if isinstance(status.get("map_name"), str)
-            else None,
-            "x": x if isinstance(x, int) else 0,
-            "y": y if isinstance(y, int) else 0,
-            "tx": tx,
-            "ty": ty,
-            "action": action,
-            "count": count,
-            "idle": 0,
-        }
-        if not (isinstance(x, int) and isinstance(y, int)):
-            record = None
-        evidence = self._breaker_evidence_summary(status)
-        with self._lock:
-            self._history = [self._history[0]] if self._history else []
-            self._migrate_legacy_breaker_notes()
-            # Keep every unrelated note. The breaker observation is separate
-            # from the scratchpad so note() cannot truncate or revive it.
-            self._circuit_breaker_note = record
-            self._breaker_evidence = evidence
-            self._durable_memory_dirty = True
-        self._loop_streak = 0
-        self.emit("lifecycle", {"status": "circuit_breaker", "position": position})
-        return True
+        return self._diagnostics.trigger_circuit_breaker(status)
 
     def _breaker_evidence_summary(self, status: dict[str, Any]) -> str:
-        current = self._current_objective_key(status)
-        completed = self._last_completed_objective or (
-            self._meta.state.reached[-1] if self._meta.state.reached else "none"
-        )
-        counts: dict[str, int] = {}
-        for action in self._recent_actions:
-            counts[action] = counts.get(action, 0) + 1
-        if counts:
-            ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-            pattern = "; ".join(f"{name} x{count}" for name, count in ranked[:4])
-        else:
-            action, _, _ = self._last_breaker_action()
-            pattern = f"{action} x{max(int(self._loop_streak), 1)}"
-        coords = [
-            (px, py)
-            for _map, px, py in self._recent_positions
-            if isinstance(px, int) and isinstance(py, int)
-        ]
-        if coords:
-            unique = len(set(coords))
-            xs = [item[0] for item in coords]
-            ys = [item[1] for item in coords]
-            spread = (
-                f"{unique} tiles, x {min(xs)}-{max(xs)}, y {min(ys)}-{max(ys)}"
-            )
-        else:
-            spread = "unknown"
-        archived = self._archived_note_count()
-        archived_bit = (
-            f"stale notes archived: {archived}"
-            if archived
-            else "stale notes archived: none"
-        )
-        map_name = status.get("map_name") or status.get("map_id") or "unknown"
-        if getattr(self._meta.config, "guidance_mode", "walkthrough") == "none":
-            return (
-                "BREAKER EVIDENCE: "
-                f"repeated actions: {pattern}; "
-                f"position spread: {spread} on {map_name}; "
-                f"{archived_bit}"
-            )
-        return (
-            "BREAKER EVIDENCE: "
-            f"current objective: {current}; "
-            f"last completed objective: {completed}; "
-            f"repeated actions: {pattern}; "
-            f"position spread: {spread} on {map_name}; "
-            f"{archived_bit}"
-        )
+        return self._diagnostics.breaker_evidence_summary(status)
 
     def _current_milestone_key(self) -> str | None:
         current = self._meta.current_milestone()
@@ -4656,6 +3798,8 @@ class GymAgent(PokemonAgent):
         # Human-in-the-loop: show a POSTed steer on this decision, then keep it
         # as an aged hint until the objective changes or the turn budget expires.
         steer = self.take_steering()
+        if not self._config.allow_human_steer:
+            steer = []
         if steer:
             self.emit("steering", {"message": " | ".join(steer)})
         self._memory_turn = int(self._memory_turn or 0) + 1
