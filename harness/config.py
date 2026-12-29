@@ -115,6 +115,7 @@ class HarnessConfig:
     rom_oracle_nav: bool = True
     strategy_prompt: bool = True
     guidance_mode: GuidanceMode = "walkthrough"
+    eval_goal: str | None = None
     auto_rollback: bool = True
     escalation_model: str | None = DEFAULT_OPENROUTER_ESCALATION_MODEL
     legacy_skips: bool = True
@@ -450,7 +451,7 @@ def _git_runtime_info(repo_root: Path = PROJECT_ROOT) -> tuple[str | None, bool 
 def build_run_manifest(
     config: HarnessConfig,
     *,
-    system_prompt: str,
+    system_prompt: str | None = None,
     tool_schemas: Any,
     resolved_model: str,
     rom_sha256: str | None = None,
@@ -459,8 +460,14 @@ def build_run_manifest(
     git_sha: str | None = None,
     git_dirty: bool | None = None,
 ) -> dict[str, Any]:
+    if system_prompt is None:
+        from harness.actions.registry import system_prompt_for_config
+
+        resolved_prompt = system_prompt_for_config(config)
+    else:
+        resolved_prompt = system_prompt
     config_dict = config.to_dict()
-    system_prompt_sha256 = _sha256_bytes(system_prompt.encode("utf-8"))
+    system_prompt_sha256 = _sha256_bytes(resolved_prompt.encode("utf-8"))
     tool_schemas_sha256 = _sha256_canonical_json(tool_schemas)
     comparability_payload = {
         "config": config.comparability_dict(),

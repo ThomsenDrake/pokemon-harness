@@ -12,6 +12,7 @@ from typing import Any, Callable
 from env.pokered_names import MAP_CONNECTIONS, MAP_NAMES, MAP_WARPS, MOVE_NAMES, SPECIES_NAMES
 from env.sprites_gen1 import read_map_objects
 from env.symbols import SymbolMap
+from env.text_gen1 import read_menu_state
 
 ReadByte = Callable[[int], int]
 
@@ -542,6 +543,10 @@ def read_game_status(
             out.update(_objective_flags(symbols, read_byte))
         except Exception as exc:
             out["objective_read_error"] = type(exc).__name__
+        try:
+            out["menu"] = read_menu_state(symbols, read_byte)
+        except Exception:
+            out["menu"] = None
     if started is False:
         # Keep the raw map_id for debugging; hide HUD fields that are not
         # meaningful until a session is actually running.
@@ -558,6 +563,7 @@ def read_game_status(
         out["bag_readable"] = False
         out["objects"] = []
         out["bg_objects"] = []
+        out["menu"] = None
         out.pop("pc_item_count", None)
     return out
 

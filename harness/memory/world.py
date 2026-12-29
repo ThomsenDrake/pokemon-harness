@@ -17,6 +17,18 @@ DELTA: dict[str, tuple[int, int]] = {
     "LEFT": (-1, 0),
     "RIGHT": (1, 0),
 }
+STEP_TO_CARDINAL: dict[str, str] = {
+    "UP": "north",
+    "DOWN": "south",
+    "LEFT": "west",
+    "RIGHT": "east",
+}
+OPPOSITE_CARDINAL: dict[str, str] = {
+    "north": "south",
+    "south": "north",
+    "east": "west",
+    "west": "east",
+}
 MAX_WALLS_PER_MAP = 200
 MAX_FAILED_GOTOS = 32
 MAX_FAILED_GOTO_LINES = 6
@@ -149,6 +161,40 @@ def parse_world(raw: Any) -> dict[int, dict[str, Any]]:
 
 def encode_warps(warps: Mapping[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {k: dict(v) for k, v in sorted(warps.items())}
+
+
+def encode_crossed_connections(
+    connections: Mapping[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    return {k: dict(v) for k, v in sorted(connections.items())}
+
+
+def parse_crossed_connections(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, dict):
+            continue
+        parts = key.split(",")
+        if len(parts) != 2:
+            continue
+        try:
+            int(parts[0])
+        except ValueError:
+            continue
+        direction = parts[1].strip().lower()
+        if direction not in OPPOSITE_CARDINAL:
+            continue
+        dst_map = value.get("map_id")
+        if not isinstance(dst_map, int):
+            continue
+        name = value.get("name")
+        parsed[f"{int(parts[0])},{direction}"] = {
+            "map_id": dst_map,
+            "name": name if isinstance(name, str) and name else f"map {dst_map}",
+        }
+    return parsed
 
 
 def parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
@@ -332,6 +378,7 @@ class WorldMemory:
         self.object_blockers: dict[int, list[dict[str, Any]]] = {}
         self.world: dict[int, dict[str, Any]] = {}
         self.warps: dict[str, dict[str, Any]] = {}
+        self.crossed_connections: dict[str, dict[str, Any]] = {}
         self.tiles: dict[int, set[tuple[int, int]]] = {}
         self.failed_gotos: list[dict[str, int]] = []
         self.pending_goto: dict[str, Any] | None = None
@@ -345,6 +392,7 @@ class WorldMemory:
         self.object_blockers = {}
         self.world = {}
         self.warps = {}
+        self.crossed_connections = {}
         self.tiles = {}
         self.failed_gotos = []
         self.pending_goto = None
@@ -355,6 +403,7 @@ class WorldMemory:
             "object_blockers": encode_object_blockers(self.object_blockers),
             "world": encode_world(self.world),
             "warps": encode_warps(self.warps),
+            "crossed_connections": encode_crossed_connections(self.crossed_connections),
             "tiles": encode_tiles(self.tiles),
             "failed_gotos": encode_failed_gotos(self.failed_gotos),
             "pending_goto": dict(self.pending_goto) if self.pending_goto else None,
@@ -369,6 +418,9 @@ class WorldMemory:
         if isinstance(raw_world, dict):
             self.world = parse_world(raw_world)
         self.warps = parse_warps(data.get("warps"))
+        self.crossed_connections = parse_crossed_connections(
+            data.get("crossed_connections")
+        )
         self.tiles = parse_tiles(data.get("tiles"))
         self.failed_gotos = parse_failed_gotos(data.get("failed_gotos"))
         self.pending_goto = parse_pending_goto(data.get("pending_goto"))
@@ -376,18 +428,76 @@ class WorldMemory:
     def visited_map_ids(self) -> set[int]:
         return set(self.world)
 
-    def discovered_connections(self, map_id: int) -> dict[str, str]:
-        entry = self.world.get(map_id)
-        if not isinstance(entry, dict):
-            return {}
-        conns = entry.get("connections")
-        if not isinstance(conns, dict):
-            return {}
-        return {
-            str(direction): str(dest)
-            for direction, dest in conns.items()
-            if isinstance(direction, str) and isinstance(dest, str)
+    def record_connection(
+        self,
+        src_map: int,
+        direction: str,
+        dst_map: int,
+        dst_name: str,
+        *,
+        src_name: str | None = None,
+        on_discovery: Callable[[], None] | None = None,
+    ) -> bool:
+        cardinal = STEP_TO_CARDINAL.get(direction.upper(), direction.lower())
+        if cardinal not in OPPOSITE_CARDINAL or src_map == dst_map:
+            return False
+        key = f"{src_map},{cardinal}"
+        is_new = key not in self.crossed_connections
+        resolved_dst = dst_name.strip() if isinstance(dst_name, str) and dst_name.strip() else f"map {dst_map}"
+        self.crossed_connections[key] = {
+            "map_id": dst_map,
+            "name": resolved_dst,
         }
+        reverse_dir = OPPOSITE_CARDINAL[cardinal]
+        reverse_key = f"{dst_map},{reverse_dir}"
+        resolved_src = (
+            src_name.strip()
+            if isinstance(src_name, str) and src_name.strip()
+            else f"map {src_map}"
+        )
+        if reverse_key not in self.crossed_connections:
+            self.crossed_connections[reverse_key] = {
+                "map_id": src_map,
+                "name": resolved_src,
+            }
+        if is_new and on_discovery is not None:
+            on_discovery()
+        self._mark_dirty()
+        return is_new
+
+    def discovered_connection_name(self, map_id: Any, direction: str) -> str | None:
+        if not isinstance(map_id, int) or not isinstance(direction, str):
+            return None
+        cardinal = STEP_TO_CARDINAL.get(direction.upper(), direction.lower())
+        record = self.crossed_connections.get(f"{map_id},{cardinal}")
+        if not isinstance(record, dict):
+            return None
+        name = record.get("name")
+        if isinstance(name, str) and name:
+            return name
+        dst_map = record.get("map_id")
+        return f"map {dst_map}" if isinstance(dst_map, int) else None
+
+    def discovered_connections(self, map_id: int) -> dict[str, str]:
+        out: dict[str, str] = {}
+        entry = self.world.get(map_id)
+        if isinstance(entry, dict):
+            conns = entry.get("connections")
+            if isinstance(conns, dict):
+                for direction, dest in conns.items():
+                    if isinstance(direction, str) and isinstance(dest, str):
+                        out[direction] = dest
+        prefix = f"{map_id},"
+        for key, record in self.crossed_connections.items():
+            if not key.startswith(prefix):
+                continue
+            parts = key.split(",")
+            if len(parts) != 2:
+                continue
+            name = record.get("name")
+            if isinstance(name, str) and name:
+                out[parts[1]] = name
+        return out
 
     def discovered_warps_from(self, map_id: int) -> dict[tuple[int, int], dict[str, Any]]:
         prefix = f"{map_id},"
@@ -425,6 +535,7 @@ class WorldMemory:
         turn_counter: int = 0,
         on_discovery: Callable[[], None] | None = None,
         emit: Callable[[str, dict[str, Any]], Any] | None = None,
+        rom_oracle_nav: bool = True,
     ) -> bool:
         """Record the current map in structured world memory; returns True on first discovery."""
         map_id = status.get("map_id")
@@ -456,13 +567,19 @@ class WorldMemory:
                     },
                 )
         entry["visits"] += 1
-        conns = status.get("connections") or {}
-        if conns:
-            entry["connections"].update(conns)
+        if rom_oracle_nav:
+            conns = status.get("connections") or {}
+            if conns:
+                entry["connections"].update(conns)
         self._mark_dirty()
         return discovered
 
-    def format_visited_maps(self, status: Mapping[str, Any]) -> str:
+    def format_visited_maps(
+        self,
+        status: Mapping[str, Any],
+        *,
+        rom_oracle_nav: bool = True,
+    ) -> str:
         if not self.world:
             return ""
         visited_names = {
@@ -485,13 +602,20 @@ class WorldMemory:
         map_id = status.get("map_id")
         if isinstance(map_id, int) and map_id in self.world:
             add(self.world[map_id].get("name"))
-            for dest in (self.world[map_id].get("connections") or {}).values():
+            if rom_oracle_nav:
+                for dest in (self.world[map_id].get("connections") or {}).values():
+                    add(dest)
+            else:
+                for dest in self.discovered_connections(map_id).values():
+                    add(dest)
+                for dest_info in self.discovered_warps_from(map_id).values():
+                    add(dest_info.get("name"))
+        if rom_oracle_nav:
+            for dest in (status.get("connections") or {}).values():
                 add(dest)
-        for dest in (status.get("connections") or {}).values():
-            add(dest)
-        for exit_tile in status.get("exits") or []:
-            if isinstance(exit_tile, dict):
-                add(exit_tile.get("to"))
+            for exit_tile in status.get("exits") or []:
+                if isinstance(exit_tile, dict):
+                    add(exit_tile.get("to"))
         count = len(self.world)
         noun = "map" if count == 1 else "maps"
         if nearby:

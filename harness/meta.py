@@ -231,6 +231,7 @@ BADGE_ORDER: tuple[str, ...] = (
 _HALL_OF_FAME_MAPS = frozenset({118, 336})
 _CHAMPION_ROOM_MAPS = frozenset({120, 335})
 END_GOAL = "End goal: beat the Elite Four."
+DEFAULT_EVAL_GOAL = "Beat the Pokemon League (8 Badges + Elite Four + Champion)"
 # Badge / league goals stay coarse so the observation stays cheap.
 POST_BOULDER_MILESTONES: list[Milestone] = [
     Milestone(
@@ -584,6 +585,7 @@ class MetaConfig:
     max_rollbacks_per_milestone: int = 2
     auto_rollback: bool = True
     guidance_mode: GuidanceMode = "walkthrough"
+    eval_goal: str | None = None
     stop_after_badge: int | None = None
     _resolve_default_escalation: bool = field(default=True, repr=False, compare=False)
 
@@ -607,6 +609,7 @@ class MetaConfig:
             escalation_model=config.resolved_escalation_model(),
             auto_rollback=config.auto_rollback,
             guidance_mode=config.guidance_mode,
+            eval_goal=config.eval_goal,
             stop_after_badge=config.stop_after_badge,
             _resolve_default_escalation=False,
         )
@@ -1205,10 +1208,14 @@ class MetaHarness:
             guidance.error = type(exc).__name__
         return guidance.last_objective
 
+    def _resolved_eval_goal(self) -> str:
+        configured = (self.config.eval_goal or "").strip()
+        return configured or DEFAULT_EVAL_GOAL
+
     def goal(self, status: Status | None = None) -> str:
         mode = self.config.guidance_mode
         if mode == "none":
-            return ""
+            return self._resolved_eval_goal()
         milestone = self._milestones.current_milestone(status)
         snapshot = status if status is not None else self._milestones._last_status
         if mode == "chapter":
@@ -1231,7 +1238,7 @@ class MetaHarness:
     ) -> str:
         mode = self.config.guidance_mode
         if mode == "none":
-            return ""
+            return f"GOAL: {self._resolved_eval_goal()}"
         if mode == "chapter":
             milestone = self._milestones.current_milestone(status)
             chapter = _chapter_for_milestone(milestone, status)

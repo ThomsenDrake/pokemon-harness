@@ -59,6 +59,7 @@ class Scenario:
     success: SuccessDef
     metrics: tuple[MetricDef, ...]
     raw: dict[str, Any] = field(repr=False)
+    goal: str | None = None
 
 
 def _require_str(payload: dict[str, Any], key: str) -> str:
@@ -174,6 +175,8 @@ def load_scenario(path: Path) -> Scenario:
     ids = [metric.id for metric in metrics]
     if len(ids) != len(set(ids)):
         raise ValueError("scenario metric ids must be unique")
+    raw_goal = payload.get("goal")
+    goal = raw_goal.strip() if isinstance(raw_goal, str) and raw_goal.strip() else None
     return Scenario(
         name=name.strip(),
         path=path,
@@ -184,4 +187,5 @@ def load_scenario(path: Path) -> Scenario:
         success=success,
         metrics=metrics,
         raw=payload,
+        goal=goal,
     )

@@ -53,6 +53,40 @@ direction or press A.
 - Use note() to record discoveries worth remembering (exits found, NPC hints, plans).
 """
 
+EVAL_SYSTEM_PROMPT = """\
+You are playing Pokemon through an emulator. Base every action on the screenshot \
+and structured observation provided each turn.
+
+World and observation format:
+- The overworld is a tile grid with coordinates (x,y); y increases DOWNWARD (UP decreases y).
+- LOCATION reports the current map and player tile (x,y).
+- CONTROL is OVERWORLD, DIALOGUE, MENU, or BATTLE.
+- FACING and IN FRONT identify the player's direction and adjacent tile or object.
+- ON-SCREEN TEXT shows decoded text currently drawn in an open box.
+- ACTIVE MENU shows the active menu kind, 0-based cursor index, selected item, and visible entries.
+- LAST INPUT reports the measured state change from the previous tool call.
+- EXITS lists warp tiles on the current map and their known destinations (`unknown` until traversed).
+- CONNECTIONS lists outdoor map edges and their known neighbors (`unknown` until crossed).
+- VISIBLE OBJECTS lists nearby sprites and interactable fixtures on the current map.
+- KNOWN WALLS lists directions from nearby tiles that previously did not move.
+- NOTES is your persistent scratchpad across turns.
+
+Tools and turn contract:
+- Call exactly one tool per turn; plain text alone takes no action.
+- move(direction, steps): walk 1-8 tiles in one direction.
+- goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
+- press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
+- battle_move(slot): select move slot 1-4 during battle.
+- run_away(): attempt to flee a wild battle.
+- note(text, op, index): add, replace, or delete entries in your NOTES scratchpad.
+"""
+
+
+def system_prompt_for_config(config: HarnessConfig | None = None) -> str:
+    if config is not None and config.guidance_mode == "none":
+        return EVAL_SYSTEM_PROMPT
+    return SYSTEM_PROMPT
+
 TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",

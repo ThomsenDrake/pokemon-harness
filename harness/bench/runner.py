@@ -232,6 +232,7 @@ def run_trial(
         sav_writeback=sav_writeback,
         model=model,
         turns=max_turns,
+        eval_goal=scenario.goal,
     )
     chosen_model = bench_config.resolved_model()
 

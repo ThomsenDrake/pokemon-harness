@@ -132,6 +132,7 @@ def build_bench_config(
     sav_writeback: Path | None,
     model: str | None,
     turns: int,
+    eval_goal: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> HarnessConfig:
     source = os.environ if environ is None else environ
@@ -155,4 +156,6 @@ def build_bench_config(
     }
     if model:
         overrides["model"] = model
+    if eval_goal:
+        overrides["eval_goal"] = eval_goal
     return HarnessConfig.from_env(filtered, **overrides)

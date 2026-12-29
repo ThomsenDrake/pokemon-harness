@@ -41,6 +41,7 @@ DURABLE_KEYS = (
     "object_blockers",
     "world",
     "warps",
+    "crossed_connections",
     "tiles",
     "failed_gotos",
     "pending_goto",
@@ -302,6 +303,11 @@ def durable_payload(
         ),
         "world": history.get("world") if isinstance(history.get("world"), dict) else {},
         "warps": history.get("warps") if isinstance(history.get("warps"), dict) else {},
+        "crossed_connections": (
+            history.get("crossed_connections")
+            if isinstance(history.get("crossed_connections"), dict)
+            else {}
+        ),
         "tiles": history.get("tiles") if isinstance(history.get("tiles"), dict) else {},
         "failed_gotos": (
             history.get("failed_gotos") if isinstance(history.get("failed_gotos"), list) else []
@@ -398,6 +404,11 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         "world": payload.get("world") if isinstance(payload.get("world"), dict) else {},
         "warps": payload.get("warps") if isinstance(payload.get("warps"), dict) else {},
+        "crossed_connections": (
+            payload.get("crossed_connections")
+            if isinstance(payload.get("crossed_connections"), dict)
+            else {}
+        ),
         "tiles": payload.get("tiles") if isinstance(payload.get("tiles"), dict) else {},
         "failed_gotos": (
             payload.get("failed_gotos") if isinstance(payload.get("failed_gotos"), list) else []

@@ -334,6 +334,8 @@ class AutoplayController:
         )
 
     def observation_save_hints(self, state: Mapping[str, Any]) -> list[str]:
+        if self._config.guidance_mode == "none":
+            return []
         if not self.battery_save_for_run(state):
             return []
         hints = [SAVE_MENU_HINT]

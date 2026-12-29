@@ -37,7 +37,7 @@ from harness.actions.pathfinding import (
     unexplored_edges,
     warp_tiles,
 )
-from harness.memory.world import WorldMemory
+from harness.memory.world import STEP_TO_CARDINAL, WorldMemory
 from harness.runtime.autoplay import (
     BIT_DISABLE_JOYPAD,
     BIT_EXITING_DOOR,
@@ -156,6 +156,10 @@ def _default_false_status(_status: dict[str, Any]) -> bool:
     return False
 
 
+def _default_true() -> bool:
+    return True
+
+
 def _default_suppress_nudge(
     _after: dict[str, Any], _map_id: Any, _tx: int, _ty: int
 ) -> bool:
@@ -210,6 +214,7 @@ class NavigationEnv:
     record_tile_visit: Callable[[dict[str, Any] | None], None] | None = None
     facing_direction: Callable[[], str | None] | None = None
     text_box_holds_control: Callable[[dict[str, Any] | None], bool] | None = None
+    rom_oracle_nav: Callable[[], bool] = _default_true
 
 
 class NavigationController:
@@ -717,6 +722,24 @@ class NavigationController:
             src_status, src_xy[0], src_xy[1], direction
         )
         if src_tile is None:
+            after = self._env.status()
+            dst_map = after.get("map_id")
+            if (
+                isinstance(dst_map, int)
+                and dst_map != src_map
+                and isinstance(direction, str)
+                and direction in STEP_TO_CARDINAL
+            ):
+                dst_name = str(after.get("map_name") or f"map {dst_map}")
+                src_name = str(src_status.get("map_name") or f"map {src_map}")
+                self._world.record_connection(
+                    src_map,
+                    STEP_TO_CARDINAL[direction],
+                    dst_map,
+                    dst_name,
+                    src_name=src_name,
+                    on_discovery=self._env.on_discovery,
+                )
             return
         if self._env.status().get("map_id") == src_map:
             if not self.should_wait_for_pending_warp(src_status, src_xy, direction):
@@ -1067,6 +1090,8 @@ class NavigationController:
         self, status: dict[str, Any], x: Any, y: Any
     ) -> dict[str, Any] | None:
         """Multi-map labels when ROM geography is present. Cached per pose/walls."""
+        if not self._env.rom_oracle_nav():
+            return None
         geography = status.get("geography")
         map_id = status.get("map_id")
         if (
@@ -1185,12 +1210,12 @@ class NavigationController:
                             extra_points=((ex, ey),),
                         )
         parts: list[str] = []
+        oracle_nav = self._env.rom_oracle_nav()
         suppress_untaken = self._env.objective_targets_current_map(status)
         map_id = status.get("map_id")
-        geography = status.get("geography")
-        entry = self.outside_entry(map_id)
+        geography = status.get("geography") if oracle_nav else None
+        entry = self.outside_entry(map_id) if oracle_nav else None
         for exit_tile in exits[:10]:
-            dest = exit_tile["to"]
             ex, ey = exit_tile.get("x"), exit_tile.get("y")
             described = None
             learned = (
@@ -1200,18 +1225,24 @@ class NavigationController:
                 and isinstance(ey, int)
                 else None
             )
-            if (
-                dest == "outside"
-                and not learned
-                and isinstance(geography, dict)
-                and isinstance(map_id, int)
-                and isinstance(ex, int)
-                and isinstance(ey, int)
-            ):
-                described = describe_outside_warp(
-                    geography, map_id=map_id, x=ex, y=ey, entry=entry
-                )
-                dest = format_outside_warp(described)
+            if oracle_nav:
+                dest = exit_tile["to"]
+                if (
+                    dest == "outside"
+                    and not learned
+                    and isinstance(geography, dict)
+                    and isinstance(map_id, int)
+                    and isinstance(ex, int)
+                    and isinstance(ey, int)
+                ):
+                    described = describe_outside_warp(
+                        geography, map_id=map_id, x=ex, y=ey, entry=entry
+                    )
+                    dest = format_outside_warp(described)
+            elif learned:
+                dest = str(learned.get("name") or f"map {learned.get('map_id')}")
+            else:
+                dest = "unknown"
             item = f"({exit_tile['x']},{exit_tile['y']}) -> {dest}"
             if isinstance(ex, int) and isinstance(ey, int):
                 if nav is not None and (ex, ey) in (nav.get("exits") or {}):
@@ -1269,8 +1300,15 @@ class NavigationController:
                     extra_points=points,
                 )
         parts: list[str] = []
+        oracle_nav = self._env.rom_oracle_nav()
+        map_id = status.get("map_id")
         for direction, name in conns.items():
-            item = f"{direction} -> {name}"
+            if oracle_nav:
+                shown_name = name
+            else:
+                discovered = self._world.discovered_connection_name(map_id, direction)
+                shown_name = discovered if discovered is not None else "unknown"
+            item = f"{direction} -> {shown_name}"
             if nav is not None and direction in (nav.get("connections") or {}):
                 item += format_label(nav["connections"][direction], connection=True)
             elif reachable is not None:

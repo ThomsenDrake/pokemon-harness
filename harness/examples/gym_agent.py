@@ -10,12 +10,14 @@ from harness.actions.navigation import BIT_TRAINER_BATTLE
 from harness.actions.pathfinding import astar, reachable_tiles, unexplored_edges
 from harness.actions.raw import RawActionController, RawActionEnv
 from harness.actions.registry import (
+    EVAL_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     TOOLS,
     TRUNCATION_RETRY_PROMPT,
     ToolRegistry,
     ToolRegistryEnv,
     parse_text_tool_call,
+    system_prompt_for_config,
 )
 from harness.config import HarnessConfig
 from harness.llm import (
@@ -104,6 +106,7 @@ __all__ = [
     "CIRCUIT_BREAKER_PREFIX",
     "DEFAULT_INGAME_SAVE_INTERVAL_SEC",
     "DEFAULT_STEER_MAX_TURNS",
+    "EVAL_SYSTEM_PROMPT",
     "GymAgent",
     "HarnessConfig",
     "LLMClient",
@@ -146,6 +149,7 @@ __all__ = [
     "provider_from_env",
     "reachable_tiles",
     "replay_assistant_content",
+    "system_prompt_for_config",
     "time",
     "unexplored_edges",
 ]
