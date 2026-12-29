@@ -202,7 +202,8 @@ class EvalGymAgent(GymAgent):
         x, y = pokemon.get("x"), pokemon.get("y")
         objective = None
         try:
-            current = self._meta.objective(status, set(self._world))
+            selector = getattr(self._meta, "select_objective", self._meta.objective)
+            current = selector(status, set(self._world))
             objective = current.key if current is not None else self._meta.guidance.key
         except Exception:
             objective = self._meta.guidance.key

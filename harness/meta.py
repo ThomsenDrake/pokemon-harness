@@ -1,42 +1,40 @@
-"""Meta-harness: progress tracking, curriculum, checkpointing, and recovery.
+"""Meta-harness: read-only milestone tracking plus opt-in recovery supervision.
 
-Wraps an agent's run with game-aware supervision derived from RAM (via the env
-`status` block), independent of what the LLM believes is happening:
+Splits game-aware supervision derived from RAM (via the env `status` block)
+into two explicit collaborators composed behind `MetaHarness`:
 
-- **Milestones**: an ordered journey (bedroom -> ... -> Boulder Badge, then
-  the remaining badges, Elite Four, and Champion). Each newly reached
-  milestone emits a `milestone` trace event and saves an auto-checkpoint, so
-  any point of real progress can be revisited or branched.
-- **Curriculum**: the current milestone carries a concrete goal prompt the
-  agent injects into its observation, so the LLM always has a near-term
-  objective instead of a vague "play the game". After the first badge, the
-  current milestone is chosen from game state (party, map, badge flags, and
-  Champion state), not from a turn counter, so a Continue from a save resumes
-  on the right goal. Gen 1 story steps (starter, Oak's Parcel, Pokédex, gyms)
-  follow the event flags and bag the observation already reads; a reached
-  list restored from memory cannot override those flags.
-- **Recovery**: detects party wipes (blackout) and prolonged lack of progress,
-  and rolls the emulator + agent memory back to the last milestone checkpoint
-  (bounded per milestone so it cannot loop forever).
-- **Model routing**: cheap model by default, optional escalation model while
-  stuck.
-- **Budget**: hard USD ceiling for the run.
-
-The class is deliberately agent-facing (composition, not inheritance): the
-agent calls `observe()` once per turn and consults `goal()` / `model()`.
+- **`MilestoneTracker`** (read-only telemetry & progression): owns Gen 1 and
+  FRLG milestone definitions, ordered progression & RAM catch-up, story-flag
+  reconciliation, blackout detection, `stop_after_badge` detection, and
+  read-only `milestone` trace event emission. Has zero checkpoint/rollback
+  logic and zero LLM model-switching logic.
+- **`RollbackSupervisor`** (opt-in assisted recovery & model escalation): owns
+  savestate checkpoint saves, blackout/stagnation auto-rollback (gated by
+  `auto_rollback`), rollback budgets, and turn-threshold model escalation
+  (gated by `escalation_model`).
+- **`MetaHarness`** (backward-compatible facade): composes `MilestoneTracker`
+  and `RollbackSupervisor`, and gates walkthrough/chapter/none guidance via
+  `guidance_mode`.
 """
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from harness.objectives import Guidance, Objective, select
 
 if TYPE_CHECKING:
-    from harness.config import HarnessConfig
+    from harness.config import GuidanceMode, HarnessConfig
 
 Status = dict[str, Any]
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
 
 
 def _map_id(status: Status) -> int | None:
@@ -585,9 +583,15 @@ class MetaConfig:
     rollback_after_turns: int = 70
     max_rollbacks_per_milestone: int = 2
     auto_rollback: bool = True
+    guidance_mode: GuidanceMode = "walkthrough"
+    stop_after_badge: int | None = None
     _resolve_default_escalation: bool = field(default=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.guidance_mode not in ("none", "chapter", "walkthrough"):
+            raise ValueError(f"Unknown guidance_mode: {self.guidance_mode!r}")
+        if self.stop_after_badge is not None and self.stop_after_badge < 1:
+            raise ValueError("stop_after_badge must be >= 1")
         if self.escalation_model is None and self._resolve_default_escalation:
             object.__setattr__(
                 self,
@@ -602,8 +606,28 @@ class MetaConfig:
             overworld_model=config.resolved_model(),
             escalation_model=config.resolved_escalation_model(),
             auto_rollback=config.auto_rollback,
+            guidance_mode=config.guidance_mode,
+            stop_after_badge=config.stop_after_badge,
             _resolve_default_escalation=False,
         )
+
+
+def _resolve_meta_config(config: MetaConfig | HarnessConfig | None) -> MetaConfig:
+    if config is None:
+        return MetaConfig()
+    if isinstance(config, MetaConfig):
+        return config
+    return MetaConfig.from_harness_config(config)
+
+
+def _chapter_for_milestone(milestone: Milestone | None, status: Status) -> str:
+    if milestone is None or _champion_beaten(status):
+        return "League complete"
+    if milestone.key in {"elite-four", "champion"}:
+        return "Elite Four"
+    if milestone.key in POST_BOULDER_KEYS:
+        return milestone.label
+    return "Boulder Badge"
 
 
 @dataclass
@@ -618,35 +642,40 @@ class MetaState:
     turn_at_milestone: dict[str, int] = field(default_factory=dict)
 
 
-class MetaHarness:
-    """Per-run supervisor. The owning agent calls `observe()` once per turn."""
+@dataclass(frozen=True)
+class MilestoneObservation:
+    newly_reached: tuple[tuple[int, Milestone], ...] = ()
+    inferred_reached: tuple[tuple[int, Milestone], ...] = ()
+    progressed: bool = False
+    blackout_started: bool = False
+    blackout_respawned: bool = False
+    wipe_pending: bool = False
+    stop_after_badge_reached: bool = False
+    current_milestone: Milestone | None = None
+
+
+class MilestoneTracker:
+    """Read-only milestone progression, blackout, and stop-after-badge telemetry."""
 
     def __init__(
         self,
         *,
         emit: Callable[[str, dict[str, Any]], None],
-        save_checkpoint: Callable[[str], Any],
-        load_checkpoint: Callable[[str], Any],
-        config: MetaConfig | HarnessConfig | None = None,
         milestones: list[Milestone] | None = None,
+        stop_after_badge: int | None = None,
+        state: MetaState | None = None,
     ) -> None:
         self._emit = emit
-        self._save = save_checkpoint
-        self._load = load_checkpoint
-        if config is None:
-            self.config = MetaConfig()
-        elif isinstance(config, MetaConfig):
-            self.config = config
-        else:
-            self.config = MetaConfig.from_harness_config(config)
-        self.state = MetaState()
-        # Milestone journey (defaults to Pokemon Red/Blue; swap to FRLG_MILESTONES for
-        # Fire Red). Same keys/labels across generations so the UI journey tracker works.
-        self.milestones = milestones if milestones is not None else MILESTONES
+        self.definitions: list[Milestone] = milestones if milestones is not None else MILESTONES
+        self.stop_after_badge = stop_after_badge
+        self.state = state if state is not None else MetaState()
         self._last_status: Status = {}
-        self.guidance = Guidance()
 
-    # ── persistence (rides along in checkpoint sidecars) ─────────────
+    def __iter__(self) -> Iterator[Milestone]:
+        return iter(self.definitions)
+
+    def __len__(self) -> int:
+        return len(self.definitions)
 
     def serialize(self) -> dict[str, Any]:
         s = self.state
@@ -660,35 +689,143 @@ class MetaHarness:
     def restore(self, data: dict[str, Any]) -> None:
         if not isinstance(data, dict):
             return
-        self.guidance = Guidance()
         self.state.reached = [k for k in data.get("reached", []) if isinstance(k, str)]
         self.state.turns = int(data.get("turns", 0))
         self.state.turns_since_progress = 0
         self.state.cost_at_milestone = dict(data.get("cost_at_milestone", {}))
         self.state.turn_at_milestone = dict(data.get("turn_at_milestone", {}))
 
-    # ── per-turn supervision ──────────────────────────────────────────
+    def note_status(self, status: Status) -> None:
+        self._last_status = status
+        self.reconcile_story_milestones(status)
 
-    def observe(self, status: Status, run_cost_usd: float) -> dict[str, Any]:
-        """Update progress; returns {'rolled_back': bool, 'over_budget': bool}."""
+    def reconcile_story_milestones(self, status: Status) -> list[str]:
+        """Drop reached milestones that live event flags / badges contradict."""
+        dropped = contradicted_reached_keys(status, self.state.reached)
+        if not dropped:
+            return []
+        drop_set = set(dropped)
+        self.state.reached = [key for key in self.state.reached if key not in drop_set]
+        reasons: list[str] = []
+        story = _story(status)
+        if "get-starter" in drop_set:
+            reasons.append("starter flag 0x22 is unset")
+        if "deliver-parcel" in drop_set:
+            reasons.append("Oak got parcel flag 0x38 is unset and the Pokedex is not held")
+        if any(key.endswith("-badge") or key in {"elite-four", "champion"} for key in drop_set):
+            reasons.append("badge/gym flags do not match the reached list")
+        if story is None and "deliver-parcel" not in drop_set and "get-starter" not in drop_set:
+            reasons.append("badge flags contradict memory")
+        detail = "; ".join(reasons) if reasons else "game flags contradict memory"
+        self._emit(
+            "warning",
+            {
+                "message": (
+                    f"Unmarked milestones {dropped}: {detail}. "
+                    "Event flags win over restored memory."
+                )
+            },
+        )
+        return dropped
+
+    def should_stop_after_badge(
+        self,
+        status: Status | None = None,
+        *,
+        stop_after_badge: int | None = None,
+    ) -> bool:
+        target = self.stop_after_badge if stop_after_badge is None else stop_after_badge
+        if target is None:
+            return False
+        snapshot = status if status is not None else self._last_status
+        if not snapshot:
+            return False
+        return len(_owned_badges(snapshot)) >= target or _champion_beaten(snapshot)
+
+    def emit_milestone(
+        self,
+        index: int,
+        milestone: Milestone,
+        run_cost_usd: float,
+        *,
+        checkpoint: str | None = None,
+    ) -> None:
+        self._emit(
+            "milestone",
+            {
+                "key": milestone.key,
+                "label": milestone.label,
+                "index": index,
+                "total": len(self.definitions),
+                "turn": self.state.turns,
+                "run_cost_usd": round(run_cost_usd, 4),
+                "checkpoint": checkpoint,
+            },
+        )
+
+    def _record_milestone(
+        self,
+        index: int,
+        milestone: Milestone,
+        run_cost_usd: float,
+        *,
+        emit: bool,
+    ) -> None:
+        s = self.state
+        s.reached.append(milestone.key)
+        s.turns_since_progress = 0
+        s.cost_at_milestone[milestone.key] = round(run_cost_usd, 4)
+        s.turn_at_milestone[milestone.key] = s.turns
+        if emit:
+            self.emit_milestone(index, milestone, run_cost_usd, checkpoint=None)
+
+    def _catch_up_from_game_state(
+        self,
+        status: Status,
+        run_cost_usd: float,
+        *,
+        emit_milestones: bool,
+    ) -> list[tuple[int, Milestone]]:
+        proven = ram_proven_milestones(status)
+        if not proven:
+            return []
+        done = set(self.state.reached)
+        first = next((milestone for milestone in self.definitions if milestone.key not in done), None)
+        if first is None or first.key not in proven:
+            return []
+        try:
+            arriving = bool(first.check(status, done))
+        except Exception:
+            arriving = False
+        if arriving:
+            return []
+        inferred: list[tuple[int, Milestone]] = []
+        for index, milestone in enumerate(self.definitions):
+            if milestone.key in done:
+                continue
+            if milestone.key not in proven:
+                break
+            inferred.append((index, milestone))
+            done.add(milestone.key)
+        for index, milestone in inferred:
+            self._record_milestone(index, milestone, run_cost_usd, emit=emit_milestones)
+        return inferred
+
+    def observe(
+        self,
+        status: Status,
+        run_cost_usd: float = 0.0,
+        *,
+        emit_milestones: bool = True,
+        on_inferred: Callable[[list[tuple[int, Milestone]]], None] | None = None,
+        on_reached: Callable[[int, Milestone], None] | None = None,
+    ) -> MilestoneObservation:
         s = self.state
         self._last_status = status
         self.reconcile_story_milestones(status)
         s.turns += 1
         s.turns_since_progress += 1
-        done = set(s.reached)
 
-        # Wipe recovery takes precedence over milestone scanning: a blackout
-        # respawn can land on a milestone map (e.g. back in Pallet Town) and
-        # must not be celebrated as progress.
-        #
-        # Ignore fainting *during* a battle: a Pokemon at 0 HP mid-fight (or a
-        # lost battle) is not a blackout — Gen 1 only blacks you out when the
-        # whole party is down in the overworld. Treating the rival-battle loss
-        # as a wipe would roll back and discard a freshly caught starter.
-        # Only count genuinely owned Pokemon (level >= 1): a mid-acquisition
-        # party-count flicker leaves a level-0 / species "#0" slot with 0 HP
-        # that would otherwise read as a wipe.
         real_party = [mon for mon in _party(status) if (mon.get("level") or 0) >= 1]
         in_battle = bool(status.get("battle"))
         all_fainted = (
@@ -699,25 +836,37 @@ class MetaHarness:
         if all_fainted and not s.wipe_pending:
             s.wipe_pending = True
             self._emit("warning", {"message": "party wiped — blackout incoming"})
-        elif s.wipe_pending and real_party and any((mon.get("hp") or 0) > 0 for mon in real_party):
+            return MilestoneObservation(
+                blackout_started=True,
+                wipe_pending=True,
+                stop_after_badge_reached=self.should_stop_after_badge(status),
+                current_milestone=self.current_milestone(status),
+            )
+        if s.wipe_pending and real_party and any((mon.get("hp") or 0) > 0 for mon in real_party):
             s.wipe_pending = False
-            rolled = self._rollback("blacked out (party wipe)")
-            return {
-                "rolled_back": rolled,
-                "over_budget": run_cost_usd >= self.config.budget_usd,
-            }
-
-        # A fainted party is about to black out. Do not treat the wipe map as
-        # journey progress or replace the last real checkpoint.
+            return MilestoneObservation(
+                blackout_respawned=True,
+                wipe_pending=False,
+                stop_after_badge_reached=self.should_stop_after_badge(status),
+                current_milestone=self.current_milestone(status),
+            )
         if s.wipe_pending:
-            return {
-                "rolled_back": False,
-                "over_budget": run_cost_usd >= self.config.budget_usd,
-            }
+            return MilestoneObservation(
+                wipe_pending=True,
+                stop_after_badge_reached=self.should_stop_after_badge(status),
+                current_milestone=self.current_milestone(status),
+            )
 
-        progressed = self._catch_up_from_game_state(status, run_cost_usd)
+        inferred = self._catch_up_from_game_state(
+            status,
+            run_cost_usd,
+            emit_milestones=emit_milestones,
+        )
+        if inferred and on_inferred is not None:
+            on_inferred(inferred)
+        newly_reached: list[tuple[int, Milestone]] = []
         done = set(s.reached)
-        for index, milestone in enumerate(self.milestones):
+        for index, milestone in enumerate(self.definitions):
             if milestone.key in done:
                 continue
             try:
@@ -725,109 +874,130 @@ class MetaHarness:
             except Exception:
                 hit = False
             if not hit:
-                break  # journey is ordered: stop at the first unreached milestone
-            self._record_milestone(index, milestone, run_cost_usd)
+                break
+            self._record_milestone(index, milestone, run_cost_usd, emit=emit_milestones)
             done.add(milestone.key)
-            progressed = True
+            newly_reached.append((index, milestone))
+            if on_reached is not None:
+                on_reached(index, milestone)
 
-        rolled_back = False
-        if not progressed:
-            rolled_back = self._maybe_recover(status)
-
-        return {
-            "rolled_back": rolled_back,
-            "over_budget": run_cost_usd >= self.config.budget_usd,
-        }
-
-    def _record_milestone(
-        self,
-        index: int,
-        milestone: Milestone,
-        run_cost_usd: float,
-        *,
-        checkpoint: bool = True,
-    ) -> None:
-        s = self.state
-        s.reached.append(milestone.key)
-        s.turns_since_progress = 0
-        s.rollbacks_this_milestone = 0
-        s.cost_at_milestone[milestone.key] = round(run_cost_usd, 4)
-        s.turn_at_milestone[milestone.key] = s.turns
-        saved_name: str | None = None
-        if checkpoint:
-            saved_name = f"ms-{index:02d}-{milestone.key}"
-            try:
-                self._save(saved_name)
-                s.last_checkpoint = saved_name
-            except Exception as exc:
-                self._emit("warning", {"message": f"milestone checkpoint failed: {exc}"})
-                saved_name = None
-        self._emit(
-            "milestone",
-            {
-                "key": milestone.key,
-                "label": milestone.label,
-                "index": index,
-                "total": len(self.milestones),
-                "turn": s.turns,
-                "run_cost_usd": round(run_cost_usd, 4),
-                "checkpoint": saved_name,
-            },
+        return MilestoneObservation(
+            newly_reached=tuple(newly_reached),
+            inferred_reached=tuple(inferred),
+            progressed=bool(inferred or newly_reached),
+            blackout_started=False,
+            blackout_respawned=False,
+            wipe_pending=False,
+            stop_after_badge_reached=self.should_stop_after_badge(status),
+            current_milestone=self.current_milestone(status),
         )
 
-    def _catch_up_from_game_state(self, status: Status, run_cost_usd: float) -> bool:
-        """Mark milestones the save already finished so Continue is not stuck in the bedroom."""
-        proven = ram_proven_milestones(status)
-        if not proven:
-            return False
+    def current_milestone(self, status: Status | None = None) -> Milestone | None:
+        snapshot = status if status is not None else self._last_status
+        by_key = {milestone.key: milestone for milestone in self.definitions}
+        if snapshot:
+            if _champion_beaten(snapshot):
+                return None
+            badges = _owned_badges(snapshot)
+            if badges:
+                for name in BADGE_ORDER:
+                    if name not in badges:
+                        key = f"{name.lower()}-badge"
+                        if key in by_key:
+                            return by_key[key]
+                if _elite_four_beaten(snapshot):
+                    champion = by_key.get("champion")
+                    if champion is not None:
+                        return champion
+                elite_four = by_key.get("elite-four")
+                if elite_four is not None:
+                    return elite_four
+        proven = ram_proven_milestones(snapshot) if snapshot else set()
+        reached = list(self.state.reached)
+        if snapshot:
+            contradicted = set(contradicted_reached_keys(snapshot, reached))
+            reached = [key for key in reached if key not in contradicted]
+        done = set(reached) | proven
+        for milestone in self.definitions:
+            if milestone.key not in done:
+                return milestone
+        return None
+
+    def journey(self) -> list[dict[str, Any]]:
         done = set(self.state.reached)
-        first = next((milestone for milestone in self.milestones if milestone.key not in done), None)
-        if first is None or first.key not in proven:
-            return False
+        return [
+            {"key": m.key, "label": m.label, "reached": m.key in done}
+            for m in self.definitions
+        ]
+
+
+class RollbackSupervisor:
+    """Opt-in savestate checkpointing, blackout/stagnation rollback, and model escalation."""
+
+    def __init__(
+        self,
+        *,
+        emit: Callable[[str, dict[str, Any]], None],
+        save_checkpoint: Callable[[str], Any],
+        load_checkpoint: Callable[[str], Any],
+        config: MetaConfig | HarnessConfig | None = None,
+        state: MetaState | None = None,
+    ) -> None:
+        self._emit = emit
+        self._save = save_checkpoint
+        self._load = load_checkpoint
+        self.config = _resolve_meta_config(config)
+        self.state = state if state is not None else MetaState()
+
+    def on_milestone_reached(self, index: int, milestone: Milestone) -> str | None:
+        self.state.rollbacks_this_milestone = 0
+        if not self.config.auto_rollback:
+            return None
+        saved_name = f"ms-{index:02d}-{milestone.key}"
         try:
-            arriving = bool(first.check(status, done))
-        except Exception:
-            arriving = False
-        # A normal arrival makes the next check true on this same observation.
-        # Leave that case to the ordered scan so it still writes ms-XX checkpoints.
-        if arriving:
-            return False
-        progressed = False
-        inferred: list[tuple[int, Milestone]] = []
-        for index, milestone in enumerate(self.milestones):
-            if milestone.key in done:
-                continue
-            if milestone.key not in proven:
-                break
-            inferred.append((index, milestone))
-            done.add(milestone.key)
-        if not inferred:
-            return False
-        for index, milestone in inferred:
-            # The live RAM is the resumed campaign, not the bedroom. Recording
-            # each inferred step as its own checkpoint would label that save
-            # with an early milestone name.
-            self._record_milestone(index, milestone, run_cost_usd, checkpoint=False)
-            progressed = True
-        last_index, last = inferred[-1]
-        resume_name = f"resume-{last_index:02d}-{last.key}"
+            self._save(saved_name)
+            self.state.last_checkpoint = saved_name
+            return saved_name
+        except Exception as exc:
+            self._emit("warning", {"message": f"milestone checkpoint failed: {exc}"})
+            return None
+
+    def on_resume_milestones(self, last_index: int, last_milestone: Milestone) -> str | None:
+        self.state.rollbacks_this_milestone = 0
+        if not self.config.auto_rollback:
+            return None
+        resume_name = f"resume-{last_index:02d}-{last_milestone.key}"
         try:
             self._save(resume_name)
             self.state.last_checkpoint = resume_name
+            return resume_name
         except Exception as exc:
             self._emit("warning", {"message": f"resume checkpoint failed: {exc}"})
-        return progressed
+            return None
 
-    def _maybe_recover(self, status: Status) -> bool:
-        current = self.current_milestone(status)
-        # Badge-to-badge travel takes far more than the early-game stuck window.
-        if current is None or current.key in POST_BOULDER_KEYS:
+    def on_blackout(self) -> bool:
+        return self.rollback("blacked out (party wipe)")
+
+    def maybe_recover(
+        self,
+        current_milestone: Milestone | None,
+        *,
+        turns_since_progress: int | None = None,
+    ) -> bool:
+        if not self.config.auto_rollback:
             return False
-        if self.state.turns_since_progress >= self.config.rollback_after_turns:
-            return self._rollback(f"no progress for {self.state.turns_since_progress} turns")
+        if current_milestone is None or current_milestone.key in POST_BOULDER_KEYS:
+            return False
+        stagnant = (
+            self.state.turns_since_progress
+            if turns_since_progress is None
+            else turns_since_progress
+        )
+        if stagnant >= self.config.rollback_after_turns:
+            return self.rollback(f"no progress for {stagnant} turns")
         return False
 
-    def _rollback(self, reason: str) -> bool:
+    def rollback(self, reason: str) -> bool:
         s = self.state
         if not self.config.auto_rollback:
             return False
@@ -857,120 +1027,229 @@ class MetaHarness:
         )
         return True
 
-    # ── what the agent consumes ───────────────────────────────────────
+    def model(self, *, turns_since_progress: int | None = None) -> str:
+        stagnant = (
+            self.state.turns_since_progress
+            if turns_since_progress is None
+            else turns_since_progress
+        )
+        if (
+            self.config.escalation_model
+            and stagnant >= self.config.escalate_after_turns
+        ):
+            return self.config.escalation_model
+        return self.config.overworld_model
+
+    def over_budget(self, run_cost_usd: float) -> bool:
+        return run_cost_usd >= self.config.budget_usd
+
+
+class MetaHarness:
+    """Backward-compatible facade composing MilestoneTracker and RollbackSupervisor."""
+
+    def __init__(
+        self,
+        *,
+        emit: Callable[[str, dict[str, Any]], None],
+        save_checkpoint: Callable[[str], Any],
+        load_checkpoint: Callable[[str], Any],
+        config: MetaConfig | HarnessConfig | None = None,
+        milestones: list[Milestone] | None = None,
+    ) -> None:
+        self._emit = emit
+        self._save = save_checkpoint
+        self._load = load_checkpoint
+        self.config = _resolve_meta_config(config)
+        self.state = MetaState()
+        self._milestones = MilestoneTracker(
+            emit=self._dispatch_emit,
+            milestones=milestones,
+            stop_after_badge=self.config.stop_after_badge,
+            state=self.state,
+        )
+        self._supervisor = RollbackSupervisor(
+            emit=self._dispatch_emit,
+            save_checkpoint=self._dispatch_save,
+            load_checkpoint=self._dispatch_load,
+            config=self.config,
+            state=self.state,
+        )
+        self.guidance = Guidance()
+        self._last_selected_objective: Objective | None = None
+
+    def _dispatch_emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        self._emit(event_type, payload)
+
+    def _dispatch_save(self, name: str) -> Any:
+        return self._save(name)
+
+    def _dispatch_load(self, name: str) -> Any:
+        return self._load(name)
+
+    @property
+    def milestones(self) -> MilestoneTracker:
+        return self._milestones
+
+    @milestones.setter
+    def milestones(self, value: MilestoneTracker | list[Milestone]) -> None:
+        if isinstance(value, MilestoneTracker):
+            self._milestones = value
+            self.state = value.state
+            self._supervisor.state = value.state
+            return
+        self._milestones.definitions = value
+
+    @property
+    def supervisor(self) -> RollbackSupervisor:
+        return self._supervisor
+
+    def serialize(self) -> dict[str, Any]:
+        return self._milestones.serialize()
+
+    def restore(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, dict):
+            return
+        self.guidance = Guidance()
+        self._last_selected_objective = None
+        self._milestones.restore(data)
+
+    def observe(self, status: Status, run_cost_usd: float) -> dict[str, Any]:
+        """Update progress; returns {'rolled_back': bool, 'over_budget': bool}."""
+        def _handle_inferred(inferred: list[tuple[int, Milestone]]) -> None:
+            for index, milestone in inferred:
+                self._milestones.emit_milestone(
+                    index, milestone, run_cost_usd, checkpoint=None
+                )
+            last_index, last_milestone = inferred[-1]
+            self._supervisor.on_resume_milestones(last_index, last_milestone)
+
+        def _handle_reached(index: int, milestone: Milestone) -> None:
+            saved_name = self._supervisor.on_milestone_reached(index, milestone)
+            self._milestones.emit_milestone(
+                index, milestone, run_cost_usd, checkpoint=saved_name
+            )
+
+        obs = self._milestones.observe(
+            status,
+            run_cost_usd,
+            emit_milestones=False,
+            on_inferred=_handle_inferred,
+            on_reached=_handle_reached,
+        )
+        over_budget = self._supervisor.over_budget(run_cost_usd)
+
+        if obs.blackout_respawned:
+            rolled = self._supervisor.on_blackout()
+            return {"rolled_back": rolled, "over_budget": over_budget}
+
+        if obs.wipe_pending:
+            return {"rolled_back": False, "over_budget": over_budget}
+
+        rolled_back = False
+        if not obs.progressed:
+            rolled_back = self._supervisor.maybe_recover(obs.current_milestone)
+
+        return {
+            "rolled_back": rolled_back,
+            "over_budget": over_budget,
+        }
 
     def note_status(self, status: Status) -> None:
-        self._last_status = status
-        self.reconcile_story_milestones(status)
+        self._milestones.note_status(status)
 
     def reconcile_story_milestones(self, status: Status) -> list[str]:
-        """Drop reached milestones that live event flags / badges contradict.
-
-        Memory restored from disk can claim deliver-parcel after a lab visit
-        that never set EVENT_OAK_GOT_PARCEL. Flags win, and the correction is
-        logged so a stale snapshot cannot send the agent north of Viridian.
-        """
-        dropped = contradicted_reached_keys(status, self.state.reached)
-        if not dropped:
-            return []
-        drop_set = set(dropped)
-        self.state.reached = [key for key in self.state.reached if key not in drop_set]
-        reasons: list[str] = []
-        story = _story(status)
-        if "get-starter" in drop_set:
-            reasons.append("starter flag 0x22 is unset")
-        if "deliver-parcel" in drop_set:
-            reasons.append("Oak got parcel flag 0x38 is unset and the Pokedex is not held")
-        if any(key.endswith("-badge") or key in {"elite-four", "champion"} for key in drop_set):
-            reasons.append("badge/gym flags do not match the reached list")
-        if story is None and "deliver-parcel" not in drop_set and "get-starter" not in drop_set:
-            reasons.append("badge flags contradict memory")
-        detail = "; ".join(reasons) if reasons else "game flags contradict memory"
-        self._emit(
-            "warning",
-            {
-                "message": (
-                    f"Unmarked milestones {dropped}: {detail}. "
-                    "Event flags win over restored memory."
-                )
-            },
-        )
-        return dropped
+        return self._milestones.reconcile_story_milestones(status)
 
     def current_milestone(self, status: Status | None = None) -> Milestone | None:
-        status = status if status is not None else self._last_status
-        by_key = {milestone.key: milestone for milestone in self.milestones}
-        if status:
-            if _champion_beaten(status):
-                return None
-            badges = _owned_badges(status)
-            if badges:
-                for name in BADGE_ORDER:
-                    if name not in badges:
-                        key = f"{name.lower()}-badge"
-                        if key in by_key:
-                            return by_key[key]
-                if _elite_four_beaten(status):
-                    champion = by_key.get("champion")
-                    if champion is not None:
-                        return champion
-                elite_four = by_key.get("elite-four")
-                if elite_four is not None:
-                    return elite_four
-        proven = ram_proven_milestones(status) if status else set()
-        reached = list(self.state.reached)
-        if status:
-            contradicted = set(contradicted_reached_keys(status, reached))
-            reached = [key for key in reached if key not in contradicted]
-        done = set(reached) | proven
-        for milestone in self.milestones:
-            if milestone.key not in done:
-                # Earliest story step whose flag is unset: skip a later key that
-                # memory still lists if an earlier flag-gated step is open.
-                return milestone
-        return None
+        return self._milestones.current_milestone(status)
+
+    def should_stop_after_badge(self, status: Status | None = None) -> bool:
+        return self._milestones.should_stop_after_badge(status)
+
+    @property
+    def last_selected_objective(self) -> Objective | None:
+        return self._last_selected_objective
+
+    def select_objective(self, status: Status, visited: set[int]) -> Objective | None:
+        if self._milestones.definitions is not MILESTONES or (status or {}).get("game_started") is False:
+            return None
+        if not status or status.get("objective_read_error"):
+            return self._last_selected_objective
+        try:
+            current = self._milestones.current_milestone(status)
+            selected = select(status, current.key if current else "complete", visited)
+        except Exception:
+            return self._last_selected_objective
+        self._last_selected_objective = selected
+        return selected
 
     def objective(self, status: Status, visited: set[int]) -> Objective | None:
-        # Keep custom journeys and Fire Red on their own map/flag vocabulary.
+        if self.config.guidance_mode != "walkthrough":
+            return None
         guidance = self.guidance
         guidance.error = None
         try:
-            if self.milestones is not MILESTONES or (status or {}).get("game_started") is False:
+            if self._milestones.definitions is not MILESTONES or (status or {}).get("game_started") is False:
                 return None
-            # A failed state read can arrive as an empty status. Never interpret
-            # missing progress as a new game or replace the last good decision.
             if not status:
                 guidance.error = "missing_status"
                 return guidance.last_objective
             if status.get("objective_read_error"):
                 guidance.error = status.get("objective_read_error")
                 return guidance.last_objective
-            current = self.current_milestone(status)
-            guidance.last_objective = select(status, current.key if current else "complete", visited)
+            current = self._milestones.current_milestone(status)
+            selected = select(status, current.key if current else "complete", visited)
+            guidance.last_objective = selected
+            self._last_selected_objective = selected
         except Exception as exc:
             guidance.error = type(exc).__name__
         return guidance.last_objective
 
     def goal(self, status: Status | None = None) -> str:
-        milestone = self.current_milestone(status)
-        snapshot = status if status is not None else self._last_status
+        mode = self.config.guidance_mode
+        if mode == "none":
+            return ""
+        milestone = self._milestones.current_milestone(status)
+        snapshot = status if status is not None else self._milestones._last_status
+        if mode == "chapter":
+            chapter = _chapter_for_milestone(milestone, snapshot)
+            if chapter == "League complete":
+                return "Chapter: League complete."
+            return f"Chapter: {chapter}. {END_GOAL}"
         if milestone is None:
             if _champion_beaten(snapshot):
                 return f"Champion: the league is beaten. Keep exploring. {END_GOAL}"
             return f"All milestones complete! Keep exploring. {END_GOAL}"
         return f"{milestone.label}: {milestone.goal} {END_GOAL}"
 
+    def render_guidance(
+        self,
+        status: Status,
+        visited: set[int] | None = None,
+        *,
+        objective: Any = _UNSET,
+    ) -> str:
+        mode = self.config.guidance_mode
+        if mode == "none":
+            return ""
+        if mode == "chapter":
+            milestone = self._milestones.current_milestone(status)
+            chapter = _chapter_for_milestone(milestone, status)
+            return f"CAMPAIGN: Beat the Champion\nCHAPTER: {chapter}"
+        if isinstance(objective, _UnsetType):
+            resolved_objective: Any = self.objective(
+                status, visited if visited is not None else set()
+            )
+        else:
+            resolved_objective = objective
+        if resolved_objective is None:
+            goal = "Beat the Champion" if self.guidance.error else self.goal(status)
+            return f"GOAL: {goal}" if goal else ""
+        tier = self.guidance.tier if self.guidance.key == resolved_objective.key else 0
+        return str(resolved_objective.render(tier))
+
     def model(self) -> str:
-        if (
-            self.config.escalation_model
-            and self.state.turns_since_progress >= self.config.escalate_after_turns
-        ):
-            return self.config.escalation_model
-        return self.config.overworld_model
+        return self._supervisor.model()
 
     def journey(self) -> list[dict[str, Any]]:
-        done = set(self.state.reached)
-        return [
-            {"key": m.key, "label": m.label, "reached": m.key in done}
-            for m in self.milestones
-        ]
+        return self._milestones.journey()
