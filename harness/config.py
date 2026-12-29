@@ -30,6 +30,17 @@ GuidanceMode = Literal["none", "chapter", "walkthrough"]
 
 _VALID_PRESETS = frozenset({"stream", "eval"})
 _VALID_GUIDANCE_MODES = frozenset({"none", "chapter", "walkthrough"})
+_NON_COMPARABILITY_CONFIG_FIELDS = frozenset(
+    {
+        "memory_path",
+        "memory_dir",
+        "sav_path",
+        "sav_writeback_path",
+        "stream_status_path",
+        "agent_key",
+        "llm_timeout_s",
+    }
+)
 
 
 def _parse_positive_int(raw: str, default: int) -> int:
@@ -61,6 +72,8 @@ def _parse_non_negative_float(raw: str, default: float) -> float:
     try:
         value = float(text)
     except ValueError:
+        return default
+    if not math.isfinite(value):
         return default
     return value if value > 0 else 0.0
 
@@ -142,10 +155,12 @@ class HarnessConfig:
             raise ValueError("stall_turns must be >= 1")
         if math.isnan(self.budget_usd) or self.budget_usd < 0:
             raise ValueError("budget_usd must be >= 0")
-        if math.isnan(self.ingame_save_interval_sec) or self.ingame_save_interval_sec < 0:
-            raise ValueError("ingame_save_interval_sec must be >= 0")
-        if math.isnan(self.llm_timeout_s) or self.llm_timeout_s <= 0:
-            raise ValueError("llm_timeout_s must be > 0")
+        if not math.isfinite(self.ingame_save_interval_sec) or self.ingame_save_interval_sec < 0:
+            raise ValueError("ingame_save_interval_sec must be finite and >= 0")
+        if not math.isfinite(self.llm_timeout_s) or self.llm_timeout_s <= 0:
+            raise ValueError("llm_timeout_s must be finite and > 0")
+        if self.temperature is not None and not math.isfinite(self.temperature):
+            raise ValueError("temperature must be finite")
 
     def resolved_provider(self) -> str:
         return (self.provider or "openrouter").strip().lower() or "openrouter"
@@ -173,6 +188,13 @@ class HarnessConfig:
         if isinstance(budget, float) and math.isinf(budget):
             data["budget_usd"] = "inf"
         return data
+
+    def comparability_dict(self) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in self.to_dict().items()
+            if key not in _NON_COMPARABILITY_CONFIG_FIELDS
+        }
 
     @classmethod
     def stream_preset(cls, **overrides: Any) -> HarnessConfig:
@@ -309,16 +331,24 @@ class HarnessConfig:
             )
 
         raw_timeout = (source.get("POKEMON_LLM_TIMEOUT_S") or "").strip()
-        try:
-            llm_timeout_s = float(raw_timeout) if raw_timeout else DEFAULT_LLM_TIMEOUT_S
-        except ValueError:
-            llm_timeout_s = DEFAULT_LLM_TIMEOUT_S
+        llm_timeout_s = DEFAULT_LLM_TIMEOUT_S
+        if raw_timeout:
+            try:
+                parsed_timeout = float(raw_timeout)
+            except ValueError:
+                parsed_timeout = DEFAULT_LLM_TIMEOUT_S
+            if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                llm_timeout_s = parsed_timeout
 
         raw_temp = (source.get("POKEMON_LLM_TEMPERATURE") or "").strip()
-        try:
-            temperature = float(raw_temp) if raw_temp else None
-        except ValueError:
-            temperature = None
+        temperature: float | None = None
+        if raw_temp:
+            try:
+                parsed_temp = float(raw_temp)
+            except ValueError:
+                parsed_temp = None
+            if parsed_temp is not None and math.isfinite(parsed_temp):
+                temperature = parsed_temp
 
         reasoning_effort = (source.get("POKEMON_REASONING_EFFORT") or "").strip() or None
         memory_dir = (source.get("POKEMON_AGENT_MEMORY_DIR") or "").strip() or None
@@ -425,6 +455,7 @@ def build_run_manifest(
     resolved_model: str,
     rom_sha256: str | None = None,
     start_state_sha256: str | None = None,
+    memory_seed_sha256: str | None = None,
     git_sha: str | None = None,
     git_dirty: bool | None = None,
 ) -> dict[str, Any]:
@@ -432,11 +463,12 @@ def build_run_manifest(
     system_prompt_sha256 = _sha256_bytes(system_prompt.encode("utf-8"))
     tool_schemas_sha256 = _sha256_canonical_json(tool_schemas)
     comparability_payload = {
-        "config": config_dict,
+        "config": config.comparability_dict(),
         "system_prompt_sha256": system_prompt_sha256,
         "tool_schemas_sha256": tool_schemas_sha256,
         "rom_sha256": rom_sha256,
         "start_state_sha256": start_state_sha256,
+        "memory_seed_sha256": memory_seed_sha256,
     }
     comparability_hash = _sha256_canonical_json(comparability_payload)
 
@@ -455,6 +487,7 @@ def build_run_manifest(
         "tool_schemas_sha256": tool_schemas_sha256,
         "rom_sha256": rom_sha256,
         "start_state_sha256": start_state_sha256,
+        "memory_seed_sha256": memory_seed_sha256,
         "comparability_hash": comparability_hash,
         "runtime": {
             "git_sha": resolved_git_sha,

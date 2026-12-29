@@ -378,7 +378,7 @@ def test_gym_agent_emits_manifest_with_active_escalated_model(tmp_path: Path) ->
         provider="openrouter",
         model="openai/gpt-5-nano",
         escalation_model="openai/gpt-5-mini",
-        max_turns=0 or None,
+        memory_path=str(tmp_path / "nonexistent.memory.json"),
     )
     with patch("harness.examples.gym_agent.LLMClient"), patch(
         "harness.examples.gym_agent.provider_from_env"
@@ -499,3 +499,193 @@ def test_dynamic_compat_symbols_and_helpers(
 
     llm_client = LLMClient(_DummyProvider(), config=cfg)
     assert llm_client.config is cfg
+
+
+def test_comparability_hash_excludes_per_trial_paths_and_plumbing(tmp_path: Path) -> None:
+    cfg_trial_1 = HarnessConfig.stream_preset(
+        provider="openrouter",
+        model="openai/gpt-5-nano",
+        memory_path=str(tmp_path / "trial-001" / "memory.json"),
+        memory_dir=str(tmp_path / "trial-001"),
+        sav_path=str(tmp_path / "trial-001" / "pokeblue.sav"),
+        sav_writeback_path=str(tmp_path / "trial-001" / "pokeblue.sav.live"),
+        stream_status_path=str(tmp_path / "trial-001" / "status.json"),
+        agent_key="gym_agent_1",
+        llm_timeout_s=30.0,
+    )
+    cfg_trial_2 = HarnessConfig.stream_preset(
+        provider="openrouter",
+        model="openai/gpt-5-nano",
+        memory_path=str(tmp_path / "trial-002" / "memory.json"),
+        memory_dir=str(tmp_path / "trial-002"),
+        sav_path=str(tmp_path / "trial-002" / "pokeblue.sav"),
+        sav_writeback_path=str(tmp_path / "trial-002" / "pokeblue.sav.live"),
+        stream_status_path=str(tmp_path / "trial-002" / "status.json"),
+        agent_key="gym_agent_2",
+        llm_timeout_s=120.0,
+    )
+
+    m1 = build_run_manifest(
+        cfg_trial_1,
+        system_prompt="Play Pokemon.",
+        tool_schemas=TOOLS,
+        resolved_model="openai/gpt-5-nano",
+        rom_sha256="romhash",
+        start_state_sha256="statehash",
+        git_sha="abc123",
+        git_dirty=False,
+    )
+    m2 = build_run_manifest(
+        cfg_trial_2,
+        system_prompt="Play Pokemon.",
+        tool_schemas=TOOLS,
+        resolved_model="openai/gpt-5-nano",
+        rom_sha256="romhash",
+        start_state_sha256="statehash",
+        git_sha="abc123",
+        git_dirty=False,
+    )
+
+    assert m1["config"]["memory_path"] != m2["config"]["memory_path"]
+    assert m1["config"]["agent_key"] == "gym_agent_1"
+    assert m2["config"]["agent_key"] == "gym_agent_2"
+    assert m1["comparability_hash"] == m2["comparability_hash"]
+
+
+def test_memory_seed_sha256_distinguishes_different_seeds_across_trial_dirs(
+    tmp_path: Path,
+) -> None:
+    rom_file = tmp_path / "pokeblue.gb"
+    rom_file.write_bytes(b"fake-rom")
+
+    trial_1 = tmp_path / "trial-001"
+    trial_2 = tmp_path / "trial-002"
+    trial_3 = tmp_path / "trial-003"
+    trial_1.mkdir()
+    trial_2.mkdir()
+    trial_3.mkdir()
+
+    seed_1 = trial_1 / "memory.json"
+    seed_2 = trial_2 / "memory.json"
+    seed_3 = trial_3 / "memory.json"
+    seed_1.write_text('{"notes":"go north"}\n', encoding="utf-8")
+    seed_2.write_text('{"notes":"go north"}\n', encoding="utf-8")
+    seed_3.write_text('{"notes":"heal first"}\n', encoding="utf-8")
+
+    def _run_manifest(seed_path: Path) -> dict[str, Any]:
+        cfg = HarnessConfig.stream_preset(
+            provider="openrouter",
+            model="openai/gpt-5-nano",
+            memory_path=str(seed_path),
+        )
+        with patch("harness.examples.gym_agent.LLMClient"), patch(
+            "harness.examples.gym_agent.provider_from_env"
+        ):
+            agent = GymAgent(config=cfg)
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        with patch.object(
+            agent,
+            "state",
+            return_value={"rom": {"filename": "pokeblue.gb", "path": str(rom_file)}, "status": {}},
+        ), patch.object(
+            agent, "emit", side_effect=lambda kind, payload, **_: emitted.append((kind, payload))
+        ), patch.object(agent, "should_stop", return_value=True):
+            agent.run()
+        manifests = [payload for kind, payload in emitted if kind == "run_manifest"]
+        assert len(manifests) == 1
+        return manifests[0]
+
+    m1 = _run_manifest(seed_1)
+    m2 = _run_manifest(seed_2)
+    m3 = _run_manifest(seed_3)
+
+    assert m1["memory_seed_sha256"] == file_sha256(seed_1)
+    assert m1["memory_seed_sha256"] == m2["memory_seed_sha256"]
+    assert m1["comparability_hash"] == m2["comparability_hash"]
+    assert m1["memory_seed_sha256"] != m3["memory_seed_sha256"]
+    assert m1["comparability_hash"] != m3["comparability_hash"]
+
+
+def test_pokemon_agent_init_does_not_fail_with_unpriced_escalation_and_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POKEMON_BUDGET_USD", "2")
+    monkeypatch.setenv("POKEMON_ESCALATION_MODEL", "custom/unpriced-escalation-model")
+    monkeypatch.setenv("POKEMON_AGENT_KEY", "first_agent")
+
+    agent = PokemonAgent()
+    assert agent._config is None
+
+
+def test_non_finite_floats_rejected_and_manifest_stays_json_safe() -> None:
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="llm_timeout_s"):
+            HarnessConfig(llm_timeout_s=bad)
+        with pytest.raises(ValueError, match="ingame_save_interval_sec"):
+            HarnessConfig(ingame_save_interval_sec=bad)
+        with pytest.raises(ValueError, match="temperature"):
+            HarnessConfig(temperature=bad)
+
+    with pytest.raises(ValueError, match="budget_usd"):
+        HarnessConfig(budget_usd=float("nan"))
+    with pytest.raises(ValueError, match="budget_usd"):
+        HarnessConfig(budget_usd=float("-inf"))
+
+    for env_val in ("nan", "inf", "-inf", "NaN", "Infinity"):
+        cfg = HarnessConfig.from_env(
+            {
+                "POKEMON_LLM_TIMEOUT_S": env_val,
+                "POKEMON_INGAME_SAVE_INTERVAL_SEC": env_val,
+                "POKEMON_LLM_TEMPERATURE": env_val,
+            }
+        )
+        assert math.isfinite(cfg.llm_timeout_s)
+        assert math.isfinite(cfg.ingame_save_interval_sec)
+        assert cfg.temperature is None
+        manifest = build_run_manifest(
+            cfg,
+            system_prompt="Play Pokemon.",
+            tool_schemas=TOOLS,
+            resolved_model=cfg.resolved_model(),
+            git_sha="abc123",
+            git_dirty=False,
+        )
+        json.dumps(manifest, allow_nan=False)
+
+    inf_budget_cfg = HarnessConfig(budget_usd=float("inf"))
+    inf_manifest = build_run_manifest(
+        inf_budget_cfg,
+        system_prompt="Play Pokemon.",
+        tool_schemas=TOOLS,
+        resolved_model=inf_budget_cfg.resolved_model(),
+        git_sha="abc123",
+        git_dirty=False,
+    )
+    assert inf_manifest["config"]["budget_usd"] == "inf"
+    json.dumps(inf_manifest, allow_nan=False)
+
+
+def test_host_memory_dir_does_not_leak_into_isolated_bench_or_eval_configs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POKEMON_AGENT_MEMORY_DIR", str(tmp_path / "host-memory-dir"))
+    before = dict(os.environ)
+
+    bench_cfg = build_bench_config(
+        memory_path=tmp_path / "trial" / "memory.json",
+        sav_path=None,
+        sav_writeback=None,
+        model="openai/gpt-5-nano",
+        turns=10,
+    )
+    eval_cfg = build_eval_config(
+        memory_path=tmp_path / "eval" / "memory.json",
+        model="openai/gpt-5-nano",
+        turns=10,
+    )
+
+    assert dict(os.environ) == before
+    assert bench_cfg.memory_dir is None
+    assert eval_cfg.memory_dir is None
+

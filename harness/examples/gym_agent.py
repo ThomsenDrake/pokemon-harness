@@ -819,7 +819,7 @@ class GymAgent(PokemonAgent):
     def __init__(self, *, config: HarnessConfig | None = None, **kwargs: Any) -> None:
         resolved_config = config if config is not None else HarnessConfig.from_env()
         super().__init__(config=resolved_config, **kwargs)
-        self._config = resolved_config
+        self._config: HarnessConfig = resolved_config
         self._llm = LLMClient(
             provider_from_env(config=resolved_config),
             config=resolved_config,
@@ -6557,7 +6557,17 @@ class GymAgent(PokemonAgent):
     def _emit_run_manifest(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
         rom_info = (state.get("rom") if isinstance(state, dict) else None) or {}
         rom_path = rom_info.get("path") if isinstance(rom_info, dict) else None
+        rom_filename = rom_info.get("filename") if isinstance(rom_info, dict) else None
         start_state_path = getattr(self._client, "start_state_path", None)
+        memory_seed_sha256 = (
+            file_sha256(
+                self._committed_memory_path(
+                    rom_filename if isinstance(rom_filename, str) else None
+                )
+            )
+            if self._config.durable_memory
+            else None
+        )
         manifest = build_run_manifest(
             self._config,
             system_prompt=self._active_system_prompt(),
@@ -6565,6 +6575,7 @@ class GymAgent(PokemonAgent):
             resolved_model=self._active_model(),
             rom_sha256=file_sha256(rom_path) if isinstance(rom_path, str) else None,
             start_state_sha256=file_sha256(start_state_path),
+            memory_seed_sha256=memory_seed_sha256,
         )
         self._emit_safe("run_manifest", manifest)
         return manifest

@@ -13,6 +13,7 @@ LIVE_PATH_ENV = (
     "POKEMON_SAV_PATH",
     "POKEMON_SAV_WRITEBACK_PATH",
     "POKEMON_AGENT_MEMORY_PATH",
+    "POKEMON_AGENT_MEMORY_DIR",
     "POKEMON_STREAM_STATUS_PATH",
     "POKEMON_FRAME_SINK",
 )
@@ -143,6 +144,7 @@ def build_bench_config(
     }
     overrides: dict[str, Any] = {
         "memory_path": str(memory_path),
+        "memory_dir": None,
         "sav_path": str(sav_path) if sav_path is not None else None,
         "sav_writeback_path": str(sav_writeback) if sav_writeback is not None else None,
         "stream_status_path": None,
