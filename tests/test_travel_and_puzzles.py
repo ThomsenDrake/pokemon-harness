@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -25,8 +26,9 @@ from harness.actions import (
     tool_schemas_for_config,
 )
 from harness.config import HarnessConfig, build_run_manifest
+from harness.durable_memory import live_memory_path
 from harness.llm import LLMResponse
-from harness.memory.world import WorldMemory
+from harness.memory.world import MAX_CONNECTION_TILES, WorldMemory
 from harness.perception.puzzles import (
     EVENT_1ST_LOCK_OPENED,
     EVENT_2ND_LOCK_OPENED,
@@ -392,6 +394,8 @@ def test_travel_to_aborts_immediately_on_battle_dialogue_blocked_and_unexpected_
     assert res_battle["interrupted_by"] == "battle"
     assert res_battle["screen_text"] == "Wild PIDGEY appeared!"
     assert sim_battle.step_count == 2
+    assert len(sim_battle.presses) == 2
+    assert world.walls == {}
 
     sim_dialogue = _FakeWorldSim(
         maps=_sample_maps(), start_map=37, start_xy=(2, 2), dialogue_on_step=2
@@ -401,6 +405,24 @@ def test_travel_to_aborts_immediately_on_battle_dialogue_blocked_and_unexpected_
     assert res_dialogue["interrupted_by"] == "dialogue"
     assert "Wait" in res_dialogue["screen_text"]
     assert sim_dialogue.step_count == 2
+    assert len(sim_dialogue.presses) == 2
+
+    sim_menu = _FakeWorldSim(
+        maps=_sample_maps(), start_map=37, start_xy=(2, 2), menu_on_step=2
+    )
+    res_menu = _make_nav(sim_menu, world).tool_travel_to("Viridian City")
+    assert res_menu["ok"] is False
+    assert res_menu["interrupted_by"] == "menu"
+    assert sim_menu.step_count == 2
+    assert len(sim_menu.presses) == 2
+
+    sim_conn_battle = _FakeWorldSim(
+        maps=_sample_maps(), start_map=0, start_xy=(3, 0), battle_on_step=1
+    )
+    res_conn_battle = _make_nav(sim_conn_battle, world).tool_travel_to("Viridian City")
+    assert res_conn_battle["ok"] is False
+    assert res_conn_battle["interrupted_by"] == "battle"
+    assert len(sim_conn_battle.presses) == 1
 
     maps_blocked = _sample_maps()
     maps_blocked[0]["impassable"] = [(x, 0) for x in range(6)]
@@ -420,6 +442,145 @@ def test_travel_to_aborts_immediately_on_battle_dialogue_blocked_and_unexpected_
     assert res_unexp["ok"] is False
     assert res_unexp["interrupted_by"] == "unexpected_map"
     assert res_unexp["current_map"] == "Unexpected Cave"
+
+
+def test_travel_to_divided_map_routes_through_trashed_house() -> None:
+    divided_maps: dict[int, dict[str, Any]] = {
+        3: {
+            "name": "Cerulean City",
+            "size": (6, 6),
+            "impassable": [(x, 3) for x in range(6)],
+            "warps": {(4, 2): (62, 2, 3)},
+            "connections": {"south": (16, (4, 0))},
+        },
+        62: {
+            "name": "Cerulean Trashed House",
+            "size": (5, 5),
+            "impassable": [],
+            "warps": {
+                (2, 4): (3, 4, 1),
+                (2, 0): (3, 4, 4),
+            },
+            "connections": {},
+        },
+        16: {
+            "name": "Route 5",
+            "size": (6, 6),
+            "impassable": [],
+            "warps": {},
+            "connections": {"north": (3, (4, 5))},
+        },
+    }
+    world = WorldMemory()
+    world.world[3] = {"name": "Cerulean City", "first_turn": 1, "visits": 2, "connections": {}}
+    world.world[62] = {"name": "Cerulean Trashed House", "first_turn": 2, "visits": 1, "connections": {}}
+    world.world[16] = {"name": "Route 5", "first_turn": 3, "visits": 1, "connections": {}}
+    world.record_warp(3, 4, 2, 62, 2, 3, "Cerulean Trashed House")
+    world.record_warp(62, 2, 4, 3, 4, 1, "Cerulean City")
+    world.record_warp(62, 2, 0, 3, 4, 4, "Cerulean City")
+    world.record_connection(
+        3, "south", 16, "Route 5", src_name="Cerulean City", src_tile=(4, 5), dst_tile=(4, 0)
+    )
+
+    sim = _FakeWorldSim(maps=divided_maps, start_map=3, start_xy=(1, 1))
+    nav = _make_nav(sim, world)
+
+    can_reach = nav._current_map_reachability_filter(sim.status(), 3)
+    planned = world.find_discovered_route(
+        3, 16, start_pos=(1, 1), can_reach_exit=can_reach
+    )
+    assert planned is not None
+    assert [(h["kind"], h["from_map"], h["to_map"]) for h in planned] == [
+        ("warp", 3, 62),
+        ("warp", 62, 3),
+        ("connection", 3, 16),
+    ]
+    assert (planned[1]["x"], planned[1]["y"]) == (2, 0)
+
+    res = nav.tool_travel_to("Route 5")
+    assert res["ok"] is True
+    assert res["arrived"] is True
+    assert res["hops_completed"] == 3
+    assert res["planned_route"] == [
+        "Cerulean City",
+        "Cerulean Trashed House",
+        "Cerulean City",
+        "Route 5",
+    ]
+    assert sim.map_id == 16
+
+
+def test_merge_live_connections_adds_new_tiles_to_existing_key_on_restart(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "player_name": "RED",
+        "player_id": 1234,
+        "play_time": "1:00",
+        "play_minutes": 60,
+        "rom": "pokered",
+    }
+    committed = {
+        "player_name": "RED",
+        "player_id": 1234,
+        "play_time": "1:00",
+        "play_minutes": 60,
+        "rom": "pokered",
+        "warps": {},
+        "crossed_connections": {
+            "12,south": {"map_id": 0, "name": "Pallet Town"},
+            "0,north": {"map_id": 12, "name": "Route 1", "tiles": [[3, 0]]},
+            "1,north": {"map_id": 13, "name": "Route 2", "tiles": [[2, 0]]},
+        },
+    }
+    live = {
+        "player_name": "RED",
+        "player_id": 1234,
+        "play_time": "1:20",
+        "play_minutes": 80,
+        "rom": "pokered",
+        "warps": {},
+        "crossed_connections": {
+            "12,south": {"map_id": 0, "name": "Pallet Town", "tiles": [[3, 5], [4, 5]]},
+            "0,north": {
+                "map_id": 12,
+                "name": "Route 1",
+                "tiles": [[x, 0] for x in range(12)],
+            },
+            "1,north": {"map_id": 99, "name": "Wrong Map", "tiles": [[9, 9]]},
+        },
+    }
+    committed_path = tmp_path / "pokered.sav.memory.json"
+    committed_path.write_text(json.dumps(committed), encoding="utf-8")
+    live_memory_path(committed_path).write_text(json.dumps(live), encoding="utf-8")
+
+    dirty_calls = 0
+
+    def _on_dirty() -> None:
+        nonlocal dirty_calls
+        dirty_calls += 1
+
+    mem = WorldMemory(on_dirty=_on_dirty)
+    mem.restore(committed)
+    dirty_calls = 0
+
+    report = mem.merge_live_warps(committed, identity, committed_path)
+    assert report["connections_added_from_live"] == 2
+    assert dirty_calls == 1
+    assert mem.crossed_connections["12,south"] == {
+        "map_id": 0,
+        "name": "Pallet Town",
+        "tiles": [[3, 5], [4, 5]],
+    }
+    merged_north_tiles = mem.crossed_connections["0,north"]["tiles"]
+    assert merged_north_tiles[0] == [3, 0]
+    assert len(merged_north_tiles) == MAX_CONNECTION_TILES
+    assert len({tuple(t) for t in merged_north_tiles}) == MAX_CONNECTION_TILES
+    assert mem.crossed_connections["1,north"] == {
+        "map_id": 13,
+        "name": "Route 2",
+        "tiles": [[2, 0]],
+    }
 
 
 def test_travel_to_rejects_route_exceeding_max_hops() -> None:
@@ -735,6 +896,43 @@ def test_silph_co_current_floor_only_no_other_floor_leaks() -> None:
     st_1f = {"map_id": 181, "bag": [], "event_bits": _event_bits_hex(floor_5_flags[0])}
     puzzle_1f = extract_puzzle_state({"status": st_1f, "pokemon": {}}, st_1f)
     assert format_puzzle_state(puzzle_1f) == "PUZZLE STATE: Silph Co. 1F: no Card Key"
+
+    st_unreadable = {
+        "map_id": 210,
+        "bag_readable": False,
+        "bag": [],
+        "key_items": [],
+        "event_bits": _event_bits_hex(floor_5_flags[0]),
+    }
+    puzzle_unreadable = extract_puzzle_state(
+        {"status": st_unreadable, "pokemon": {}}, st_unreadable
+    )
+    assert puzzle_unreadable == {
+        "silph_co": {
+            "floor": "5F",
+            "has_card_key": None,
+            "unlocked_doors": 1,
+            "total_doors": 3,
+        }
+    }
+    formatted_unreadable = format_puzzle_state(puzzle_unreadable) or ""
+    assert "no Card Key" not in formatted_unreadable
+    assert formatted_unreadable == (
+        "PUZZLE STATE: Silph Co. 5F: Card Key unknown, doors unlocked 1/3"
+    )
+
+    st_unreadable_but_present = {
+        "map_id": 210,
+        "bag_readable": False,
+        "bag": [],
+        "key_items": ["Card Key"],
+        "event_bits": _event_bits_hex(floor_5_flags[0]),
+    }
+    puzzle_present = extract_puzzle_state(
+        {"status": st_unreadable_but_present, "pokemon": {}}, st_unreadable_but_present
+    )
+    assert puzzle_present is not None
+    assert puzzle_present["silph_co"]["has_card_key"] is True
 
 
 def test_non_puzzle_map_and_stream_preset_emit_no_puzzle_state() -> None:

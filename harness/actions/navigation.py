@@ -247,7 +247,17 @@ class NavigationController:
     ) -> CollisionConstraints:
         return self._env.collision_constraints(dict(status))
 
-    def _call_single_step(self, direction: str, before_map: Any) -> bool:
+    def _call_single_step(
+        self,
+        direction: str,
+        before_map: Any,
+        *,
+        interrupt_check: Callable[[], str | None] | None = None,
+    ) -> bool:
+        if interrupt_check is not None:
+            return self.single_step(
+                direction, before_map, interrupt_check=interrupt_check
+            )
         if self._env.single_step is not None:
             return self._env.single_step(direction, before_map)
         return self.single_step(direction, before_map)
@@ -802,8 +812,16 @@ class NavigationController:
                 return
             self._env.sequence([{"type": "wait", "frames": 8}])
 
-    def single_step(self, direction: str, before_map: Any) -> bool:
+    def single_step(
+        self,
+        direction: str,
+        before_map: Any,
+        *,
+        interrupt_check: Callable[[], str | None] | None = None,
+    ) -> bool:
         """One tile in `direction`. Returns True if position or map changed."""
+        if interrupt_check is not None and interrupt_check() is not None:
+            return False
         src_status = self._call_snapshot_status()
         px, py = self._position(src_status)
         self._env.press(direction)
@@ -811,6 +829,8 @@ class NavigationController:
         status = self._env.status()
         nx, ny = self._position(status)
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
+            if interrupt_check is not None and interrupt_check() is not None:
+                return False
             src_status = self._call_snapshot_status()
             px, py = self._position(src_status)
             self._env.press(direction)
@@ -818,6 +838,8 @@ class NavigationController:
             status = self._env.status()
             nx, ny = self._position(status)
         if (nx, ny) == (px, py) and status.get("map_id") == before_map:
+            if interrupt_check is not None and interrupt_check() is not None:
+                return False
             self.record_wall(before_map, px, py, direction, before_status=src_status)
             return False
         self.forget_wall(before_map, px, py, direction)
@@ -848,7 +870,13 @@ class NavigationController:
             and self._call_facing_direction() == direction
         )
 
-    def tool_move(self, direction: str, steps: int) -> dict[str, Any]:
+    def tool_move(
+        self,
+        direction: str,
+        steps: int,
+        *,
+        interrupt_check: Callable[[], str | None] | None = None,
+    ) -> dict[str, Any]:
         steps = max(1, min(8, int(steps)))
         status = self._env.status()
         before_map = status.get("map_id")
@@ -870,15 +898,28 @@ class NavigationController:
                 "in_battle": True,
             }
         walked = 0
+        interrupted_reason: str | None = None
         for _ in range(steps):
-            if not self._call_single_step(direction, before_map):
+            if interrupt_check is not None:
+                interrupted_reason = interrupt_check()
+                if interrupted_reason is not None:
+                    break
+            if not self._call_single_step(
+                direction, before_map, interrupt_check=interrupt_check
+            ):
+                if interrupt_check is not None:
+                    interrupted_reason = interrupt_check()
                 break
             walked += 1
             if self._env.status().get("map_id") != before_map:
                 break
+            if interrupt_check is not None:
+                interrupted_reason = interrupt_check()
+                if interrupted_reason is not None:
+                    break
         after = self._env.status()
         ax, ay = self._position(after)
-        return {
+        out: dict[str, Any] = {
             "requested": steps,
             "walked": walked,
             "moved": walked > 0,
@@ -892,9 +933,17 @@ class NavigationController:
             "entered_new_map": after.get("map_id") != before_map,
             "in_battle": bool(after.get("battle")),
         }
+        if interrupted_reason is not None:
+            out["interrupted"] = interrupted_reason
+        return out
 
     def tool_goto(
-        self, tx: int, ty: int, *, approach_adjacent: bool = False
+        self,
+        tx: int,
+        ty: int,
+        *,
+        approach_adjacent: bool = False,
+        interrupt_check: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         """A* navigation to (tx,ty) on the current map, routing around collision and learned walls."""
         status = self._env.status()
@@ -930,7 +979,12 @@ class NavigationController:
             elif approach_adjacent:
                 no_path = True
         seen_plans: set[tuple[Any, ...]] = set()
+        interrupted_reason: str | None = None
         for _ in range(0 if no_path else 64):
+            if interrupt_check is not None:
+                interrupted_reason = interrupt_check()
+                if interrupted_reason is not None:
+                    break
             status = self._env.status()
             if status.get("map_id") != before_map:
                 break
@@ -968,13 +1022,27 @@ class NavigationController:
                 break
             walls_before = self._world.learned_block_count(before_map)
             for direction in path:
+                if interrupt_check is not None:
+                    interrupted_reason = interrupt_check()
+                    if interrupted_reason is not None:
+                        break
                 if self._position(self._env.status()) == (path_tx, path_ty):
                     break
-                if self._call_single_step(direction, before_map):
+                if self._call_single_step(
+                    direction, before_map, interrupt_check=interrupt_check
+                ):
                     if self._env.status().get("map_id") != before_map:
                         break
+                    if interrupt_check is not None:
+                        interrupted_reason = interrupt_check()
+                        if interrupted_reason is not None:
+                            break
                 else:
+                    if interrupt_check is not None:
+                        interrupted_reason = interrupt_check()
                     break
+            if interrupted_reason is not None:
+                break
             if self._env.status().get("map_id") != before_map:
                 break
             if self._position(self._env.status()) == (path_tx, path_ty):
@@ -988,13 +1056,38 @@ class NavigationController:
         after = self._env.status()
         ax, ay = self._position(after)
         arrived = (ax, ay) == (tx, ty) and after.get("map_id") == before_map
-        if arrived and after.get("map_id") == before_map and is_exit_near(after, tx, ty):
+        if (
+            interrupted_reason is None
+            and arrived
+            and after.get("map_id") == before_map
+            and is_exit_near(after, tx, ty)
+        ):
             for direction in ("DOWN", "LEFT", "RIGHT", "UP"):
-                if self._call_single_step(direction, before_map):
+                if interrupt_check is not None:
+                    interrupted_reason = interrupt_check()
+                    if interrupted_reason is not None:
+                        break
+                if self._call_single_step(
+                    direction, before_map, interrupt_check=interrupt_check
+                ):
                     if self._env.status().get("map_id") != before_map:
                         break
+                    if interrupt_check is not None:
+                        interrupted_reason = interrupt_check()
+                        if interrupted_reason is not None:
+                            break
                     opp = OPPOSITE_DIRECTION[direction]
-                    self._call_single_step(opp, before_map)
+                    self._call_single_step(
+                        opp, before_map, interrupt_check=interrupt_check
+                    )
+                    if interrupt_check is not None:
+                        interrupted_reason = interrupt_check()
+                        if interrupted_reason is not None:
+                            break
+                elif interrupt_check is not None:
+                    interrupted_reason = interrupt_check()
+                    if interrupted_reason is not None:
+                        break
             after = self._env.status()
             ax, ay = self._position(after)
 
@@ -1004,7 +1097,8 @@ class NavigationController:
         arrived_adjacent = False
         facing_target = False
         if (
-            approach is not None
+            interrupted_reason is None
+            and approach is not None
             and not arrived
             and not entered_new_map
             and not in_battle
@@ -1028,6 +1122,8 @@ class NavigationController:
             "entered_new_map": entered_new_map,
             "in_battle": in_battle,
         }
+        if interrupted_reason is not None:
+            result["interrupted"] = interrupted_reason
         if arrived_adjacent:
             result["arrived_adjacent"] = True
             result["facing_target"] = facing_target
@@ -1051,7 +1147,13 @@ class NavigationController:
                     if facing_target
                     else "arrived adjacent to the target; face it and press A to interact"
                 )
-        if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
+        if (
+            interrupted_reason is None
+            and not arrived
+            and not arrived_adjacent
+            and not entered_new_map
+            and not in_battle
+        ):
             if not no_path:
                 map_walls, hops, bounds = self.pathing_walls(after, before_map)
                 if isinstance(ax, int) and isinstance(ay, int):
@@ -1146,11 +1248,76 @@ class NavigationController:
             return "dialogue"
         if control == "MENU":
             return "menu"
+        if control is not None and control != "OVERWORLD":
+            return control.lower()
         if self._call_text_box_holds_control(dict(pokemon)):
             return "dialogue"
         if self.script_holds_movement(dict(pokemon)):
             return "script"
         return None
+
+    def _check_travel_interrupt(self) -> str | None:
+        if self._env.should_stop():
+            return "stopped"
+        _st, pk, ctrl, bat, _txt = self._travel_snapshot()
+        return self._travel_interrupt(pk, ctrl, bat)
+
+    def _current_map_reachability_filter(
+        self,
+        status: dict[str, Any],
+        cur_map: int,
+    ) -> Callable[[int, tuple[int, int] | None, dict[str, Any]], bool]:
+        walls, hops_map, bounds = self.pathing_walls(status, cur_map)
+        if bounds is None:
+            return lambda _mid, _pos, _edge: True
+        width, height = bounds
+        avoid = warp_tiles(status)
+        learned = self._world.walls.get(cur_map, set())
+        reach_cache: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        conn_cache: dict[str, list[tuple[int, int]]] = {}
+
+        def _reachable_from_pos(pos: tuple[int, int]) -> set[tuple[int, int]]:
+            cached = reach_cache.get(pos)
+            if cached is not None:
+                return cached
+            found = reachable_tiles(
+                pos,
+                walls,
+                avoid=avoid,
+                hops=hops_map,
+                bounds=bounds,
+            )
+            reach_cache[pos] = found
+            return found
+
+        def _can_reach(
+            map_id: int,
+            pos: tuple[int, int] | None,
+            edge: dict[str, Any],
+        ) -> bool:
+            if map_id != cur_map or pos is None:
+                return True
+            if not (0 <= pos[0] < width and 0 <= pos[1] < height):
+                return True
+            reachable = _reachable_from_pos(pos)
+            if edge["kind"] == "warp":
+                return (int(edge["x"]), int(edge["y"])) in reachable
+            cardinal = str(edge["direction"])
+            fallback = conn_cache.get(cardinal)
+            if fallback is None:
+                fallback = connection_edge_tiles(status, cardinal, bounds, learned)
+                conn_cache[cardinal] = fallback
+            recorded = [
+                (int(t[0]), int(t[1]))
+                for t in (edge.get("tiles") or [])
+                if isinstance(t, (list, tuple)) and len(t) >= 2
+            ]
+            candidates = [
+                t for t in recorded if 0 <= t[0] < width and 0 <= t[1] < height
+            ] + [t for t in fallback if t not in recorded]
+            return any(tile in reachable for tile in candidates)
+
+        return _can_reach
 
     def _travel_abort_payload(
         self,
@@ -1269,7 +1436,15 @@ class NavigationController:
                 error="current map is unknown",
             )
 
-        reachable_entries = self._world.reachable_discovered_maps(cur_map)
+        sx, sy = self._position(status)
+        start_pos = (sx, sy) if isinstance(sx, int) and isinstance(sy, int) else None
+        can_reach_exit = self._current_map_reachability_filter(status, cur_map)
+
+        reachable_entries = self._world.reachable_discovered_maps(
+            cur_map,
+            start_pos=start_pos,
+            can_reach_exit=can_reach_exit,
+        )
         reachable_names = [
             name for mid, name in reachable_entries if mid != cur_map
         ] or [name for _, name in sorted(self._world.discovered_map_names().items())]
@@ -1320,8 +1495,25 @@ class NavigationController:
                 "in_battle": False,
             }
 
-        route = self._world.find_discovered_route(cur_map, dst_map)
+        route = self._world.find_discovered_route(
+            cur_map,
+            dst_map,
+            start_pos=start_pos,
+            can_reach_exit=can_reach_exit,
+        )
         if route is None:
+            topological = self._world.find_discovered_route(cur_map, dst_map)
+            if topological is not None:
+                return self._travel_abort_payload(
+                    status=status,
+                    destination=dst_name,
+                    hops_completed=0,
+                    planned_route=[],
+                    screen_text=screen_text,
+                    interrupted_by="blocked",
+                    discovered_maps=reachable_names,
+                    error=f"discovered route from {cur_name} to {dst_name} is currently blocked",
+                )
             return self._travel_abort_payload(
                 status=status,
                 destination=dst_name,
@@ -1385,37 +1577,10 @@ class NavigationController:
                 )
 
             if hop["kind"] == "warp":
-                raw_warp_tiles = hop.get("tiles")
-                warp_candidates = [
-                    (int(t[0]), int(t[1]))
-                    for t in (
-                        raw_warp_tiles
-                        if isinstance(raw_warp_tiles, list) and raw_warp_tiles
-                        else [(int(hop["x"]), int(hop["y"]))]
-                    )
-                    if isinstance(t, (list, tuple)) and len(t) >= 2
-                ]
-                px, py = self._position(st)
-                if len(warp_candidates) > 1 and isinstance(px, int) and isinstance(py, int):
-                    cur_px, cur_py = px, py
-                    walls, hops_map, bounds = self.pathing_walls(st, expected_from)
-                    if bounds is not None:
-                        reachable = reachable_tiles(
-                            (cur_px, cur_py),
-                            walls,
-                            avoid=warp_tiles(st),
-                            hops=hops_map,
-                            bounds=bounds,
-                            extra_points=warp_candidates,
-                        )
-                        reachable_warps = [t for t in warp_candidates if t in reachable]
-                        if reachable_warps:
-                            warp_candidates = reachable_warps
-                    warp_candidates.sort(
-                        key=lambda t: (abs(t[0] - cur_px) + abs(t[1] - cur_py), t[1], t[0])
-                    )
-                wx, wy = warp_candidates[0]
-                goto_res = self.tool_goto(wx, wy)
+                wx, wy = int(hop["x"]), int(hop["y"])
+                goto_res = self.tool_goto(
+                    wx, wy, interrupt_check=self._check_travel_interrupt
+                )
                 st, pk, ctrl, bat, txt = self._travel_snapshot()
                 if goto_res.get("in_battle") or bat:
                     return self._travel_abort_payload(
@@ -1515,7 +1680,9 @@ class NavigationController:
                     cx, cy = tile
                     px, py = self._position(st)
                     if (px, py) != (cx, cy):
-                        goto_res = self.tool_goto(cx, cy)
+                        goto_res = self.tool_goto(
+                            cx, cy, interrupt_check=self._check_travel_interrupt
+                        )
                         st, pk, ctrl, bat, txt = self._travel_snapshot()
                         if goto_res.get("in_battle") or bat:
                             return self._travel_abort_payload(
@@ -1565,7 +1732,9 @@ class NavigationController:
                                 )
                             continue
 
-                move_res = self.tool_move(step_dir, 1)
+                move_res = self.tool_move(
+                    step_dir, 1, interrupt_check=self._check_travel_interrupt
+                )
                 st, pk, ctrl, bat, txt = self._travel_snapshot()
                 if move_res.get("in_battle") or bat:
                     return self._travel_abort_payload(

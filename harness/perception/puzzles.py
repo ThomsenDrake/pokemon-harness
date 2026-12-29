@@ -50,7 +50,7 @@ def _bit_set(bits: int, index: int) -> bool:
     return bool(bits & (1 << index))
 
 
-def _has_card_key(status: Mapping[str, Any]) -> bool:
+def _has_card_key(status: Mapping[str, Any]) -> bool | None:
     bag = status.get("bag")
     if isinstance(bag, list):
         for item in bag:
@@ -66,6 +66,8 @@ def _has_card_key(status: Mapping[str, Any]) -> bool:
         for entry in key_items:
             if isinstance(entry, str) and entry.strip().lower() == "card key":
                 return True
+    if status.get("bag_readable") is False:
+        return None
     return False
 
 
@@ -245,7 +247,13 @@ def format_puzzle_state(puzzle: Mapping[str, Any] | None) -> str | None:
     if isinstance(silph, Mapping):
         floor = silph.get("floor")
         if isinstance(floor, str) and floor:
-            card_text = "Card Key in bag" if silph.get("has_card_key") else "no Card Key"
+            has_key = silph.get("has_card_key")
+            if has_key is True:
+                card_text = "Card Key in bag"
+            elif has_key is False:
+                card_text = "no Card Key"
+            else:
+                card_text = "Card Key unknown"
             unlocked = silph.get("unlocked_doors")
             total = silph.get("total_doors")
             if isinstance(unlocked, int) and isinstance(total, int):

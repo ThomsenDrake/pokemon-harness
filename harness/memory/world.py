@@ -624,7 +624,7 @@ class WorldMemory:
         names = self.discovered_map_names()
         adjacency: dict[int, list[dict[str, Any]]] = {}
 
-        warp_groups: dict[tuple[int, int], list[tuple[int, int, int, int, str]]] = {}
+        warp_rows: list[tuple[int, int, int, int, dict[str, Any]]] = []
         for key, dest in self.warps.items():
             parts = key.split(",")
             if len(parts) != 3:
@@ -647,26 +647,29 @@ class WorldMemory:
                 dst_map,
                 str(dest.get("name") or f"map {dst_map}"),
             )
-            warp_groups.setdefault((src_map, dst_map), []).append(
-                (sx, sy, dst_x, dst_y, dst_label)
+            warp_rows.append(
+                (
+                    src_map,
+                    sx,
+                    sy,
+                    dst_map,
+                    {
+                        "kind": "warp",
+                        "from_map": src_map,
+                        "from_name": names.get(src_map, f"map {src_map}"),
+                        "x": sx,
+                        "y": sy,
+                        "to_map": dst_map,
+                        "to_name": dst_label,
+                        "land_x": dst_x,
+                        "land_y": dst_y,
+                    },
+                )
             )
-        for (src_map, dst_map), entries in sorted(warp_groups.items()):
-            entries.sort(key=lambda item: (item[0], item[1]))
-            sx, sy, dst_x, dst_y, dst_label = entries[0]
-            adjacency.setdefault(src_map, []).append(
-                {
-                    "kind": "warp",
-                    "from_map": src_map,
-                    "from_name": names.get(src_map, f"map {src_map}"),
-                    "x": sx,
-                    "y": sy,
-                    "tiles": [(item[0], item[1]) for item in entries],
-                    "to_map": dst_map,
-                    "to_name": dst_label,
-                    "land_x": dst_x,
-                    "land_y": dst_y,
-                }
-            )
+        for src_map, _sx, _sy, _dst_map, edge in sorted(
+            warp_rows, key=lambda row: (row[0], row[1], row[2], row[3])
+        ):
+            adjacency.setdefault(src_map, []).append(edge)
 
         conn_rows: list[tuple[int, str, int, dict[str, Any]]] = []
         for key, rec in self.crossed_connections.items():
@@ -689,6 +692,17 @@ class WorldMemory:
                 (coord[0], coord[1])
                 for coord in _parse_connection_tiles(rec.get("tiles"))
             ]
+            rev_rec = self.crossed_connections.get(
+                f"{dst_map},{OPPOSITE_CARDINAL[cardinal]}"
+            )
+            rev_tiles = (
+                _parse_connection_tiles(rev_rec.get("tiles"))
+                if isinstance(rev_rec, Mapping) and rev_rec.get("map_id") == src_map
+                else []
+            )
+            land_tile: tuple[int, int] | None = (
+                (rev_tiles[0][0], rev_tiles[0][1]) if rev_tiles else None
+            )
             conn_rows.append(
                 (
                     src_map,
@@ -705,6 +719,7 @@ class WorldMemory:
                             str(rec.get("name") or f"map {dst_map}"),
                         ),
                         "tiles": tiles,
+                        "land_tile": land_tile,
                     },
                 )
             )
@@ -716,55 +731,110 @@ class WorldMemory:
         return adjacency
 
     def find_discovered_route(
-        self, src_map: int, dst_map: int
+        self,
+        src_map: int,
+        dst_map: int,
+        *,
+        start_pos: tuple[int, int] | None = None,
+        can_reach_exit: Callable[
+            [int, tuple[int, int] | None, dict[str, Any]], bool
+        ]
+        | None = None,
     ) -> list[dict[str, Any]] | None:
         if not (isinstance(src_map, int) and isinstance(dst_map, int)):
             return None
         if src_map == dst_map:
             return []
         adjacency = self._discovered_adjacency()
-        seen: set[int] = {src_map}
-        parent: dict[int, tuple[int, dict[str, Any]]] = {}
-        queue: deque[int] = deque([src_map])
+        start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
+        seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
+        parent: dict[
+            tuple[int, tuple[int, int] | None],
+            tuple[tuple[int, tuple[int, int] | None], dict[str, Any]],
+        ] = {}
+        queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
         while queue:
-            cur = queue.popleft()
-            for edge in adjacency.get(cur, ()):
-                nxt = int(edge["to_map"])
-                if nxt in seen:
+            cur_map, cur_pos = queue.popleft()
+            for edge in adjacency.get(cur_map, ()):
+                if can_reach_exit is not None and not can_reach_exit(
+                    cur_map, cur_pos, edge
+                ):
                     continue
-                seen.add(nxt)
-                parent[nxt] = (cur, edge)
-                if nxt == dst_map:
+                nxt_map = int(edge["to_map"])
+                if edge["kind"] == "warp":
+                    nxt_pos: tuple[int, int] | None = (
+                        int(edge["land_x"]),
+                        int(edge["land_y"]),
+                    )
+                else:
+                    raw_land = edge.get("land_tile")
+                    nxt_pos = (
+                        (int(raw_land[0]), int(raw_land[1]))
+                        if isinstance(raw_land, tuple) and len(raw_land) == 2
+                        else None
+                    )
+                nxt_state = (nxt_map, nxt_pos)
+                if nxt_state in seen:
+                    continue
+                seen.add(nxt_state)
+                parent[nxt_state] = ((cur_map, cur_pos), edge)
+                if nxt_map == dst_map:
                     path: list[dict[str, Any]] = []
-                    node = dst_map
+                    node: tuple[int, tuple[int, int] | None] = nxt_state
                     while node in parent:
                         prev, step_edge = parent[node]
                         path.append(dict(step_edge))
                         node = prev
                     path.reverse()
                     return path
-                queue.append(nxt)
+                queue.append(nxt_state)
         return None
 
-    def reachable_discovered_maps(self, src_map: int) -> list[tuple[int, str]]:
+    def reachable_discovered_maps(
+        self,
+        src_map: int,
+        *,
+        start_pos: tuple[int, int] | None = None,
+        can_reach_exit: Callable[
+            [int, tuple[int, int] | None, dict[str, Any]], bool
+        ]
+        | None = None,
+    ) -> list[tuple[int, str]]:
         if not isinstance(src_map, int):
             return []
         names = self.discovered_map_names()
         adjacency = self._discovered_adjacency()
-        seen: set[int] = {src_map}
-        queue: deque[int] = deque([src_map])
+        start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
+        seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
+        seen_maps: set[int] = {src_map}
+        queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
         while queue:
-            cur = queue.popleft()
-            for edge in adjacency.get(cur, ()):
-                nxt = int(edge["to_map"])
-                if nxt not in seen:
-                    seen.add(nxt)
-                    queue.append(nxt)
-        out = [
-            (mid, names[mid])
-            for mid in seen
-            if mid in names
-        ]
+            cur_map, cur_pos = queue.popleft()
+            for edge in adjacency.get(cur_map, ()):
+                if can_reach_exit is not None and not can_reach_exit(
+                    cur_map, cur_pos, edge
+                ):
+                    continue
+                nxt_map = int(edge["to_map"])
+                if edge["kind"] == "warp":
+                    nxt_pos: tuple[int, int] | None = (
+                        int(edge["land_x"]),
+                        int(edge["land_y"]),
+                    )
+                else:
+                    raw_land = edge.get("land_tile")
+                    nxt_pos = (
+                        (int(raw_land[0]), int(raw_land[1]))
+                        if isinstance(raw_land, tuple) and len(raw_land) == 2
+                        else None
+                    )
+                nxt_state = (nxt_map, nxt_pos)
+                if nxt_state in seen:
+                    continue
+                seen.add(nxt_state)
+                seen_maps.add(nxt_map)
+                queue.append(nxt_state)
+        out = [(mid, names[mid]) for mid in seen_maps if mid in names]
         out.sort(key=lambda item: (item[1].lower(), item[0]))
         return out
 
@@ -1029,7 +1099,9 @@ class WorldMemory:
                 self.warps, added = merge_learned_warps(self.warps, live_parsed)
                 self.crossed_connections, connections_added = (
                     merge_learned_connections(
-                        self.crossed_connections, live_connections_parsed
+                        self.crossed_connections,
+                        live_connections_parsed,
+                        max_tiles=MAX_CONNECTION_TILES,
                     )
                 )
             else:
