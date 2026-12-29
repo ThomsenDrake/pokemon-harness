@@ -12,6 +12,7 @@ story-specific knowledge.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable
 
 from env.sprites_gen1 import sprite_label
@@ -58,6 +59,7 @@ TILE_BORDER_BR = 0x7E
 TILE_LETTER_P = 0x8F
 TILE_CURSOR = 0xED
 TILE_CURSOR_HOLLOW = 0xEC
+TILE_DOWN_ARROW = 0xEE
 LIST_MENU_PC_POKEMON = 0x00
 LIST_MENU_MOVES = 0x01
 LIST_MENU_PRICED_ITEM = 0x02
@@ -75,6 +77,8 @@ _PC_MENU_MARKERS = (
 )
 _PC_CONTEXT_MARKERS = ("PC", "WITHDRAW", "DEPOSIT", "RELEASE", "BOX")
 _BATTLE_ACTION_TOKENS = frozenset({"FIGHT", "PKMN", "ITEM", "RUN"})
+_QUANTITY_PICKER_RE = re.compile(r"^×\s*(\d+)(?:\s+¥\s*([\d,]+))?$")
+_LEVEL_SUBLINE_RE = re.compile(r"^(?::?L|LV)\s*\d+$", re.IGNORECASE)
 
 FACING_NAMES = {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}
 FACING_DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -87,6 +91,7 @@ _BORDER_TILES = frozenset({0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E})
 # tilemap already holds the result. $54 is also a map-graphics tile.
 _TILE_CHARS: dict[int, str] = {
     0x6D: ":",
+    0x6E: "Lv",
     0x70: "'",
     0x71: "'",
     0x72: '"',
@@ -294,13 +299,20 @@ def find_text_boxes(tiles: list[int] | bytes) -> list[tuple[int, int, int, int]]
             bottom = top + 1
             while bottom < TILEMAP_HEIGHT and _tile_at(tiles, bottom, left) == TILE_BORDER_V:
                 bottom += 1
-            if bottom >= TILEMAP_HEIGHT or _tile_at(tiles, bottom, left) != 0x7D:
+            if bottom >= TILEMAP_HEIGHT or _tile_at(tiles, bottom, left) not in {
+                TILE_BORDER_BL,
+                TILE_BORDER_H,
+            }:
                 continue
-            if _tile_at(tiles, bottom, right) != 0x7E:
+            if _tile_at(tiles, bottom, right) not in {
+                TILE_BORDER_BR,
+                TILE_BORDER_TR,
+                TILE_BORDER_H,
+            }:
                 continue
             if any(_tile_at(tiles, row, right) != TILE_BORDER_V for row in range(top + 1, bottom)):
                 continue
-            if any(_tile_at(tiles, bottom, col) != 0x7A for col in range(left + 1, right)):
+            if any(_tile_at(tiles, bottom, col) != TILE_BORDER_H for col in range(left + 1, right)):
                 continue
             boxes.append((top, left, bottom, right))
     boxes.sort()
@@ -458,6 +470,8 @@ def _decode_row_without_cursor(
             if hollow_col is None:
                 hollow_col = col
             continue
+        if tile == TILE_DOWN_ARROW:
+            continue
         decoded = decode_tile(tile)
         if decoded is None:
             continue
@@ -465,11 +479,57 @@ def _decode_row_without_cursor(
     return " ".join("".join(chars).split()), solid_col, hollow_col
 
 
-def _is_continuation_subline(text: str) -> bool:
-    if not text or text[0] not in {"×", "¥"}:
+def _is_continuation_subline(text: str, *, allow_bare_number: bool = False) -> bool:
+    if not text:
         return False
-    rest = text[1:].strip()
-    return bool(rest) and all(ch.isdigit() or ch in {",", "."} for ch in rest)
+    if text[0] in {"×", "¥"}:
+        rest = text[1:].strip()
+        return bool(rest) and all(ch.isdigit() or ch in {",", "."} for ch in rest)
+    if _LEVEL_SUBLINE_RE.match(text):
+        return True
+    if allow_bare_number and text.isdigit():
+        return True
+    return False
+
+
+def _is_scrolling_list_layout(
+    box: tuple[int, int, int, int],
+    pokemon: dict[str, Any],
+) -> bool:
+    top, left, bottom, right = box
+    top_y = _label_int(pokemon, "top_menu_y")
+    top_x = _label_int(pokemon, "top_menu_x")
+    if top_y == 4 and top_x == 5 and _box_contains_point(box, top_y, top_x):
+        return True
+    return top == 2 and left == 4 and right == 19 and bottom in {11, 12}
+
+
+def _decode_quantity_picker_box(
+    tiles: list[int] | bytes,
+    boxes: list[tuple[int, int, int, int]],
+) -> dict[str, Any] | None:
+    for box in reversed(boxes):
+        top, left, bottom, right = box
+        if bottom - top > 3:
+            continue
+        lines = _decode_box_interior(tiles, top, left, bottom, right)
+        if len(lines) != 1:
+            continue
+        match = _QUANTITY_PICKER_RE.match(lines[0])
+        if match is None:
+            continue
+        quantity = int(match.group(1))
+        result: dict[str, Any] = {
+            "kind": "quantity",
+            "cursor": 0,
+            "selected": lines[0],
+            "items": [lines[0]],
+            "quantity": quantity,
+        }
+        if match.group(2) is not None:
+            result["price"] = int(match.group(2).replace(",", ""))
+        return result
+    return None
 
 
 def _box_cursor_counts(
@@ -503,6 +563,7 @@ def _extract_box_menu(
     pokemon: dict[str, Any],
 ) -> tuple[list[str], int, str]:
     top, left, bottom, right = box
+    scrolling_list = _is_scrolling_list_layout(box, pokemon)
     items: list[str] = []
     solid_index: int | None = None
     hollow_index: int | None = None
@@ -513,14 +574,18 @@ def _extract_box_menu(
         )
         if not text:
             continue
-        if (
+        is_detail_row = (
             solid_col is None
             and hollow_col is None
-            and items
+            and bool(items)
             and last_item_row is not None
             and row == last_item_row + 1
-            and _is_continuation_subline(text)
-        ):
+            and (
+                _is_continuation_subline(text, allow_bare_number=scrolling_list)
+                or (scrolling_list and (row - top) % 2 == 1)
+            )
+        )
+        if is_detail_row:
             items[-1] = f"{items[-1]} {text}"
             continue
         items.append(text)
@@ -670,45 +735,61 @@ def _classify_framed_menu_kind(
     items: list[str],
     pokemon: dict[str, Any],
     *,
+    tiles: list[int] | bytes,
     box: tuple[int, int, int, int],
     other_text: str,
+    scrolling_list: bool,
 ) -> str:
     upper_items = [item.upper() for item in items]
     upper_set = set(upper_items)
     upper_other = other_text.upper()
     list_menu_id = _label_int(pokemon, "list_menu_id")
-    if start_menu_open(pokemon) and box[0] == 0 and box[1] == START_MENU_BOX_LEFT:
+    if (start_menu_open(pokemon) and box[0] == 0 and box[1] == START_MENU_BOX_LEFT) or (
+        {"ITEM", "SAVE"} <= upper_set
+    ):
         return "start"
-    if two_option_menu_ready(pokemon) or (
-        len(upper_items) == 2 and upper_set == {"YES", "NO"}
+    if (len(upper_items) == 2 and upper_set == {"YES", "NO"}) or (
+        two_option_menu_ready(pokemon) and not scrolling_list
     ):
         return "yes_no"
-    if shop_menu_open(pokemon) or list_menu_id == LIST_MENU_PRICED_ITEM:
-        return "mart"
-    if any("¥" in item for item in items) or ({"BUY", "SELL"} <= upper_set):
-        return "mart"
     if any(
         marker in item
         for item in upper_items
         for marker in _PC_MENU_MARKERS
     ):
         return "pc"
-    if list_menu_id == LIST_MENU_MOVES:
-        return "move_list"
-    if list_menu_id == LIST_MENU_ITEM:
-        if any(marker in upper_other for marker in _PC_CONTEXT_MARKERS):
-            return "pc"
-        return "bag"
     if (
-        list_menu_id == LIST_MENU_PC_POKEMON
-        and _label_int(pokemon, "list_scroll_offset") is not None
-        and any(marker in upper_other for marker in _PC_CONTEXT_MARKERS)
+        party_menu_cursor_drawn(tiles)
+        or ({"STATS", "SWITCH"} <= upper_set)
+        or ({"SUMMARY", "SWITCH"} <= upper_set)
+        or ({"SWITCH", "CANCEL"} <= upper_set)
     ):
-        return "pc"
-    if upper_set and upper_set <= {"USE", "TOSS", "CANCEL"} and "USE" in upper_set:
+        return "party"
+    if (
+        not scrolling_list
+        and upper_set
+        and upper_set <= {"USE", "TOSS", "CANCEL", "GIVE"}
+        and bool(upper_set & {"USE", "TOSS"})
+    ):
         return "bag"
-    if {"ITEM", "SAVE"} <= upper_set:
-        return "start"
+    if ({"BUY", "SELL"} <= upper_set) or any("¥" in item for item in items):
+        return "mart"
+    if shop_menu_open(pokemon) and not scrolling_list:
+        return "mart"
+    if scrolling_list:
+        if list_menu_id == LIST_MENU_PRICED_ITEM:
+            return "mart"
+        if list_menu_id == LIST_MENU_MOVES:
+            return "move_list"
+        if list_menu_id == LIST_MENU_ITEM:
+            if any(marker in upper_other for marker in _PC_CONTEXT_MARKERS):
+                return "pc"
+            return "bag"
+        if list_menu_id == LIST_MENU_PC_POKEMON:
+            if any(marker in upper_other for marker in _PC_CONTEXT_MARKERS) or any(
+                "LV" in item or ":L" in item for item in upper_items
+            ):
+                return "pc"
     return "menu"
 
 
@@ -733,6 +814,11 @@ def decode_menu_state(
 
     if party_selection_menu_open(tiles, pokemon) and not solid_boxes:
         return _decode_party_menu(tiles, pokemon)
+
+    if not solid_boxes:
+        quantity_picker = _decode_quantity_picker_box(tiles, boxes)
+        if quantity_picker is not None:
+            return quantity_picker
 
     active_box: tuple[int, int, int, int] | None = None
     if solid_boxes:
@@ -767,6 +853,7 @@ def decode_menu_state(
         if battle_action is not None:
             return battle_action
 
+    scrolling_list = _is_scrolling_list_layout(active_box, pokemon)
     items, cursor, selected = _extract_box_menu(tiles, active_box, pokemon)
     other_lines: list[str] = []
     for box in boxes:
@@ -775,8 +862,10 @@ def decode_menu_state(
     kind = _classify_framed_menu_kind(
         items,
         pokemon,
+        tiles=tiles,
         box=active_box,
         other_text=" / ".join(other_lines),
+        scrolling_list=scrolling_list,
     )
     menu: dict[str, Any] = {
         "kind": kind,
@@ -786,9 +875,9 @@ def decode_menu_state(
     }
     scroll_offset = _label_int(pokemon, "list_scroll_offset")
     if (
-        scroll_offset is not None
+        scrolling_list
+        and scroll_offset is not None
         and kind in {"bag", "mart", "pc", "move_list"}
-        and not shop_menu_open(pokemon)
     ):
         menu["scroll_offset"] = scroll_offset
     return menu

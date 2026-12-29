@@ -8,6 +8,7 @@ from harness.durable_memory import (
     geography_mismatch_reason,
     live_memory_path,
     load_memory_file,
+    merge_learned_connections,
     merge_learned_warps,
 )
 
@@ -478,15 +479,8 @@ class WorldMemory:
         dst_map = record.get("map_id")
         return f"map {dst_map}" if isinstance(dst_map, int) else None
 
-    def discovered_connections(self, map_id: int) -> dict[str, str]:
+    def crossed_connections_from(self, map_id: int) -> dict[str, str]:
         out: dict[str, str] = {}
-        entry = self.world.get(map_id)
-        if isinstance(entry, dict):
-            conns = entry.get("connections")
-            if isinstance(conns, dict):
-                for direction, dest in conns.items():
-                    if isinstance(direction, str) and isinstance(dest, str):
-                        out[direction] = dest
         prefix = f"{map_id},"
         for key, record in self.crossed_connections.items():
             if not key.startswith(prefix):
@@ -497,6 +491,18 @@ class WorldMemory:
             name = record.get("name")
             if isinstance(name, str) and name:
                 out[parts[1]] = name
+        return out
+
+    def discovered_connections(self, map_id: int) -> dict[str, str]:
+        out: dict[str, str] = {}
+        entry = self.world.get(map_id)
+        if isinstance(entry, dict):
+            conns = entry.get("connections")
+            if isinstance(conns, dict):
+                for direction, dest in conns.items():
+                    if isinstance(direction, str) and isinstance(dest, str):
+                        out[direction] = dest
+        out.update(self.crossed_connections_from(map_id))
         return out
 
     def discovered_warps_from(self, map_id: int) -> dict[tuple[int, int], dict[str, Any]]:
@@ -606,7 +612,7 @@ class WorldMemory:
                 for dest in (self.world[map_id].get("connections") or {}).values():
                     add(dest)
             else:
-                for dest in self.discovered_connections(map_id).values():
+                for dest in self.crossed_connections_from(map_id).values():
                     add(dest)
                 for dest_info in self.discovered_warps_from(map_id).values():
                     add(dest_info.get("name"))
@@ -702,7 +708,16 @@ class WorldMemory:
         live_parsed = parse_warps(live_raw)
         dropped += max(0, len(live_raw) - len(live_parsed))
 
+        raw_live_connections = (
+            live.get("crossed_connections") if isinstance(live, dict) else None
+        )
+        live_connections_raw: dict[str, Any] = (
+            raw_live_connections if isinstance(raw_live_connections, dict) else {}
+        )
+        live_connections_parsed = parse_crossed_connections(live_connections_raw)
+
         added = 0
+        connections_added = 0
         live_skip: str | None = None
         if live is None:
             live_skip = "missing"
@@ -710,10 +725,15 @@ class WorldMemory:
             live_skip = geography_mismatch_reason(live, identity)
             if live_skip is None:
                 self.warps, added = merge_learned_warps(self.warps, live_parsed)
+                self.crossed_connections, connections_added = (
+                    merge_learned_connections(
+                        self.crossed_connections, live_connections_parsed
+                    )
+                )
             else:
                 dropped += sum(1 for key in live_parsed if key not in self.warps)
 
-        if added:
+        if added or connections_added:
             self._mark_dirty()
         payload: dict[str, Any] = {
             "status": "durable_warps_merged",
@@ -723,6 +743,8 @@ class WorldMemory:
             "added_from_live": added,
             "dropped": dropped,
         }
+        if connections_added:
+            payload["connections_added_from_live"] = connections_added
         if live_skip:
             payload["live_skip"] = live_skip
         return payload

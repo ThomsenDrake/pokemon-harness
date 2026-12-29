@@ -123,6 +123,7 @@ from harness.actions.raw import (
 )
 from harness.actions.registry import (
     EVAL_SYSTEM_PROMPT,
+    EVAL_TOOLS,
     SYSTEM_PROMPT,
     TOOLS,
     TRUNCATION_RETRY_PROMPT,
@@ -162,6 +163,7 @@ __all__ = [
     "CollisionConstraints",
     "DEFAULT_WAIT_FRAMES",
     "EVAL_SYSTEM_PROMPT",
+    "EVAL_TOOLS",
     "FACING_DIRECTIONS",
     "FRLG_OAKS_LAB_MAP_ID",
     "MAX_BATTLE_MENU_POLLS",

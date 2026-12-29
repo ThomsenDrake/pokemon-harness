@@ -508,7 +508,7 @@ class ObservationBuilder:
             lines.append(f'ON-SCREEN TEXT: "{screen_text.strip()}"')
         menu = status.get("menu")
         if isinstance(menu, Mapping) and (
-            control == "MENU"
+            control in {"MENU", "BATTLE"}
             or menu.get("kind") == "yes_no"
             or two_option_menu_ready(dict(pokemon))
         ):

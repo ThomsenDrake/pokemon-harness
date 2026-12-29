@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -9,6 +11,7 @@ from env.gamestate import read_game_status
 from env.symbols import SymbolMap
 from env.text_gen1 import (
     LIST_MENU_ITEM,
+    LIST_MENU_PC_POKEMON,
     LIST_MENU_PRICED_ITEM,
     TILEMAP_SIZE,
     TILEMAP_WIDTH,
@@ -19,13 +22,22 @@ from env.text_gen1 import (
 )
 from harness.actions import (
     EVAL_SYSTEM_PROMPT,
+    EVAL_TOOLS,
     SYSTEM_PROMPT,
     TOOLS,
     system_prompt_for_config,
+    tool_names,
+    tool_schemas_for_config,
 )
 from harness.config import HarnessConfig, build_run_manifest
-from harness.durable_memory import durable_payload, history_from_payload
+from harness.durable_memory import (
+    durable_payload,
+    history_from_payload,
+    live_memory_path,
+)
 from harness.examples.gym_agent import GymAgent
+from harness.llm import LLMResponse, gym_system_message
+from harness.memory import WorldMemory
 from harness.meta import DEFAULT_EVAL_GOAL
 from harness.perception import format_active_menu_line
 
@@ -340,7 +352,6 @@ def test_read_menu_state_pc_menu_and_yes_no_box() -> None:
         "cursor": 1,
         "selected": "DEPOSIT PKMN",
         "items": pc_entries,
-        "scroll_offset": 0,
     }
 
     yn_tiles = _blank_tiles()
@@ -805,17 +816,545 @@ def test_manifest_and_comparability_hash_reflect_eval_vs_stream_system_prompt() 
 
     default_eval_manifest = build_run_manifest(
         eval_cfg,
-        tool_schemas=TOOLS,
         resolved_model="openai/gpt-5-nano",
         git_sha="abc",
         git_dirty=False,
     )
     default_stream_manifest = build_run_manifest(
         stream_cfg,
-        tool_schemas=TOOLS,
         resolved_model="openai/gpt-5-nano",
         git_sha="abc",
         git_dirty=False,
     )
     assert default_eval_manifest["system_prompt_sha256"] == expected_eval_sha
     assert default_stream_manifest["system_prompt_sha256"] == expected_stream_sha
+    assert default_eval_manifest["tool_schemas_sha256"] == eval_manifest["tool_schemas_sha256"]
+    assert default_stream_manifest["tool_schemas_sha256"] == stream_manifest["tool_schemas_sha256"]
+    assert eval_manifest["tool_schemas_sha256"] != stream_manifest["tool_schemas_sha256"]
+
+
+def test_eval_vs_stream_llm_messages_and_tool_schemas_exclude_take_starter_and_coaching(
+    tmp_path: Path,
+) -> None:
+    eval_cfg = HarnessConfig.eval_preset(sav_path=str(tmp_path / "eval.sav"))
+    stream_cfg = HarnessConfig.stream_preset(sav_path=str(tmp_path / "stream.sav"))
+
+    assert "take_starter" not in tool_names(tool_schemas_for_config(eval_cfg))
+    assert "take_starter" in tool_names(tool_schemas_for_config(stream_cfg))
+    assert tool_schemas_for_config(eval_cfg) == EVAL_TOOLS
+    assert tool_schemas_for_config(stream_cfg) == TOOLS
+
+    serialized_eval_schemas = json.dumps(EVAL_TOOLS)
+    for forbidden in (
+        "Oak's lab",
+        "Oak's Lab",
+        "pokeball",
+        "take_starter",
+        "nickname",
+        "objective",
+        "checkpoint",
+        "FIGHT menu",
+    ):
+        assert forbidden not in serialized_eval_schemas
+
+    strategy_off_chapter_cfg = HarnessConfig.stream_preset(
+        strategy_prompt=False,
+        guidance_mode="chapter",
+    )
+    assert system_prompt_for_config(strategy_off_chapter_cfg) == EVAL_SYSTEM_PROMPT
+    assert tool_schemas_for_config(strategy_off_chapter_cfg) == EVAL_TOOLS
+
+    captured: dict[str, dict[str, Any]] = {}
+    status = {
+        "map_id": 0,
+        "map_name": "Pallet Town",
+        "party": [],
+        "badges": [],
+        "money": 3000,
+        "game_started": True,
+        "exits": [],
+        "connections": {},
+    }
+    state = {
+        "rom": {"filename": "pokered.gb"},
+        "pokemon": {"x": 5, "y": 6, "facing": 0x00, "font_loaded": 0, "window_y": 0x90},
+        "status": status,
+    }
+
+    for label, cfg in (("eval", eval_cfg), ("stream", stream_cfg)):
+        agent = _make_agent(cfg)
+        agent._history = [
+            gym_system_message(agent._tools.system_prompt, config=agent._config)
+        ]
+
+        def fake_chat(
+            messages: list[dict[str, Any]],
+            *,
+            tools: list[dict[str, Any]] | None = None,
+            _label: str = label,
+            **_kwargs: Any,
+        ) -> LLMResponse:
+            captured[_label] = {"messages": list(messages), "tools": list(tools or [])}
+            tc = SimpleNamespace(
+                id="call_1",
+                function=SimpleNamespace(name="press", arguments='{"buttons": ["A"]}'),
+            )
+            raw_resp = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]))]
+            )
+            return LLMResponse(
+                provider="test",
+                model="test-model",
+                content="",
+                reasoning=None,
+                usage={},
+                latency_ms=1,
+                attempts=1,
+                raw_response=raw_resp,
+            )
+
+        agent._llm.chat.side_effect = fake_chat
+        with (
+            patch.object(agent, "state", return_value=state),
+            patch.object(agent, "sequence", return_value={"ok": True}),
+            patch.object(agent, "screenshot_bytes", return_value=b"\x89PNG\r\n\x1a\n"),
+            patch.object(agent, "_execute_tool", return_value={"ok": True}),
+            patch.object(agent, "emit"),
+            patch.object(agent, "_emit_safe"),
+        ):
+            agent._play_one_turn()
+
+        if label == "eval":
+            rejected = agent._tools.dispatch_tool("take_starter", {})
+            assert "unknown tool" in rejected.get("error", "")
+
+    eval_sys = captured["eval"]["messages"][0]["content"]
+    stream_sys = captured["stream"]["messages"][0]["content"]
+    eval_sys_text = (
+        eval_sys[0]["text"] if isinstance(eval_sys, list) else str(eval_sys)
+    )
+    stream_sys_text = (
+        stream_sys[0]["text"] if isinstance(stream_sys, list) else str(stream_sys)
+    )
+    assert eval_sys_text == EVAL_SYSTEM_PROMPT
+    assert captured["eval"]["tools"] == EVAL_TOOLS
+    assert stream_sys_text == SYSTEM_PROMPT
+    assert captured["stream"]["tools"] == TOOLS
+
+
+def test_battle_active_menu_renders_for_action_and_move_menus_but_not_plain_dialogue() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+    agent = _make_agent(HarnessConfig.eval_preset())
+
+    action_tiles = _blank_tiles()
+    _draw_box(action_tiles, 12, 8, 17, 19)
+    _put(action_tiles, 14, 9, [0xED] + _encode("FIGHT"))
+    _put(action_tiles, 14, 16, [0xE1, 0xE2])
+    _put(action_tiles, 16, 10, _encode("ITEM"))
+    _put(action_tiles, 16, 16, _encode("RUN"))
+    action_mem = _memory_with(
+        action_tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wIsInBattle=1,
+        wTopMenuItemX=9,
+        wTopMenuItemY=14,
+        wCurrentMenuItem=0,
+    )
+    action_pokemon = {
+        "x": 5,
+        "y": 6,
+        "facing": 0x00,
+        "font_loaded": 1,
+        "window_y": 0x00,
+        "in_battle": 1,
+        "top_menu_x": 9,
+        "top_menu_y": 14,
+        "menu_state": 0,
+    }
+    action_status: dict[str, Any] = {
+        "map_id": 12,
+        "map_name": "Route 1",
+        "game_started": True,
+        "battle": {"type": "wild"},
+    }
+    attach_gen1_perception(action_status, action_pokemon, symbols, _reader(action_mem))
+    assert action_status["control"] == "BATTLE"
+    assert action_status["menu"] == {
+        "kind": "battle_action",
+        "cursor": 0,
+        "selected": "FIGHT",
+        "items": ["FIGHT", "PKMN", "ITEM", "RUN"],
+    }
+    with patch.object(
+        agent,
+        "state",
+        return_value={"pokemon": action_pokemon, "status": action_status},
+    ):
+        action_lines = agent._perception_lines(action_status, action_pokemon, 5, 6)
+    assert 'ACTIVE MENU (battle_action): cursor=0 ("FIGHT") | items: FIGHT, PKMN, ITEM, RUN' in action_lines
+
+    move_tiles = _blank_tiles()
+    _put(move_tiles, 12, 5, [0x7A] * 14 + [0x7B])
+    for row in range(13, 17):
+        move_tiles[row * TILEMAP_WIDTH + 4] = 0x7C
+        move_tiles[row * TILEMAP_WIDTH + 19] = 0x7C
+    _put(move_tiles, 17, 4, [0x7D] + [0x7A] * 14 + [0x7E])
+    _put(move_tiles, 13, 6, _encode("TACKLE"))
+    _put(move_tiles, 14, 5, [0xED] + _encode("TAIL WHIP"))
+    _put(move_tiles, 15, 6, _encode("BUBBLE"))
+    _put(move_tiles, 16, 6, _encode("-"))
+    move_mem = _memory_with(
+        move_tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wIsInBattle=1,
+        wTopMenuItemX=5,
+        wTopMenuItemY=12,
+        wCurrentMenuItem=2,
+        wPlayerMoveListIndex=1,
+    )
+    move_pokemon = {
+        "x": 5,
+        "y": 6,
+        "facing": 0x00,
+        "font_loaded": 1,
+        "window_y": 0x00,
+        "in_battle": 1,
+        "top_menu_x": 5,
+        "top_menu_y": 12,
+        "menu_state": 2,
+        "player_move_list_index": 1,
+    }
+    move_status: dict[str, Any] = {
+        "map_id": 12,
+        "map_name": "Route 1",
+        "game_started": True,
+        "battle": {"type": "wild"},
+    }
+    attach_gen1_perception(move_status, move_pokemon, symbols, _reader(move_mem))
+    assert move_status["control"] == "BATTLE"
+    assert move_status["menu"] == {
+        "kind": "battle_move",
+        "cursor": 1,
+        "selected": "TAIL WHIP",
+        "items": ["TACKLE", "TAIL WHIP", "BUBBLE"],
+    }
+    with patch.object(
+        agent,
+        "state",
+        return_value={"pokemon": move_pokemon, "status": move_status},
+    ):
+        move_lines = agent._perception_lines(move_status, move_pokemon, 5, 6)
+    assert 'ACTIVE MENU (battle_move): cursor=1 ("TAIL WHIP") | items: TACKLE, TAIL WHIP, BUBBLE' in move_lines
+
+    dlg_tiles = _blank_tiles()
+    _draw_box(dlg_tiles, 12, 0, 17, 19)
+    _put(dlg_tiles, 14, 1, _encode("Wild PIDGEY appeared!"))
+    dlg_tiles[16 * TILEMAP_WIDTH + 18] = 0xEE
+    dlg_mem = _memory_with(dlg_tiles, wFontLoaded=1, hWY=0x00, wIsInBattle=1)
+    dlg_pokemon = {
+        "x": 5,
+        "y": 6,
+        "facing": 0x00,
+        "font_loaded": 1,
+        "window_y": 0x00,
+        "in_battle": 1,
+    }
+    dlg_status: dict[str, Any] = {
+        "map_id": 12,
+        "map_name": "Route 1",
+        "game_started": True,
+        "battle": {"type": "wild"},
+    }
+    attach_gen1_perception(dlg_status, dlg_pokemon, symbols, _reader(dlg_mem))
+    assert dlg_status["control"] == "BATTLE"
+    assert dlg_status["menu"] is None
+    with patch.object(
+        agent,
+        "state",
+        return_value={"pokemon": dlg_pokemon, "status": dlg_status},
+    ):
+        dlg_lines = agent._perception_lines(dlg_status, dlg_pokemon, 5, 6)
+    assert not any(line.startswith("ACTIVE MENU") for line in dlg_lines)
+
+
+def test_scrolling_list_folds_pc_levels_and_ignores_scroll_down_arrow() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+
+    pc_tiles = _blank_tiles()
+    _draw_box(pc_tiles, 2, 4, 12, 19)
+    _put(pc_tiles, 4, 6, _encode("PIKACHU"))
+    _put(pc_tiles, 5, 13, [0x6E] + _encode("12"))
+    _put(pc_tiles, 6, 6, _encode("PIDGEY"))
+    _put(pc_tiles, 7, 13, [0x6E] + _encode("5"))
+    _put(pc_tiles, 8, 5, [0xED] + _encode("RATTATA"))
+    _put(pc_tiles, 9, 13, [0x6E] + _encode("3"))
+    _put(pc_tiles, 10, 6, _encode("CATERPIE"))
+    _put(pc_tiles, 11, 13, [0x6E] + _encode("4"))
+    pc_tiles[11 * TILEMAP_WIDTH + 18] = 0xEE
+    _draw_box(pc_tiles, 12, 0, 17, 19)
+    _put(pc_tiles, 14, 1, _encode("WITHDRAW which PKMN?"))
+
+    pc_mem = _memory_with(
+        pc_tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wTopMenuItemX=5,
+        wTopMenuItemY=4,
+        wCurrentMenuItem=2,
+        wMaxMenuItem=3,
+        wListMenuID=LIST_MENU_PC_POKEMON,
+        wListScrollOffset=2,
+    )
+    pc_menu = read_menu_state(symbols, _reader(pc_mem))
+    assert pc_menu == {
+        "kind": "pc",
+        "cursor": 2,
+        "selected": "RATTATA Lv3",
+        "items": ["PIKACHU Lv12", "PIDGEY Lv5", "RATTATA Lv3", "CATERPIE Lv4"],
+        "scroll_offset": 2,
+    }
+
+    bag_tiles = _blank_tiles()
+    _draw_box(bag_tiles, 2, 4, 12, 19)
+    _put(bag_tiles, 4, 6, _encode("POTION"))
+    _put(bag_tiles, 5, 15, _encode("×03"))
+    _put(bag_tiles, 6, 6, _encode("POKE BALL"))
+    _put(bag_tiles, 7, 15, _encode("×05"))
+    _put(bag_tiles, 8, 6, _encode("ANTIDOTE"))
+    _put(bag_tiles, 9, 15, _encode("×02"))
+    _put(bag_tiles, 10, 5, [0xED] + _encode("TOWN MAP"))
+    bag_tiles[11 * TILEMAP_WIDTH + 18] = 0xEE
+
+    bag_mem = _memory_with(
+        bag_tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wTopMenuItemX=5,
+        wTopMenuItemY=4,
+        wCurrentMenuItem=3,
+        wMaxMenuItem=3,
+        wListMenuID=LIST_MENU_ITEM,
+        wListScrollOffset=1,
+    )
+    bag_menu = read_menu_state(symbols, _reader(bag_mem))
+    assert bag_menu == {
+        "kind": "bag",
+        "cursor": 3,
+        "selected": "TOWN MAP",
+        "items": ["POTION ×03", "POKE BALL ×05", "ANTIDOTE ×02", "TOWN MAP"],
+        "scroll_offset": 1,
+    }
+
+
+def test_mart_quantity_picker_decodes_as_quantity_menu_not_dialogue() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+    tiles = _blank_tiles()
+    _draw_box(tiles, 0, 11, 2, 19)
+    _put(tiles, 1, 13, _encode("¥3000"))
+    _draw_box(tiles, 2, 4, 12, 19)
+    _put(tiles, 4, 5, [0xEC] + _encode("POKE BALL"))
+    _put(tiles, 5, 14, _encode("¥200"))
+    _put(tiles, 6, 6, _encode("POTION"))
+    _put(tiles, 7, 14, _encode("¥300"))
+    _draw_box(tiles, 9, 7, 11, 19)
+    _put(tiles, 10, 8, _encode("×03   ¥600"))
+    _draw_box(tiles, 12, 0, 17, 19)
+    _put(tiles, 14, 1, _encode("POKE BALL? How many?"))
+
+    memory = _memory_with(
+        tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wTextBoxID=0x15,
+        wTopMenuItemX=5,
+        wTopMenuItemY=4,
+        wCurrentMenuItem=0,
+        wMaxMenuItem=2,
+        wListMenuID=LIST_MENU_PRICED_ITEM,
+        wListScrollOffset=0,
+    )
+    pokemon = {
+        "font_loaded": 1,
+        "window_y": 0x00,
+        "in_battle": 0,
+        "text_state": 0x15,
+        "top_menu_x": 5,
+        "top_menu_y": 4,
+        "menu_state": 0,
+        "max_menu_item": 2,
+        "list_menu_id": LIST_MENU_PRICED_ITEM,
+        "list_scroll_offset": 0,
+    }
+    status: dict[str, Any] = {}
+    attach_gen1_perception(status, pokemon, symbols, _reader(memory))
+    assert status["control"] == "MENU"
+    assert status["menu"] == {
+        "kind": "quantity",
+        "cursor": 0,
+        "selected": "×03 ¥600",
+        "items": ["×03 ¥600"],
+        "quantity": 3,
+        "price": 600,
+    }
+    assert format_active_menu_line(status["menu"]) == (
+        'ACTIVE MENU (quantity): cursor=0 ("×03 ¥600") | items: ×03 ¥600'
+    )
+
+
+def test_stale_list_menu_id_does_not_misclassify_party_or_bag_submenus() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+
+    party_sub_tiles = _blank_tiles(0x7F)
+    _put(party_sub_tiles, 0, 3, _encode("SQUIRTLE"))
+    _put(party_sub_tiles, 1, 4, _encode("20/20"))
+    party_sub_tiles[1 * TILEMAP_WIDTH] = 0xEC
+    _draw_box(party_sub_tiles, 11, 11, 17, 19)
+    _put(party_sub_tiles, 12, 12, [0xED] + _encode("STATS"))
+    _put(party_sub_tiles, 14, 13, _encode("SWITCH"))
+    _put(party_sub_tiles, 16, 13, _encode("CANCEL"))
+
+    party_sub_mem = _memory_with(
+        party_sub_tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wTopMenuItemX=12,
+        wTopMenuItemY=12,
+        wCurrentMenuItem=0,
+        wMaxMenuItem=2,
+        wListMenuID=LIST_MENU_PRICED_ITEM,
+        wListScrollOffset=3,
+    )
+    party_sub = read_menu_state(symbols, _reader(party_sub_mem))
+    assert party_sub == {
+        "kind": "party",
+        "cursor": 0,
+        "selected": "STATS",
+        "items": ["STATS", "SWITCH", "CANCEL"],
+    }
+
+    bag_sub_tiles = _blank_tiles()
+    _draw_box(bag_sub_tiles, 10, 13, 15, 19)
+    _put(bag_sub_tiles, 11, 14, [0xED] + _encode("USE"))
+    _put(bag_sub_tiles, 13, 15, _encode("TOSS"))
+
+    bag_sub_mem = _memory_with(
+        bag_sub_tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wTopMenuItemX=14,
+        wTopMenuItemY=11,
+        wCurrentMenuItem=0,
+        wMaxMenuItem=1,
+        wListMenuID=LIST_MENU_PRICED_ITEM,
+        wListScrollOffset=5,
+    )
+    bag_sub = read_menu_state(symbols, _reader(bag_sub_mem))
+    assert bag_sub == {
+        "kind": "bag",
+        "cursor": 0,
+        "selected": "USE",
+        "items": ["USE", "TOSS"],
+    }
+
+
+def test_eval_format_visited_maps_does_not_leak_uncrossed_neighbors_from_stream_seed() -> None:
+    mem = WorldMemory()
+    mem.restore(
+        {
+            "world": {
+                "0": {
+                    "name": "Pallet Town",
+                    "first_turn": 1,
+                    "visits": 2,
+                    "connections": {"north": "Route 1"},
+                },
+                "12": {
+                    "name": "Route 1",
+                    "first_turn": 3,
+                    "visits": 1,
+                    "connections": {"south": "Pallet Town", "north": "Viridian City"},
+                },
+            },
+            "warps": {},
+            "crossed_connections": {},
+        }
+    )
+    status = {
+        "map_id": 0,
+        "map_name": "Pallet Town",
+        "connections": {"north": "Route 1"},
+        "exits": [],
+    }
+    eval_line = mem.format_visited_maps(status, rom_oracle_nav=False)
+    assert eval_line == "VISITED MAPS: 2 maps; nearby: Pallet Town"
+    assert "Route 1" not in eval_line
+
+    stream_line = mem.format_visited_maps(status, rom_oracle_nav=True)
+    assert "Route 1" in stream_line
+
+    mem.record_connection(0, "north", 12, "Route 1", src_name="Pallet Town")
+    eval_after = mem.format_visited_maps(status, rom_oracle_nav=False)
+    assert eval_after == "VISITED MAPS: 2 maps; nearby: Pallet Town, Route 1"
+
+
+def test_live_crossed_connections_survive_continue_restart_and_respect_identity(
+    tmp_path: Path,
+) -> None:
+    committed_path = tmp_path / "pokered.sav.memory.json"
+    live_path = live_memory_path(committed_path)
+    identity = {
+        "player_name": "RED",
+        "player_id": 12345,
+        "play_time": "0:10",
+        "play_minutes": 10,
+        "rom": "pokered",
+    }
+    committed_payload = {
+        "version": 1,
+        **identity,
+        "warps": {},
+        "crossed_connections": {
+            "0,north": {"map_id": 12, "name": "Route 1"},
+        },
+    }
+    live_payload = {
+        "version": 1,
+        "player_name": "RED",
+        "player_id": 12345,
+        "play_time": "0:25",
+        "play_minutes": 25,
+        "rom": "pokered",
+        "warps": {},
+        "crossed_connections": {
+            "0,north": {"map_id": 99, "name": "Corrupted"},
+            "12,north": {"map_id": 1, "name": "Viridian City"},
+            "1,south": {"map_id": 12, "name": "Route 1"},
+        },
+    }
+    committed_path.write_text(json.dumps(committed_payload), encoding="utf-8")
+    live_path.write_text(json.dumps(live_payload), encoding="utf-8")
+
+    dirty_calls = 0
+
+    def mark_dirty() -> None:
+        nonlocal dirty_calls
+        dirty_calls += 1
+
+    mem = WorldMemory(on_dirty=mark_dirty)
+    mem.restore(history_from_payload(committed_payload))
+    report = mem.merge_live_warps(committed_payload, identity, committed_path)
+    assert report["connections_added_from_live"] == 2
+    assert dirty_calls == 1
+    assert mem.crossed_connections["0,north"] == {"map_id": 12, "name": "Route 1"}
+    assert mem.crossed_connections["12,north"] == {"map_id": 1, "name": "Viridian City"}
+    assert mem.crossed_connections["1,south"] == {"map_id": 12, "name": "Route 1"}
+
+    wrong_trainer = {**identity, "player_id": 99999}
+    other_mem = WorldMemory()
+    other_mem.restore(history_from_payload(committed_payload))
+    skipped = other_mem.merge_live_warps(committed_payload, wrong_trainer, committed_path)
+    assert "live_skip" in skipped
+    assert "12,north" not in other_mem.crossed_connections
+    assert "connections_added_from_live" not in skipped

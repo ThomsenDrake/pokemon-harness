@@ -452,7 +452,7 @@ def build_run_manifest(
     config: HarnessConfig,
     *,
     system_prompt: str | None = None,
-    tool_schemas: Any,
+    tool_schemas: Any = None,
     resolved_model: str,
     rom_sha256: str | None = None,
     start_state_sha256: str | None = None,
@@ -460,15 +460,24 @@ def build_run_manifest(
     git_sha: str | None = None,
     git_dirty: bool | None = None,
 ) -> dict[str, Any]:
-    if system_prompt is None:
-        from harness.actions.registry import system_prompt_for_config
+    if system_prompt is None or tool_schemas is None:
+        from harness.actions.registry import (
+            system_prompt_for_config,
+            tool_schemas_for_config,
+        )
 
-        resolved_prompt = system_prompt_for_config(config)
+        resolved_prompt = (
+            system_prompt_for_config(config) if system_prompt is None else system_prompt
+        )
+        resolved_schemas = (
+            tool_schemas_for_config(config) if tool_schemas is None else tool_schemas
+        )
     else:
         resolved_prompt = system_prompt
+        resolved_schemas = tool_schemas
     config_dict = config.to_dict()
     system_prompt_sha256 = _sha256_bytes(resolved_prompt.encode("utf-8"))
-    tool_schemas_sha256 = _sha256_canonical_json(tool_schemas)
+    tool_schemas_sha256 = _sha256_canonical_json(resolved_schemas)
     comparability_payload = {
         "config": config.comparability_dict(),
         "system_prompt_sha256": system_prompt_sha256,

@@ -2180,7 +2180,11 @@ class PokemonRunner(PokemonAgent):
             else None
         )
         tools_reg = getattr(self, "_tools", None)
-        tool_schemas = tools_reg.schemas if tools_reg is not None else TOOLS
+        tool_schemas = (
+            tools_reg.schemas
+            if tools_reg is not None
+            else tool_schemas_for_config(self._config)
+        )
         manifest = build_run_manifest(
             self._config,
             system_prompt=self._active_system_prompt(),

@@ -11,6 +11,7 @@ from harness.actions.pathfinding import astar, reachable_tiles, unexplored_edges
 from harness.actions.raw import RawActionController, RawActionEnv
 from harness.actions.registry import (
     EVAL_SYSTEM_PROMPT,
+    EVAL_TOOLS,
     SYSTEM_PROMPT,
     TOOLS,
     TRUNCATION_RETRY_PROMPT,
@@ -107,6 +108,7 @@ __all__ = [
     "DEFAULT_INGAME_SAVE_INTERVAL_SEC",
     "DEFAULT_STEER_MAX_TURNS",
     "EVAL_SYSTEM_PROMPT",
+    "EVAL_TOOLS",
     "GymAgent",
     "HarnessConfig",
     "LLMClient",

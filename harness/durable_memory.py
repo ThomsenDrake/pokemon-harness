@@ -248,6 +248,20 @@ def merge_learned_warps(
     return merged, added
 
 
+def merge_learned_connections(
+    committed: dict[str, Any],
+    live: dict[str, Any],
+) -> tuple[dict[str, Any], int]:
+    """Keep committed crossed connections and add keys that exist only in live."""
+    merged = dict(committed)
+    added = 0
+    for key, value in live.items():
+        if key not in merged:
+            merged[key] = value
+            added += 1
+    return merged, added
+
+
 def _non_negative_int(value: Any) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
