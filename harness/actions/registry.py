@@ -11,7 +11,17 @@ if TYPE_CHECKING:
 
 TRUNCATION_RETRY_PROMPT = "The previous reply hit the length cap. Call exactly one tool now."
 MEMORY_TOOL_NAMES = frozenset({"note", "update_memory"})
-SEMANTIC_TOOL_NAMES = frozenset({"interact", "battle_switch", "battle_use_item"})
+SEMANTIC_TOOL_NAMES = frozenset(
+    {
+        "interact",
+        "battle_switch",
+        "battle_use_item",
+        "use_item",
+        "party_action",
+        "shop",
+        "pc_pokemon",
+    }
+)
 
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
@@ -110,11 +120,11 @@ Tools and turn contract:
 - goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
 - interact(x?, y?): optionally walk adjacent and face (x,y), then press A once in overworld or dialogue.
 - press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
-- battle_move(slot): select move slot 1-4 during battle.
+- battle_move(slot) / run_away(): select move slot 1-4 or attempt to flee a wild battle.
 - battle_switch(party_slot) / battle_use_item(item_name, target_slot?): switch to party slot 1-6 or use a bag item in battle.
-- run_away(): attempt to flee a wild battle.
-- update_memory(plan, note_op, note_index, note_text): update PLAN and/or edit NOTES at 0 game frames.
-- note(text, op, index): add, replace, or delete entries in your NOTES scratchpad.
+- use_item(item_name, target_slot?) / party_action(action, slot, second_slot?, move_name?, fly_destination?): use an overworld bag item or switch/use a party field move.
+- shop(action, item_name?, quantity?) / pc_pokemon(action, slot?, box?): list/buy/sell at a Mart or list/withdraw/deposit/change_box at a PC.
+- update_memory(plan, note_op, note_index, note_text) / note(text, op, index): update PLAN and/or edit NOTES.
 """
 
 
@@ -272,7 +282,77 @@ SEMANTIC_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "use_item",
+            "description": "In the overworld, open the bag and use an item by name (medicine, field items, or TMs/HMs). Supply 1-based target_slot for items targeting a party member.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "item_name": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "target_slot": {"type": "integer", "minimum": 1, "maximum": 6},
+                },
+                "required": ["item_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "party_action",
+            "description": "In the overworld, open the party menu to swap two party slots (action='switch', slot + second_slot) or use a known field move (action='field_move', slot, optional move_name and fly_destination).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["switch", "field_move"]},
+                    "slot": {"type": "integer", "minimum": 1, "maximum": 6},
+                    "second_slot": {"type": "integer", "minimum": 1, "maximum": 6},
+                    "move_name": {"type": "string", "minLength": 1, "maxLength": 32},
+                    "fly_destination": {"type": "string", "minLength": 1, "maxLength": 48},
+                },
+                "required": ["action", "slot"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shop",
+            "description": "At a Mart clerk, list available stock (action='list'), buy an item (action='buy', item_name, quantity), or sell a bag item (action='sell', item_name, quantity).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "buy", "sell"]},
+                    "item_name": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "quantity": {"type": "integer", "minimum": 1, "maximum": 99},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_pokemon",
+            "description": "At a Pokemon Storage System PC, list the current box (action='list'), withdraw a boxed Pokemon (action='withdraw', slot), deposit a party member (action='deposit', slot), or switch boxes (action='change_box', box 1-12).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "withdraw", "deposit", "change_box"],
+                    },
+                    "slot": {"type": "integer", "minimum": 1, "maximum": 20},
+                    "box": {"type": "integer", "minimum": 1, "maximum": 12},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
+
+EVAL_SEMANTIC_TOOLS: list[dict[str, Any]] = SEMANTIC_TOOLS
 
 EVAL_TOOLS: list[dict[str, Any]] = [
     {
@@ -347,6 +427,10 @@ EVAL_TOOLS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
+    SEMANTIC_TOOLS[3],
+    SEMANTIC_TOOLS[4],
+    SEMANTIC_TOOLS[5],
+    SEMANTIC_TOOLS[6],
     {
         "type": "function",
         "function": {
@@ -396,11 +480,11 @@ EVAL_TOOLS: list[dict[str, Any]] = [
 ]
 
 _TEXT_TOOL_RE = re.compile(
-    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
+    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|use_item|party_action|shop|pc_pokemon|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
     re.IGNORECASE,
 )
 _TEXT_TOOL_HEAD_RE = re.compile(
-    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|run_away|note|update_memory|take_starter)\s*\(",
+    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|use_item|party_action|shop|pc_pokemon|run_away|note|update_memory|take_starter)\s*\(",
     re.IGNORECASE,
 )
 _BATTLE_USE_ITEM_KW_RE = re.compile(
@@ -408,6 +492,27 @@ _BATTLE_USE_ITEM_KW_RE = re.compile(
     r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
     r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
     r"""(?P<bare>-?\d+|[A-Za-z0-9 .'\-éÉ]+))""",
+    re.IGNORECASE,
+)
+_PARTY_ACTION_KW_RE = re.compile(
+    r"""(?P<key>action|slot|second_slot|move_name|fly_destination)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>-?\d+|[A-Za-z0-9_ .'\-éÉ]+))""",
+    re.IGNORECASE,
+)
+_SHOP_KW_RE = re.compile(
+    r"""(?P<key>action|item_name|quantity)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>-?\d+|[A-Za-z0-9_ .'\-éÉ]+))""",
+    re.IGNORECASE,
+)
+_PC_POKEMON_KW_RE = re.compile(
+    r"""(?P<key>action|slot|box)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>-?\d+|[A-Za-z0-9_]+))""",
     re.IGNORECASE,
 )
 _XY_KW_RE = re.compile(r"\b(?P<key>[xy])\s*[:=]\s*(?P<val>-?\d+)\b", re.IGNORECASE)
@@ -579,14 +684,103 @@ def _parse_xy_text_args(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _parse_kw_regex_args(
+    raw: str, pattern: re.Pattern[str], int_keys: frozenset[str]
+) -> dict[str, Any] | None:
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj:
+                return obj
+        except (json.JSONDecodeError, ValueError):
+            pass
+    try:
+        obj = json.loads("{" + raw + "}")
+        if isinstance(obj, dict) and obj:
+            return obj
+    except (json.JSONDecodeError, ValueError):
+        pass
+    parsed: dict[str, Any] = {}
+    for match in pattern.finditer(raw):
+        key = match.group("key").lower()
+        if match.group("dq") is not None:
+            value: Any = match.group("dq")
+        elif match.group("sq") is not None:
+            value = match.group("sq")
+        else:
+            value = match.group("bare").strip()
+        if key in int_keys and isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+            value = int(value)
+        parsed[key] = value
+    return parsed or None
+
+
+def _parse_party_action_text_args(raw: str) -> dict[str, Any] | None:
+    parsed = _parse_kw_regex_args(raw, _PARTY_ACTION_KW_RE, frozenset({"slot", "second_slot"}))
+    if parsed and "action" in parsed:
+        return parsed
+    parts = [part.strip().strip("\"'").strip() for part in raw.split(",") if part.strip()]
+    if len(parts) >= 2 and parts[0].lower() in {"switch", "field_move"}:
+        out: dict[str, Any] = {"action": parts[0].lower()}
+        if re.fullmatch(r"-?\d+", parts[1]):
+            out["slot"] = int(parts[1])
+        if len(parts) >= 3:
+            if out["action"] == "switch" and re.fullmatch(r"-?\d+", parts[2]):
+                out["second_slot"] = int(parts[2])
+            elif out["action"] == "field_move":
+                out["move_name"] = parts[2]
+        if len(parts) >= 4 and out["action"] == "field_move":
+            out["fly_destination"] = parts[3]
+        return out
+    return parsed
+
+
+def _parse_shop_text_args(raw: str) -> dict[str, Any] | None:
+    parsed = _parse_kw_regex_args(raw, _SHOP_KW_RE, frozenset({"quantity"}))
+    if parsed and "action" in parsed:
+        return parsed
+    parts = [part.strip().strip("\"'").strip() for part in raw.split(",") if part.strip()]
+    if parts and parts[0].lower() in {"list", "buy", "sell"}:
+        out: dict[str, Any] = {"action": parts[0].lower()}
+        if len(parts) >= 2:
+            out["item_name"] = parts[1]
+        if len(parts) >= 3 and re.fullmatch(r"-?\d+", parts[2]):
+            out["quantity"] = int(parts[2])
+        return out
+    return parsed
+
+
+def _parse_pc_pokemon_text_args(raw: str) -> dict[str, Any] | None:
+    parsed = _parse_kw_regex_args(raw, _PC_POKEMON_KW_RE, frozenset({"slot", "box"}))
+    if parsed and "action" in parsed:
+        return parsed
+    parts = [part.strip().strip("\"'").strip() for part in raw.split(",") if part.strip()]
+    if parts and parts[0].lower() in {"list", "withdraw", "deposit", "change_box"}:
+        out: dict[str, Any] = {"action": parts[0].lower()}
+        if len(parts) >= 2 and re.fullmatch(r"-?\d+", parts[1]):
+            key = "box" if out["action"] == "change_box" else "slot"
+            out[key] = int(parts[1])
+        return out
+    return parsed
+
+
 def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
     raw = raw.strip()
     if name == "note":
         return _parse_note_text_args(raw)
     if name == "update_memory":
         return _parse_update_memory_text_args(raw)
-    if name == "battle_use_item":
+    if name in ("battle_use_item", "use_item"):
         return _parse_battle_use_item_text_args(raw)
+    if name == "party_action":
+        return _parse_party_action_text_args(raw)
+    if name == "shop":
+        return _parse_shop_text_args(raw)
+    if name == "pc_pokemon":
+        return _parse_pc_pokemon_text_args(raw)
     if name in ("run_away", "take_starter"):
         return {}
     if name == "interact" and not raw:
@@ -753,6 +947,10 @@ class ToolRegistryEnv:
     tool_interact: Callable[[int | None, int | None], dict[str, Any]] | None = None
     tool_battle_switch: Callable[[int], dict[str, Any]] | None = None
     tool_battle_use_item: Callable[[str, int | None], dict[str, Any]] | None = None
+    tool_use_item: Callable[[str, int | None], dict[str, Any]] | None = None
+    tool_party_action: Callable[[str, int, int | None, str | None, str | None], dict[str, Any]] | None = None
+    tool_shop: Callable[[str, str | None, int], dict[str, Any]] | None = None
+    tool_pc_pokemon: Callable[[str, int | None, int | None], dict[str, Any]] | None = None
     dispatch_tool: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
 
 
@@ -832,6 +1030,53 @@ class ToolRegistry:
             return self._env.tool_battle_use_item(
                 args.get("item_name", ""),
                 args.get("target_slot"),
+            )
+        if name == "use_item":
+            if self._env.tool_use_item is None:
+                return {"error": "unknown tool: use_item"}
+            return self._env.tool_use_item(
+                args.get("item_name", ""),
+                args.get("target_slot"),
+            )
+        if name == "party_action":
+            if self._env.tool_party_action is None:
+                return {"error": "unknown tool: party_action"}
+            raw_slot = args.get("slot")
+            if isinstance(raw_slot, bool) or raw_slot is None:
+                return {"ok": False, "error": "slot must be an integer between 1 and 6"}
+            try:
+                slot = int(raw_slot)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "slot must be an integer between 1 and 6"}
+            return self._env.tool_party_action(
+                args.get("action", ""),
+                slot,
+                args.get("second_slot"),
+                args.get("move_name"),
+                args.get("fly_destination"),
+            )
+        if name == "shop":
+            if self._env.tool_shop is None:
+                return {"error": "unknown tool: shop"}
+            raw_qty = args.get("quantity", 1)
+            if isinstance(raw_qty, bool):
+                return {"ok": False, "error": "quantity must be an integer between 1 and 99"}
+            try:
+                qty = int(raw_qty) if raw_qty is not None else 1
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "quantity must be an integer between 1 and 99"}
+            return self._env.tool_shop(
+                args.get("action", ""),
+                args.get("item_name"),
+                qty,
+            )
+        if name == "pc_pokemon":
+            if self._env.tool_pc_pokemon is None:
+                return {"error": "unknown tool: pc_pokemon"}
+            return self._env.tool_pc_pokemon(
+                args.get("action", ""),
+                args.get("slot"),
+                args.get("box"),
             )
         if name == "take_starter":
             return self._env.tool_take_starter()
