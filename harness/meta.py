@@ -29,9 +29,12 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from harness.objectives import Guidance, Objective, select
+
+if TYPE_CHECKING:
+    from harness.config import HarnessConfig
 
 Status = dict[str, Any]
 
@@ -578,20 +581,29 @@ class MetaConfig:
         default_factory=lambda: os.environ.get("POKEMON_AGENT_MODEL") or "openai/gpt-5-nano"
     )
     escalation_model: str | None = None
-    # Turns on the same map with no milestone before escalating the model.
     escalate_after_turns: int = 30
-    # Turns of no progress before rolling back to the last checkpoint.
     rollback_after_turns: int = 70
     max_rollbacks_per_milestone: int = 2
     auto_rollback: bool = True
+    _resolve_default_escalation: bool = field(default=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.escalation_model is None:
+        if self.escalation_model is None and self._resolve_default_escalation:
             object.__setattr__(
                 self,
                 "escalation_model",
                 default_escalation_model(self.overworld_model),
             )
+
+    @classmethod
+    def from_harness_config(cls, config: HarnessConfig) -> MetaConfig:
+        return cls(
+            budget_usd=config.budget_usd,
+            overworld_model=config.resolved_model(),
+            escalation_model=config.resolved_escalation_model(),
+            auto_rollback=config.auto_rollback,
+            _resolve_default_escalation=False,
+        )
 
 
 @dataclass
@@ -615,13 +627,18 @@ class MetaHarness:
         emit: Callable[[str, dict[str, Any]], None],
         save_checkpoint: Callable[[str], Any],
         load_checkpoint: Callable[[str], Any],
-        config: MetaConfig | None = None,
+        config: MetaConfig | HarnessConfig | None = None,
         milestones: list[Milestone] | None = None,
     ) -> None:
         self._emit = emit
         self._save = save_checkpoint
         self._load = load_checkpoint
-        self.config = config or MetaConfig()
+        if config is None:
+            self.config = MetaConfig()
+        elif isinstance(config, MetaConfig):
+            self.config = config
+        else:
+            self.config = MetaConfig.from_harness_config(config)
         self.state = MetaState()
         # Milestone journey (defaults to Pokemon Red/Blue; swap to FRLG_MILESTONES for
         # Fire Red). Same keys/labels across generations so the UI journey tracker works.
@@ -944,7 +961,10 @@ class MetaHarness:
         return f"{milestone.label}: {milestone.goal} {END_GOAL}"
 
     def model(self) -> str:
-        if self.state.turns_since_progress >= self.config.escalate_after_turns:
+        if (
+            self.config.escalation_model
+            and self.state.turns_since_progress >= self.config.escalate_after_turns
+        ):
             return self.config.escalation_model
         return self.config.overworld_model
 

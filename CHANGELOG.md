@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-29
+
+### Added
+- `harness/config.py`, `harness/__init__.py` — frozen `HarnessConfig` dataclass with `stream_preset()`, `eval_preset()`, `from_env()`, `to_dict()`, and compact config-driven `build_run_manifest()` computing deterministic `comparability_hash` over behavior-affecting fields (`config`, `system_prompt_sha256`, `tool_schemas_sha256`, `rom_sha256`, `start_state_sha256`) separate from runtime metadata (`git_sha`, `git_dirty`, `resolved_model`). `GymAgent.run()` emits `run_manifest` once at run start using the live active model (`self._meta.model()`).
+- `tests/test_config.py` — tests for `stream_preset()`, `eval_preset()`, `from_env()` parsing/defaults, `build_run_manifest()` and `comparability_hash` stability, `run_manifest` emission with escalated model, headless bench/eval config isolation without `os.environ` mutation, and multi-instance `GymAgent` coexistence.
+
+### Changed
+- `harness/examples/gym_agent.py`, `harness/agent.py`, `harness/meta.py`, `harness/llm.py`, `harness/durable_memory.py` — threaded optional `HarnessConfig` through `GymAgent`, `PokemonAgent`, `MetaHarness`, `LLMClient`, and durable memory path resolution, defaulting to `HarnessConfig.from_env()`. Removed import-time `BUDGET_USD` binding and class-level `GymAgent.model` env binding while keeping dynamic backward-compat module/class access.
+- `harness/bench/isolate.py`, `harness/bench/runner.py`, `harness/eval/replay.py`, `harness/eval/local_env.py`, `env/emulator.py` — replaced global `os.environ` save/clear/restore mutation hacks with explicit `HarnessConfig` builders (`build_bench_config`, `build_eval_config`) and explicit `PyBoyEmulator` save-path arguments.
+- `.github/workflows/ci.yml` — removed `continue-on-error: true` from the `pyright` CI job so typechecking is blocking.
+
+### Fixed
+- `env/emulator.py`, `env/nav_graph.py`, `harness/durable_memory.py`, `harness/meta.py`, `harness/examples/gym_agent.py` — resolved all 35 pre-existing `pyright` errors (typed PyBoy kwargs, narrowed `dict`/`list`/`int` lookups, fixed 4-tuple vs 5-tuple candidate annotation in `gym_agent.py`, and guarded `MetaHarness.model()` when `escalation_model` is `None`). `uv run pyright env harness` now exits 0 with 0 errors and 0 warnings.
+
 ## 2026-12-27
 
 ### Changed

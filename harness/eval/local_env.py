@@ -53,6 +53,7 @@ class LocalEnvClient:
         self._screen_png_bytes: bytes | None = None
         self._geography: dict[str, Any] | None = None
         self._geography_built = False
+        self.start_state_path: Path | None = None
         self.move_base_pp = load_move_base_pp_from_rom(rom_path) if rom_path.exists() else {}
         self.rom_metadata = {
             "path": str(rom_path),
@@ -316,6 +317,7 @@ class LocalEnvClient:
         return self._screen_hash_value
 
     def load_state_file(self, path: Path) -> None:
+        self.start_state_path = path
         self.emulator.load_state(path)
         self.invalidate_screen_cache()
 
