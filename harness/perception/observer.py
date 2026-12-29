@@ -427,6 +427,9 @@ class ObserverEnv:
     format_visible_objects: (
         Callable[[dict[str, Any], Any, Any], list[str]] | None
     ) = None
+    format_puzzle_state: Callable[[dict[str, Any], dict[str, Any]], str | None] = (
+        lambda _state, _status: None
+    )
     format_failed_gotos: Callable[[dict[str, Any], Any, Any], str] = (
         lambda _status, _x, _y: ""
     )
@@ -648,6 +651,9 @@ class ObservationBuilder:
         if object_lines:
             lines.append("VISIBLE OBJECTS:")
             lines.extend(object_lines)
+        puzzle_line = self._env.format_puzzle_state(state, status)
+        if puzzle_line:
+            lines.append(puzzle_line)
         failed_gotos = self._env.format_failed_gotos(status, x, y)
         if failed_gotos:
             lines.append(failed_gotos)

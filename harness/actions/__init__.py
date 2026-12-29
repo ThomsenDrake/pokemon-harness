@@ -91,6 +91,8 @@ from harness.actions.menus import (
 )
 from harness.actions.navigation import (
     BIT_TRAINER_BATTLE,
+    MAX_TRAVEL_CONNECTION_ATTEMPTS,
+    MAX_TRAVEL_HOPS,
     MAX_WARP_SETTLE_POLLS,
     MOVE_SETTLE_FRAMES,
     TURN_FRAMES,
@@ -231,6 +233,8 @@ __all__ = [
     "MAX_START_CURSOR_STEPS",
     "MAX_SUBMENU_POLLS",
     "MAX_TEXT_ADVANCE_POLLS",
+    "MAX_TRAVEL_CONNECTION_ATTEMPTS",
+    "MAX_TRAVEL_HOPS",
     "MAX_UNEXPLORED_EDGES",
     "MAX_WAIT_FRAMES",
     "MAX_WARP_SETTLE_POLLS",

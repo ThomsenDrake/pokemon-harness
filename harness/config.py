@@ -141,6 +141,7 @@ class HarnessConfig:
     factual_journal: bool = False
     destructive_breaker_wipe: bool = True
     semantic_actions: bool = False
+    puzzle_state: bool = False
 
     memory_path: str | None = None
     sav_path: str | None = None
@@ -232,6 +233,7 @@ class HarnessConfig:
             "factual_journal": False,
             "destructive_breaker_wipe": True,
             "semantic_actions": False,
+            "puzzle_state": False,
             "budget_usd": DEFAULT_BUDGET_USD,
         }
         provider_override = overrides.get("provider")
@@ -272,6 +274,7 @@ class HarnessConfig:
             "factual_journal": True,
             "destructive_breaker_wipe": False,
             "semantic_actions": True,
+            "puzzle_state": True,
             "budget_usd": DEFAULT_BUDGET_USD,
         }
         base.update(overrides)
@@ -404,6 +407,10 @@ class HarnessConfig:
             "semantic_actions": _parse_bool(
                 source.get("POKEMON_SEMANTIC_ACTIONS", ""),
                 base.semantic_actions,
+            ),
+            "puzzle_state": _parse_bool(
+                source.get("POKEMON_PUZZLE_STATE", ""),
+                base.puzzle_state,
             ),
             "max_turns": _parse_optional_positive_int(source.get("POKEMON_MAX_TURNS", "")),
             "stall_turns": _parse_optional_positive_int(source.get("POKEMON_STALL_TURNS", "")),

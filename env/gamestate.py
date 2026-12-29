@@ -339,6 +339,20 @@ def read_pc_box_num(symbols: SymbolMap, read_byte: ReadByte) -> int | None:
     return box_num if 1 <= box_num <= 12 else None
 
 
+def read_safari_steps(symbols: SymbolMap, read_byte: ReadByte) -> int | None:
+    steps_addr = symbols.address("wSafariSteps")
+    if steps_addr is None:
+        return None
+    return _read_u16_be(read_byte, steps_addr)
+
+
+def read_safari_balls(symbols: SymbolMap, read_byte: ReadByte) -> int | None:
+    balls_addr = symbols.address("wNumSafariBalls")
+    if balls_addr is None:
+        return None
+    return int(read_byte(balls_addr))
+
+
 def rom_file_offset(bank: int, address: int) -> int:
     """Map a banked Game Boy CPU address to a ROM file offset."""
     if address < 0x4000:
@@ -538,6 +552,12 @@ def read_game_status(
     pc_box = read_pc_box_num(symbols, read_byte)
     if pc_box is not None:
         out["pc_box"] = pc_box
+    safari_steps = read_safari_steps(symbols, read_byte)
+    if safari_steps is not None:
+        out["safari_steps"] = safari_steps
+    safari_balls = read_safari_balls(symbols, read_byte)
+    if safari_balls is not None:
+        out["safari_balls"] = safari_balls
 
     out["party"] = _read_party(symbols, read_byte, move_base_pp)
     out["battle"] = _read_battle(symbols, read_byte, move_base_pp)
@@ -578,6 +598,8 @@ def read_game_status(
         out["menu"] = None
         out.pop("pc_item_count", None)
         out.pop("pc_box", None)
+        out.pop("safari_steps", None)
+        out.pop("safari_balls", None)
     return out
 
 
@@ -597,9 +619,11 @@ def _objective_flags(symbols: SymbolMap, read_byte: ReadByte) -> dict[str, Any]:
     if toggles is not None:
         # TOGGLE_CERULEAN_GUARD_2, set means hidden (toggle_constants.asm).
         out["cerulean_guard_gone"] = event_flag_set(read_byte, toggles, TOGGLE_CERULEAN_GUARD_2)
-    flags1 = symbols.address("wStatusFlags1")
+    flags1 = symbols.address("wStatusFlags1", "wd728")
     if flags1 is not None:
-        out["saffron_open"] = bool(read_byte(flags1) & (1 << 6))
+        flags1_val = read_byte(flags1)
+        out["saffron_open"] = bool(flags1_val & (1 << 6))
+        out["strength_active"] = bool(flags1_val & (1 << 0))
     towns = symbols.address("wTownVisitedFlag")
     if towns is not None:
         out["towns_visited"] = [i for i in range(11) if event_flag_set(read_byte, towns, i)]

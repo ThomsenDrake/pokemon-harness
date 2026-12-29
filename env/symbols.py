@@ -72,6 +72,7 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     "font_loaded": ("wFontLoaded",),
     "walk_counter": ("wWalkCounter",),
     "sprites_enabled": ("wUpdateSpritesEnabled",),
+    "status_flags1": ("wStatusFlags1", "wd728"),
     "status_flags3": ("wStatusFlags3",),
     "status_flags4": ("wStatusFlags4",),
     "status_flags6": ("wStatusFlags6",),
@@ -80,6 +81,7 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     "window_y": ("hWY",),
     "save_file_status": ("wSaveFileStatus",),
     "current_box_num": ("wCurrentBoxNum",),
+    "safari_balls": ("wNumSafariBalls",),
     # Gen 1 FIGHT move list. pret MoveSelectionMenu stores a 1-based cursor in
     # wCurrentMenuItem (wPlayerMoveListIndex+1). pokeblue.sym:
     # wCurrentMenuItem cc26, wPlayerMoveListIndex cc2e, wMaxMenuItem cc28,

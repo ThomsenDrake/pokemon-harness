@@ -12,7 +12,9 @@ from env.nav_graph import (
     query_reachability,
 )
 from env.sprites_gen1 import adjacent_direction
+from env.text_gen1 import classify_control
 from harness.actions.pathfinding import (
+    CONNECTION_OUT,
     CollisionConstraints,
     OPPOSITE_DIRECTION,
     astar,
@@ -38,7 +40,7 @@ from harness.actions.pathfinding import (
     unexplored_edges,
     warp_tiles,
 )
-from harness.memory.world import STEP_TO_CARDINAL, WorldMemory
+from harness.memory.world import STEP_TO_CARDINAL, WorldMemory, normalize_map_name
 from harness.runtime.autoplay import (
     BIT_DISABLE_JOYPAD,
     BIT_EXITING_DOOR,
@@ -60,6 +62,8 @@ WARP_SETTLE_POLL_FRAMES = 8
 MAX_WARP_SETTLE_POLLS = 24
 WARP_SETTLE_STABLE_READS = 2
 WARP_SETTLE_STABLE_READS_NO_FLAGS = 10
+MAX_TRAVEL_HOPS = 12
+MAX_TRAVEL_CONNECTION_ATTEMPTS = 2
 BIT_TRAINER_BATTLE = 1 << 3
 
 
@@ -733,12 +737,25 @@ class NavigationController:
             ):
                 dst_name = str(after.get("map_name") or f"map {dst_map}")
                 src_name = str(src_status.get("map_name") or f"map {src_map}")
+                ax, ay = self._position(after)
+                src_tile_xy = (
+                    (src_xy[0], src_xy[1])
+                    if isinstance(src_xy[0], int) and isinstance(src_xy[1], int)
+                    else None
+                )
+                dst_tile_xy = (
+                    (ax, ay)
+                    if isinstance(ax, int) and isinstance(ay, int)
+                    else None
+                )
                 self._world.record_connection(
                     src_map,
                     STEP_TO_CARDINAL[direction],
                     dst_map,
                     dst_name,
                     src_name=src_name,
+                    src_tile=src_tile_xy,
+                    dst_tile=dst_tile_xy,
                     on_discovery=self._env.on_discovery,
                 )
             return
@@ -1098,6 +1115,527 @@ class NavigationController:
         self._world.update_pending_goto(before_map, tx, ty, ax, ay, result)
         return result
 
+    def _travel_snapshot(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, Any], str | None, bool, str]:
+        state = self._env.state()
+        status = state.get("status") or {}
+        pokemon = state.get("pokemon") or {}
+        raw_control = status.get("control")
+        control = (
+            raw_control
+            if isinstance(raw_control, str) and raw_control
+            else classify_control(dict(pokemon), dict(status))
+        )
+        in_battle = bool(
+            status.get("battle") or pokemon.get("in_battle") or control == "BATTLE"
+        )
+        raw_text = status.get("screen_text")
+        screen_text = raw_text.strip() if isinstance(raw_text, str) else ""
+        return status, pokemon, control, in_battle, screen_text
+
+    def _travel_interrupt(
+        self,
+        pokemon: Mapping[str, Any],
+        control: str | None,
+        in_battle: bool,
+    ) -> str | None:
+        if in_battle:
+            return "battle"
+        if control == "DIALOGUE":
+            return "dialogue"
+        if control == "MENU":
+            return "menu"
+        if self._call_text_box_holds_control(dict(pokemon)):
+            return "dialogue"
+        if self.script_holds_movement(dict(pokemon)):
+            return "script"
+        return None
+
+    def _travel_abort_payload(
+        self,
+        *,
+        status: Mapping[str, Any],
+        destination: str,
+        hops_completed: int,
+        planned_route: list[str],
+        screen_text: str,
+        error: str,
+        interrupted_by: str | None = None,
+        discovered_maps: list[str] | None = None,
+    ) -> dict[str, Any]:
+        cur_map_id = status.get("map_id")
+        cur_name = str(status.get("map_name") or f"map {cur_map_id}")
+        ax, ay = self._position(dict(status))
+        payload: dict[str, Any] = {
+            "ok": False,
+            "arrived": False,
+            "current_map": cur_name,
+            "destination": destination,
+            "hops_completed": hops_completed,
+            "planned_route": planned_route,
+            "screen_text": screen_text,
+            "error": error,
+            "position": {
+                "x": ax,
+                "y": ay,
+                "map": cur_map_id,
+                "map_name": cur_name,
+            },
+            "entered_new_map": hops_completed > 0,
+            "in_battle": interrupted_by == "battle",
+        }
+        if interrupted_by is not None:
+            payload["interrupted_by"] = interrupted_by
+        if discovered_maps is not None:
+            payload["discovered_maps"] = discovered_maps
+        return payload
+
+    def _connection_candidates(
+        self,
+        status: dict[str, Any],
+        from_map: int,
+        cardinal: str,
+        recorded_tiles: list[tuple[int, int]],
+    ) -> tuple[list[tuple[int, int]], bool]:
+        px, py = self._position(status)
+        walls, hops_map, bounds = self.pathing_walls(status, from_map)
+        if bounds is None:
+            ordered = list(recorded_tiles)
+            if isinstance(px, int) and isinstance(py, int):
+                ordered.sort(
+                    key=lambda t: (abs(t[0] - px) + abs(t[1] - py), t[1], t[0])
+                )
+            return ordered, False
+        if not (isinstance(px, int) and isinstance(py, int)):
+            return [], True
+        avoid = warp_tiles(status)
+        learned = self._world.walls.get(from_map, set())
+        fallback_edges = connection_edge_tiles(status, cardinal, bounds, learned)
+        all_candidates = list(recorded_tiles) + [
+            tile for tile in fallback_edges if tile not in recorded_tiles
+        ]
+        reachable = reachable_tiles(
+            (px, py),
+            walls,
+            avoid=avoid,
+            hops=hops_map,
+            bounds=bounds,
+            extra_points=all_candidates,
+        )
+        width, height = bounds
+        recorded_reachable = [
+            tile
+            for tile in recorded_tiles
+            if 0 <= tile[0] < width and 0 <= tile[1] < height and tile in reachable
+        ]
+        recorded_reachable.sort(
+            key=lambda t: (abs(t[0] - px) + abs(t[1] - py), t[1], t[0])
+        )
+        seen = set(recorded_reachable)
+        fallback_reachable = [
+            tile for tile in fallback_edges if tile in reachable and tile not in seen
+        ]
+        fallback_reachable.sort(
+            key=lambda t: (abs(t[0] - px) + abs(t[1] - py), t[1], t[0])
+        )
+        return recorded_reachable + fallback_reachable, True
+
+    def tool_travel_to(self, destination: str) -> dict[str, Any]:
+        status, pokemon, control, in_battle, screen_text = self._travel_snapshot()
+        cur_map = status.get("map_id")
+        cur_name = str(status.get("map_name") or f"map {cur_map}")
+        dest_query = destination.strip() if isinstance(destination, str) else ""
+
+        interrupt = self._travel_interrupt(pokemon, control, in_battle)
+        if interrupt is not None:
+            return self._travel_abort_payload(
+                status=status,
+                destination=dest_query,
+                hops_completed=0,
+                planned_route=[],
+                screen_text=screen_text,
+                interrupted_by=interrupt,
+                error=f"cannot travel_to while {interrupt} is active",
+            )
+
+        if not isinstance(cur_map, int):
+            return self._travel_abort_payload(
+                status=status,
+                destination=dest_query,
+                hops_completed=0,
+                planned_route=[],
+                screen_text=screen_text,
+                error="current map is unknown",
+            )
+
+        reachable_entries = self._world.reachable_discovered_maps(cur_map)
+        reachable_names = [
+            name for mid, name in reachable_entries if mid != cur_map
+        ] or [name for _, name in sorted(self._world.discovered_map_names().items())]
+
+        if not dest_query:
+            return self._travel_abort_payload(
+                status=status,
+                destination="",
+                hops_completed=0,
+                planned_route=[],
+                screen_text=screen_text,
+                discovered_maps=reachable_names,
+                error="destination must be a non-empty discovered map name",
+            )
+
+        resolved = self._world.resolve_discovered_map(dest_query)
+        if resolved is None:
+            if normalize_map_name(cur_name) == normalize_map_name(dest_query):
+                resolved = (cur_map, cur_name)
+            else:
+                return self._travel_abort_payload(
+                    status=status,
+                    destination=dest_query,
+                    hops_completed=0,
+                    planned_route=[],
+                    screen_text=screen_text,
+                    discovered_maps=reachable_names,
+                    error=f"destination {dest_query!r} is not in discovered maps",
+                )
+
+        dst_map, dst_name = resolved
+        if dst_map == cur_map:
+            ax, ay = self._position(status)
+            return {
+                "ok": True,
+                "arrived": True,
+                "current_map": cur_name,
+                "destination": dst_name,
+                "hops_completed": 0,
+                "planned_route": [cur_name],
+                "position": {
+                    "x": ax,
+                    "y": ay,
+                    "map": cur_map,
+                    "map_name": cur_name,
+                },
+                "entered_new_map": False,
+                "in_battle": False,
+            }
+
+        route = self._world.find_discovered_route(cur_map, dst_map)
+        if route is None:
+            return self._travel_abort_payload(
+                status=status,
+                destination=dst_name,
+                hops_completed=0,
+                planned_route=[],
+                screen_text=screen_text,
+                discovered_maps=reachable_names,
+                error=f"no discovered route from {cur_name} to {dst_name}",
+            )
+
+        planned_route = [cur_name] + [str(hop["to_name"]) for hop in route]
+        if len(route) > MAX_TRAVEL_HOPS:
+            return self._travel_abort_payload(
+                status=status,
+                destination=dst_name,
+                hops_completed=0,
+                planned_route=planned_route,
+                screen_text=screen_text,
+                error=f"discovered route exceeds max hops ({len(route)} > {MAX_TRAVEL_HOPS})",
+            )
+
+        hops_completed = 0
+        for hop in route:
+            if self._env.should_stop():
+                st, _pk, _ctrl, _bat, txt = self._travel_snapshot()
+                return self._travel_abort_payload(
+                    status=st,
+                    destination=dst_name,
+                    hops_completed=hops_completed,
+                    planned_route=planned_route,
+                    screen_text=txt,
+                    interrupted_by="stopped",
+                    error="travel aborted because runner stop was requested",
+                )
+
+            st, pk, ctrl, bat, txt = self._travel_snapshot()
+            pre_int = self._travel_interrupt(pk, ctrl, bat)
+            if pre_int is not None:
+                return self._travel_abort_payload(
+                    status=st,
+                    destination=dst_name,
+                    hops_completed=hops_completed,
+                    planned_route=planned_route,
+                    screen_text=txt,
+                    interrupted_by=pre_int,
+                    error=f"travel interrupted by {pre_int}",
+                )
+
+            expected_from = int(hop["from_map"])
+            expected_to = int(hop["to_map"])
+            expected_to_name = str(hop["to_name"])
+            if st.get("map_id") != expected_from:
+                return self._travel_abort_payload(
+                    status=st,
+                    destination=dst_name,
+                    hops_completed=hops_completed,
+                    planned_route=planned_route,
+                    screen_text=txt,
+                    interrupted_by="unexpected_map",
+                    error=f"expected to be on map {expected_from}, currently on {st.get('map_name')} (map {st.get('map_id')})",
+                )
+
+            if hop["kind"] == "warp":
+                raw_warp_tiles = hop.get("tiles")
+                warp_candidates = [
+                    (int(t[0]), int(t[1]))
+                    for t in (
+                        raw_warp_tiles
+                        if isinstance(raw_warp_tiles, list) and raw_warp_tiles
+                        else [(int(hop["x"]), int(hop["y"]))]
+                    )
+                    if isinstance(t, (list, tuple)) and len(t) >= 2
+                ]
+                px, py = self._position(st)
+                if len(warp_candidates) > 1 and isinstance(px, int) and isinstance(py, int):
+                    cur_px, cur_py = px, py
+                    walls, hops_map, bounds = self.pathing_walls(st, expected_from)
+                    if bounds is not None:
+                        reachable = reachable_tiles(
+                            (cur_px, cur_py),
+                            walls,
+                            avoid=warp_tiles(st),
+                            hops=hops_map,
+                            bounds=bounds,
+                            extra_points=warp_candidates,
+                        )
+                        reachable_warps = [t for t in warp_candidates if t in reachable]
+                        if reachable_warps:
+                            warp_candidates = reachable_warps
+                    warp_candidates.sort(
+                        key=lambda t: (abs(t[0] - cur_px) + abs(t[1] - cur_py), t[1], t[0])
+                    )
+                wx, wy = warp_candidates[0]
+                goto_res = self.tool_goto(wx, wy)
+                st, pk, ctrl, bat, txt = self._travel_snapshot()
+                if goto_res.get("in_battle") or bat:
+                    return self._travel_abort_payload(
+                        status=st,
+                        destination=dst_name,
+                        hops_completed=hops_completed,
+                        planned_route=planned_route,
+                        screen_text=txt,
+                        interrupted_by="battle",
+                        error="travel interrupted by battle",
+                    )
+                post_int = self._travel_interrupt(pk, ctrl, bat)
+                if post_int is not None:
+                    return self._travel_abort_payload(
+                        status=st,
+                        destination=dst_name,
+                        hops_completed=hops_completed,
+                        planned_route=planned_route,
+                        screen_text=txt,
+                        interrupted_by=post_int,
+                        error=f"travel interrupted by {post_int}",
+                    )
+                if st.get("map_id") == expected_from and self.warp_in_progress(pk):
+                    self._call_wait_warp_settle(expected_from)
+                    st, pk, ctrl, bat, txt = self._travel_snapshot()
+                    post_int = self._travel_interrupt(pk, ctrl, bat)
+                    if post_int is not None:
+                        return self._travel_abort_payload(
+                            status=st,
+                            destination=dst_name,
+                            hops_completed=hops_completed,
+                            planned_route=planned_route,
+                            screen_text=txt,
+                            interrupted_by=post_int,
+                            error=f"travel interrupted by {post_int}",
+                        )
+                now_map = st.get("map_id")
+                if now_map == expected_to:
+                    hops_completed += 1
+                    continue
+                if now_map != expected_from:
+                    return self._travel_abort_payload(
+                        status=st,
+                        destination=dst_name,
+                        hops_completed=hops_completed,
+                        planned_route=planned_route,
+                        screen_text=txt,
+                        interrupted_by="unexpected_map",
+                        error=f"expected {expected_to_name} (map {expected_to}), landed on {st.get('map_name')} (map {now_map})",
+                    )
+                reason = str(goto_res.get("interrupted") or "blocked")
+                return self._travel_abort_payload(
+                    status=st,
+                    destination=dst_name,
+                    hops_completed=hops_completed,
+                    planned_route=planned_route,
+                    screen_text=txt,
+                    interrupted_by="blocked" if goto_res.get("no_path") else reason,
+                    error=f"failed to cross warp ({wx},{wy}) to {expected_to_name}",
+                )
+
+            cardinal = str(hop["direction"])
+            step_dir = CONNECTION_OUT.get(cardinal)
+            if step_dir is None:
+                return self._travel_abort_payload(
+                    status=st,
+                    destination=dst_name,
+                    hops_completed=hops_completed,
+                    planned_route=planned_route,
+                    screen_text=txt,
+                    interrupted_by="blocked",
+                    error=f"unsupported connection direction: {cardinal}",
+                )
+            recorded_tiles = [
+                (int(t[0]), int(t[1]))
+                for t in (hop.get("tiles") or [])
+                if isinstance(t, (list, tuple)) and len(t) >= 2
+            ]
+            candidates, has_bounds = self._connection_candidates(
+                st, expected_from, cardinal, recorded_tiles
+            )
+            if not candidates and has_bounds:
+                return self._travel_abort_payload(
+                    status=st,
+                    destination=dst_name,
+                    hops_completed=hops_completed,
+                    planned_route=planned_route,
+                    screen_text=txt,
+                    interrupted_by="blocked",
+                    error=f"no reachable {cardinal} crossing tile to {expected_to_name}",
+                )
+
+            crossed = False
+            attempts = candidates[:MAX_TRAVEL_CONNECTION_ATTEMPTS] if candidates else [None]
+            for tile in attempts:
+                if tile is not None:
+                    cx, cy = tile
+                    px, py = self._position(st)
+                    if (px, py) != (cx, cy):
+                        goto_res = self.tool_goto(cx, cy)
+                        st, pk, ctrl, bat, txt = self._travel_snapshot()
+                        if goto_res.get("in_battle") or bat:
+                            return self._travel_abort_payload(
+                                status=st,
+                                destination=dst_name,
+                                hops_completed=hops_completed,
+                                planned_route=planned_route,
+                                screen_text=txt,
+                                interrupted_by="battle",
+                                error="travel interrupted by battle",
+                            )
+                        post_int = self._travel_interrupt(pk, ctrl, bat)
+                        if post_int is not None:
+                            return self._travel_abort_payload(
+                                status=st,
+                                destination=dst_name,
+                                hops_completed=hops_completed,
+                                planned_route=planned_route,
+                                screen_text=txt,
+                                interrupted_by=post_int,
+                                error=f"travel interrupted by {post_int}",
+                            )
+                        now_map = st.get("map_id")
+                        if now_map == expected_to:
+                            crossed = True
+                            break
+                        if now_map != expected_from:
+                            return self._travel_abort_payload(
+                                status=st,
+                                destination=dst_name,
+                                hops_completed=hops_completed,
+                                planned_route=planned_route,
+                                screen_text=txt,
+                                interrupted_by="unexpected_map",
+                                error=f"expected {expected_to_name} (map {expected_to}), landed on {st.get('map_name')} (map {now_map})",
+                            )
+                        if not goto_res.get("arrived"):
+                            if goto_res.get("interrupted"):
+                                return self._travel_abort_payload(
+                                    status=st,
+                                    destination=dst_name,
+                                    hops_completed=hops_completed,
+                                    planned_route=planned_route,
+                                    screen_text=txt,
+                                    interrupted_by=str(goto_res["interrupted"]),
+                                    error=f"failed to reach {cardinal} crossing tile ({cx},{cy})",
+                                )
+                            continue
+
+                move_res = self.tool_move(step_dir, 1)
+                st, pk, ctrl, bat, txt = self._travel_snapshot()
+                if move_res.get("in_battle") or bat:
+                    return self._travel_abort_payload(
+                        status=st,
+                        destination=dst_name,
+                        hops_completed=hops_completed,
+                        planned_route=planned_route,
+                        screen_text=txt,
+                        interrupted_by="battle",
+                        error="travel interrupted by battle",
+                    )
+                post_int = self._travel_interrupt(pk, ctrl, bat)
+                if post_int is not None:
+                    return self._travel_abort_payload(
+                        status=st,
+                        destination=dst_name,
+                        hops_completed=hops_completed,
+                        planned_route=planned_route,
+                        screen_text=txt,
+                        interrupted_by=post_int,
+                        error=f"travel interrupted by {post_int}",
+                    )
+                now_map = st.get("map_id")
+                if now_map == expected_to:
+                    crossed = True
+                    break
+                if now_map != expected_from:
+                    return self._travel_abort_payload(
+                        status=st,
+                        destination=dst_name,
+                        hops_completed=hops_completed,
+                        planned_route=planned_route,
+                        screen_text=txt,
+                        interrupted_by="unexpected_map",
+                        error=f"expected {expected_to_name} (map {expected_to}), landed on {st.get('map_name')} (map {now_map})",
+                    )
+
+            if not crossed:
+                return self._travel_abort_payload(
+                    status=st,
+                    destination=dst_name,
+                    hops_completed=hops_completed,
+                    planned_route=planned_route,
+                    screen_text=txt,
+                    interrupted_by="blocked",
+                    error=f"failed to cross {cardinal} connection to {expected_to_name}",
+                )
+            hops_completed += 1
+
+        final_status, _final_pk, _final_ctrl, _final_bat, _final_txt = self._travel_snapshot()
+        fx, fy = self._position(final_status)
+        final_map_id = final_status.get("map_id")
+        final_map_name = str(final_status.get("map_name") or f"map {final_map_id}")
+        return {
+            "ok": True,
+            "arrived": final_map_id == dst_map,
+            "current_map": final_map_name,
+            "destination": dst_name,
+            "hops_completed": hops_completed,
+            "planned_route": planned_route,
+            "position": {
+                "x": fx,
+                "y": fy,
+                "map": final_map_id,
+                "map_name": final_map_name,
+            },
+            "entered_new_map": hops_completed > 0,
+            "in_battle": False,
+        }
+
     def nav_result(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> dict[str, Any] | None:
@@ -1377,6 +1915,8 @@ class NavigationController:
 
 __all__ = [
     "BIT_TRAINER_BATTLE",
+    "MAX_TRAVEL_CONNECTION_ATTEMPTS",
+    "MAX_TRAVEL_HOPS",
     "MAX_WARP_SETTLE_POLLS",
     "MOVE_SETTLE_FRAMES",
     "NavigationController",

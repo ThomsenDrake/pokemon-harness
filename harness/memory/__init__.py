@@ -59,6 +59,7 @@ from harness.memory.working import (
 )
 from harness.memory.world import (
     DELTA,
+    MAX_CONNECTION_TILES,
     MAX_FAILED_GOTO_LINES,
     MAX_FAILED_GOTOS,
     MAX_WALLS_PER_MAP,
@@ -71,6 +72,7 @@ from harness.memory.world import (
     encode_warps,
     encode_world,
     failed_goto_age,
+    normalize_map_name,
     parse_failed_gotos,
     parse_object_blockers,
     parse_pending_goto,
@@ -95,6 +97,7 @@ __all__ = [
     "LEGACY_BREAKER_AT",
     "LoopDiagnostics",
     "MAX_ACTIVE_NOTES",
+    "MAX_CONNECTION_TILES",
     "MAX_FAILED_GOTOS",
     "MAX_FAILED_GOTO_LINES",
     "MAX_JOURNAL_ENTRIES",
@@ -131,6 +134,7 @@ __all__ = [
     "encode_world",
     "failed_goto_age",
     "format_circuit_breaker_line",
+    "normalize_map_name",
     "normalize_note_text",
     "normalize_objective_text",
     "normalize_plan_text",
