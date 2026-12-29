@@ -5,6 +5,16 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from env.gamestate import read_pc_box_num
+from env.symbols import SymbolMap
+from env.text_gen1 import (
+    TILEMAP_SIZE,
+    TILEMAP_WIDTH,
+    classify_control,
+    decode_menu_state,
+    decode_tilemap,
+    fly_map_destination,
+)
 from harness.actions import (
     EVAL_SEMANTIC_TOOLS,
     EVAL_SYSTEM_PROMPT,
@@ -40,6 +50,7 @@ class _FakeMenuSim:
         mart_stock: list[tuple[str, int]] | None = None,
         pc_box: list[str] | None = None,
         pc_box_full: bool = False,
+        pc_box_full_immediate: bool = False,
         tm_outcome: str = "learn",
         field_move_text: str | None = None,
         field_move_reject: str | None = None,
@@ -100,6 +111,7 @@ class _FakeMenuSim:
         )
         self.pc_box: list[str] = list(pc_box) if pc_box is not None else []
         self.pc_box_full = pc_box_full
+        self.pc_box_full_immediate = pc_box_full_immediate
         self.current_box = 1
         self.tm_outcome = tm_outcome
         self.field_move_text = field_move_text
@@ -189,7 +201,7 @@ class _FakeMenuSim:
         if self.mode == "bag_use_sub":
             items = ["USE", "TOSS"]
             return {"kind": "bag", "cursor": self.cursor, "selected": items[self.cursor], "items": items}
-        if self.mode in {"party", "party_switch_target", "item_party", "pc_deposit_party"}:
+        if self.mode in {"party", "party_switch_target", "item_party", "pc_deposit_party", "softboiled_target"}:
             items = [f"{m['nickname']} Lv{m['level']}" for m in self.party]
             sel = items[self.cursor] if 0 <= self.cursor < len(items) else ""
             return {"kind": "party", "cursor": self.cursor, "selected": sel, "items": items}
@@ -529,17 +541,45 @@ class _FakeMenuSim:
                         self.mode = "fly_map"
                         self.fly_idx = 0
                         self.screen_text = self.fly_towns[0]
-                elif chosen in {"CUT", "SURF", "STRENGTH", "FLASH", "DIG", "TELEPORT", "SOFTBOILED"}:
+                elif chosen == "SOFTBOILED":
                     if self.field_move_reject:
                         self.mode = "dialogue"
                         self.screen_text = self.field_move_reject
-                        self.text_queue = [("overworld", None)]
+                        self.text_queue = [("party", None)]
+                    else:
+                        self.mode = "softboiled_target"
+                        self.cursor = self.party_selected_slot
+                        self.screen_text = "Use on which #MON?"
+                elif chosen in {"CUT", "SURF", "STRENGTH", "FLASH", "DIG", "TELEPORT"}:
+                    if self.field_move_reject:
+                        self.mode = "dialogue"
+                        self.screen_text = self.field_move_reject
+                        self.text_queue = [("party", None)]
                     else:
                         self.mode = "dialogue"
                         self.screen_text = self.field_move_text or f"{self.party[self.party_selected_slot]['nickname']} hacked away with {chosen}!"
                         self.text_queue = [("overworld", None)]
                 else:
                     self.mode = "party"
+            return
+
+        if self.mode == "softboiled_target":
+            if button == "DOWN" and self.cursor + 1 < len(self.party):
+                self.cursor += 1
+            elif button == "UP" and self.cursor > 0:
+                self.cursor -= 1
+            elif button == "B":
+                self.mode = "party"
+                self.screen_text = None
+            elif button == "A":
+                donor = self.party[self.party_selected_slot]
+                recip = self.party[self.cursor]
+                transfer = max(1, donor["max_hp"] // 5)
+                donor["hp"] -= transfer
+                recip["hp"] = min(recip["max_hp"], recip["hp"] + transfer)
+                self.mode = "dialogue"
+                self.screen_text = f"{recip['nickname']} regained health!"
+                self.text_queue = [("party", None)]
             return
 
         if self.mode == "party_switch_target":
@@ -679,8 +719,13 @@ class _FakeMenuSim:
                         self.cursor = 0
                         self.scroll = 0
                 elif self.cursor == 1:
-                    self.mode = "pc_deposit_party"
-                    self.cursor = 0
+                    if self.pc_box_full_immediate:
+                        self.mode = "dialogue"
+                        self.screen_text = "The #MON BOX is full! / Can't deposit any more!"
+                        self.text_queue = [("pc_bills", None)]
+                    else:
+                        self.mode = "pc_deposit_party"
+                        self.cursor = 0
                 elif self.cursor == 3:
                     self.mode = "yes_no"
                     self.yes_no_context = "pc_change_box"
@@ -1198,4 +1243,288 @@ def test_registry_presets_manifest_text_recovery_and_same_turn_memory() -> None:
 
     assert any(e["kind"] == "mart" for e in runner._factual_journal.entries)
     assert any(e["kind"] == "pc_box" for e in runner._factual_journal.entries)
+
+
+def _encode_gen1_text(text: str) -> list[int]:
+    out: list[int] = []
+    for ch in text:
+        if ch == " ":
+            out.append(0x7F)
+        elif "A" <= ch <= "Z":
+            out.append(0x80 + (ord(ch) - ord("A")))
+        elif "0" <= ch <= "9":
+            out.append(0xF6 + (ord(ch) - ord("0")))
+        else:
+            out.append(0x7F)
+    return out
+
+
+def _make_fly_town_map_tiles(header_text: str, start_col: int = 3) -> list[int]:
+    tiles = [0x01] * TILEMAP_SIZE
+    for col in range(TILEMAP_WIDTH):
+        tiles[col] = 0x7F
+    encoded = _encode_gen1_text(header_text)
+    for offset, byte in enumerate(encoded):
+        if start_col + offset < TILEMAP_WIDTH:
+            tiles[start_col + offset] = byte
+    return tiles
+
+
+def test_regression_1_fly_town_map_unframed_row0_decoder_and_controller() -> None:
+    pokemon = {"in_battle": 0, "font_loaded": 1, "window_y": 0x90}
+    pewter_tiles = _make_fly_town_map_tiles("PEWTER CITY", start_col=3)
+    assert fly_map_destination(pewter_tiles, pokemon) == "PEWTER CITY"
+    menu = decode_menu_state(pewter_tiles, pokemon)
+    assert menu == {
+        "kind": "fly_map",
+        "cursor": 0,
+        "selected": "PEWTER CITY",
+        "items": ["PEWTER CITY"],
+    }
+    assert decode_tilemap(pewter_tiles, pokemon) == "PEWTER CITY"
+    assert classify_control(pokemon, {}, pewter_tiles) == "MENU"
+
+    prefixed_tiles = _make_fly_town_map_tiles("TO CERULEAN CITY", start_col=1)
+    assert fly_map_destination(prefixed_tiles, pokemon) == "CERULEAN CITY"
+
+    overworld_tiles = [0x05] * TILEMAP_SIZE
+    assert fly_map_destination(overworld_tiles, {"in_battle": 0, "font_loaded": 0, "window_y": 0x90}) is None
+    assert decode_menu_state(overworld_tiles, {"in_battle": 0, "font_loaded": 0, "window_y": 0x90}) is None
+
+    fly_party = [
+        {
+            "slot": 1,
+            "species": "Pidgeotto",
+            "nickname": "PIDGEOTTO",
+            "level": 20,
+            "hp": 50,
+            "max_hp": 50,
+            "moves": [{"slot": 1, "name": "Fly", "pp": 15}],
+        }
+    ]
+
+    class _TilemapFlySim(_FakeMenuSim):
+        def state(self) -> dict[str, Any]:
+            snap = super().state()
+            if self.mode == "fly_map":
+                town = self.fly_towns[self.fly_idx]
+                tiles = _make_fly_town_map_tiles(town, start_col=3)
+                pk = {"in_battle": 0, "font_loaded": 1, "window_y": 0x90}
+                snap["pokemon"].update(pk)
+                snap["status"]["menu"] = decode_menu_state(tiles, pk)
+                snap["status"]["screen_text"] = decode_tilemap(tiles, pk)
+                snap["status"]["control"] = classify_control(pk, snap["status"], tiles)
+            return snap
+
+    sim = _TilemapFlySim(party=fly_party)
+    res = _make_ctrl(sim).tool_party_action(
+        "field_move", slot=1, move_name="FLY", fly_destination="Pewter City"
+    )
+    assert res["ok"] is True
+    assert res["move"] == "FLY"
+    assert res["screen_text"] == "PEWTER CITY"
+    assert sim.fly_idx == 2
+
+
+def test_regression_2_softboiled_requires_second_slot_and_transfers_hp() -> None:
+    soft_party = [
+        {
+            "slot": 1,
+            "species": "Chansey",
+            "nickname": "CHANSEY",
+            "level": 30,
+            "hp": 100,
+            "max_hp": 100,
+            "moves": [{"slot": 1, "name": "Softboiled", "pp": 10}],
+        },
+        {
+            "slot": 2,
+            "species": "Pikachu",
+            "nickname": "PIKACHU",
+            "level": 20,
+            "hp": 10,
+            "max_hp": 40,
+            "moves": [{"slot": 1, "name": "Thunderbolt", "pp": 15}],
+        },
+    ]
+    sim_missing = _FakeMenuSim(party=soft_party)
+    res_missing = _make_ctrl(sim_missing).tool_party_action(
+        "field_move", slot=1, move_name="SOFTBOILED"
+    )
+    assert res_missing["ok"] is False
+    assert "second_slot is required" in res_missing["error"]
+    assert sim_missing.presses == []
+
+    sim_ok = _FakeMenuSim(party=soft_party)
+    res_ok = _make_ctrl(sim_ok).tool_party_action(
+        "field_move", slot=1, second_slot=2, move_name="SOFTBOILED"
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["move"] == "SOFTBOILED"
+    assert res_ok["second_slot"] == 2
+    assert res_ok["control"] == "OVERWORLD"
+    assert sim_ok.party[0]["hp"] == 80
+    assert sim_ok.party[1]["hp"] == 30
+
+
+def test_regression_3_followup_shop_list_and_buy_after_scrolled_purchase() -> None:
+    class _StickyScrollMartSim(_FakeMenuSim):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._saved_mart_scroll = 0
+            self._saved_mart_cursor = 0
+
+        def press(self, button: str) -> None:
+            if self.mode == "mart_buy" and button == "A":
+                self._saved_mart_scroll = self.scroll
+                self._saved_mart_cursor = self.cursor
+            super().press(button)
+            if self.mode == "mart_buy" and self.screen_text is None and button in {"A", "B"}:
+                if self._saved_mart_scroll > 0 and self.scroll == 0 and self.cursor == 0:
+                    self.scroll = self._saved_mart_scroll
+                    self.cursor = self._saved_mart_cursor
+                    self._saved_mart_scroll = 0
+                    self._saved_mart_cursor = 0
+
+    sim = _StickyScrollMartSim(at_mart=True, money=3000)
+    ctrl = _make_ctrl(sim)
+
+    res_buy_last = ctrl.tool_shop("buy", item_name="REPEL", quantity=1)
+    assert res_buy_last["ok"] is True
+    assert sim.mode == "mart_buy"
+    assert sim.scroll > 0
+
+    res_list = ctrl.tool_shop("list")
+    assert res_list["ok"] is True
+    assert [entry["name"] for entry in res_list["stock"]] == [
+        "POKE BALL",
+        "POTION",
+        "ANTIDOTE",
+        "PARLYZ HEAL",
+        "BURN HEAL",
+        "REPEL",
+    ]
+
+    res_buy_last_again = ctrl.tool_shop("buy", item_name="REPEL", quantity=1)
+    assert res_buy_last_again["ok"] is True
+    assert sim.scroll > 0
+
+    res_buy_first = ctrl.tool_shop("buy", item_name="POKE BALL", quantity=1)
+    assert res_buy_first["ok"] is True
+    assert res_buy_first["item"] == "POKE BALL"
+    assert res_buy_first["bag_qty_after"] == res_buy_first["bag_qty_before"] + 1
+
+
+def test_regression_4_pc_change_box_commits_durable_memory() -> None:
+    cfg = HarnessConfig.stream_preset(semantic_actions=True, durable_memory=True)
+    sim = _FakeMenuSim(at_pc=True)
+    with patch("harness.runtime.loop.LLMClient"), patch("harness.runtime.loop.provider_from_env"):
+        runner = PokemonRunner(config=cfg)
+
+    with (
+        patch.object(runner, "state", side_effect=sim.state),
+        patch.object(runner, "press", side_effect=sim.press),
+        patch.object(runner, "sequence", side_effect=sim.sequence),
+        patch.object(runner, "_commit_durable_memory") as mock_commit,
+    ):
+        res_list = runner._tool_pc_pokemon("list")
+        assert res_list["ok"] is True
+        assert mock_commit.call_count == 0
+
+        res_bad = runner._tool_pc_pokemon("change_box", box=99)
+        assert res_bad["ok"] is False
+        assert mock_commit.call_count == 0
+
+        res_ok = runner._tool_pc_pokemon("change_box", box=4)
+        assert res_ok["ok"] is True
+        assert mock_commit.call_count == 1
+
+
+def test_regression_5_rejected_cut_and_teleport_return_ok_false() -> None:
+    sim_cut = _FakeMenuSim(field_move_reject="There isn't anything / to CUT!")
+    res_cut = _make_ctrl(sim_cut).tool_party_action("field_move", slot=2, move_name="CUT")
+    assert res_cut["ok"] is False
+    assert "anything" in res_cut["error"]
+    assert res_cut["control"] == "OVERWORLD"
+
+    tp_party = [
+        {
+            "slot": 1,
+            "species": "Abra",
+            "nickname": "ABRA",
+            "level": 12,
+            "hp": 25,
+            "max_hp": 25,
+            "moves": [{"slot": 1, "name": "Teleport", "pp": 20}],
+        }
+    ]
+    sim_tp = _FakeMenuSim(
+        party=tp_party,
+        field_move_reject="You can't use / TELEPORT now.",
+    )
+    res_tp = _make_ctrl(sim_tp).tool_party_action("field_move", slot=1, move_name="TELEPORT")
+    assert res_tp["ok"] is False
+    assert "TELEPORT" in res_tp["error"]
+    assert res_tp["control"] == "OVERWORLD"
+
+
+def test_regression_6_pc_box_num_read_and_journal_attributes_box_6_not_box_1() -> None:
+    syms = SymbolMap(labels={"wCurrentBoxNum": 0xD5A0})
+    assert read_pc_box_num(syms, lambda _a: 0x05) == 6
+    assert read_pc_box_num(syms, lambda _a: 0x85) == 6
+
+    journal = FactualJournal()
+
+    class _NoStatusPcBoxSim(_FakeMenuSim):
+        def state(self) -> dict[str, Any]:
+            snap = super().state()
+            snap["status"].pop("pc_box", None)
+            snap["pokemon"]["current_box_num"] = (self.current_box - 1) | 0x80
+            return snap
+
+    sim = _NoStatusPcBoxSim(at_pc=True, pc_box=["ODDISH Lv12", "BELLSPROUT Lv13"])
+    ctrl = _make_ctrl(sim, journal=journal)
+
+    res_cb = ctrl.tool_pc_pokemon("change_box", box=6)
+    assert res_cb["ok"] is True
+    assert sim.current_box == 6
+
+    res_list = ctrl.tool_pc_pokemon("list")
+    assert res_list["ok"] is True
+    pc_entries = [e for e in journal.entries if e["kind"] == "pc_box"]
+    assert len(pc_entries) == 1
+    assert pc_entries[0]["box_num"] == 6
+    assert pc_entries[0]["text"].startswith("PC Box 6 checked:")
+
+    journal2 = FactualJournal()
+    journal2.observe(
+        {
+            "game_started": True,
+            "control": "MENU",
+            "screen_text": "BOX No. 6",
+            "menu": {"kind": "pc", "cursor": 0, "selected": "WITHDRAW PKMN", "items": ["WITHDRAW PKMN", "DEPOSIT PKMN", "CHANGE BOX"]},
+        },
+        turn=1,
+    )
+    journal2.observe(
+        {
+            "game_started": True,
+            "control": "MENU",
+            "screen_text": "BOX 1 / BOX 2 / BOX 3 / BOX 4",
+            "menu": {"kind": "pc", "cursor": 0, "selected": "BOX 1", "items": ["BOX 1", "BOX 2", "BOX 3", "BOX 4"]},
+        },
+        turn=2,
+    )
+    assert journal2._active_box_num == 6
+
+
+def test_regression_7_pc_deposit_immediate_box_full_before_deposit_list() -> None:
+    sim = _FakeMenuSim(at_pc=True, pc_box_full_immediate=True)
+    res = _make_ctrl(sim).tool_pc_pokemon("deposit", slot=2)
+    assert res["ok"] is False
+    assert "BOX is full" in res["error"]
+    assert "BOX is full" in (res["screen_text"] or "")
+    assert res["party_count_before"] == 2
+    assert res["party_count_after"] == 2
+    assert sim.mode == "pc_bills"
 

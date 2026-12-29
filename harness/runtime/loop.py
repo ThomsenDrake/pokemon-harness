@@ -2069,7 +2069,10 @@ class PokemonRunner(PokemonAgent):
     def _tool_pc_pokemon(
         self, action: str, slot: int | None = None, box: int | None = None
     ) -> dict[str, Any]:
-        return self._menus.tool_pc_pokemon(action, slot=slot, box=box)
+        result = self._menus.tool_pc_pokemon(action, slot=slot, box=box)
+        if result.get("ok") and str(action).strip().lower() == "change_box":
+            self._commit_durable_memory()
+        return result
 
     def _tool_run_away(self) -> dict[str, Any]:
         return self._battle.run_away()

@@ -79,6 +79,24 @@ _PC_CONTEXT_MARKERS = ("PC", "WITHDRAW", "DEPOSIT", "RELEASE", "BOX")
 _BATTLE_ACTION_TOKENS = frozenset({"FIGHT", "PKMN", "ITEM", "RUN"})
 _QUANTITY_PICKER_RE = re.compile(r"^×\s*(\d+)(?:\s+¥\s*([\d,]+))?$")
 _LEVEL_SUBLINE_RE = re.compile(r"^(?::?L|LV)\s*\d+$", re.IGNORECASE)
+_KANTO_FLY_DESTINATIONS = frozenset(
+    {
+        "PALLET TOWN",
+        "VIRIDIAN CITY",
+        "PEWTER CITY",
+        "CERULEAN CITY",
+        "LAVENDER TOWN",
+        "VERMILION CITY",
+        "CELADON CITY",
+        "FUCHSIA CITY",
+        "CINNABAR ISLAND",
+        "INDIGO PLATEAU",
+        "SAFFRON CITY",
+        "ROUTE 4",
+        "ROUTE 10",
+    }
+)
+_FLY_PREFIX_RE = re.compile(r"^(?:FLY|TO)\s+", re.IGNORECASE)
 
 FACING_NAMES = {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}
 FACING_DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -420,6 +438,39 @@ def party_selection_menu_open(
     return text_box_open(pokemon) or bool(pokemon.get("in_battle"))
 
 
+def fly_map_destination(
+    tiles: list[int] | bytes | None,
+    pokemon: dict[str, Any] | None = None,
+    *,
+    boxes: list[tuple[int, int, int, int]] | None = None,
+) -> str | None:
+    """Decode the unframed row-0 destination header on Gen 1's Fly Town Map."""
+    if not tiles or len(tiles) < TILEMAP_SIZE:
+        return None
+    if pokemon and pokemon.get("in_battle"):
+        return None
+    if party_selection_menu_open(tiles, pokemon):
+        return None
+    found_boxes = boxes if boxes is not None else find_text_boxes(tiles)
+    if found_boxes:
+        return None
+    chars: list[str] = []
+    for col in range(TILEMAP_WIDTH):
+        tile = _tile_at(tiles, 0, col)
+        if tile in {0x00, 0x7F}:
+            chars.append(" ")
+            continue
+        decoded = decode_tile(tile)
+        if decoded is None:
+            return None
+        chars.append(decoded)
+    text = " ".join("".join(chars).split()).upper()
+    if not text:
+        return None
+    cleaned = _FLY_PREFIX_RE.sub("", text).strip()
+    return cleaned if cleaned in _KANTO_FLY_DESTINATIONS else None
+
+
 def decode_tilemap(
     tiles: list[int] | bytes,
     pokemon: dict[str, Any] | None = None,
@@ -434,10 +485,15 @@ def decode_tilemap(
     lines: list[str] = []
     if party_selection_menu_open(tiles, pokemon):
         lines.extend(_decode_region(tiles, 0, 0, PARTY_MENU_LAST_ROW, TILEMAP_WIDTH - 1))
-    for top, left, bottom, right in find_text_boxes(tiles):
+    boxes = find_text_boxes(tiles)
+    for top, left, bottom, right in boxes:
         lines.extend(_decode_box_interior(tiles, top, left, bottom, right))
     if fight_move_menu_open(tiles, pokemon):
         lines.extend(_decode_region(tiles, 13, 5, 16, 18))
+    if not lines:
+        fly_dest = fly_map_destination(tiles, pokemon, boxes=boxes)
+        if fly_dest is not None:
+            lines.append(fly_dest)
     joined = " / ".join(lines)
     if len(joined) > MAX_SCREEN_TEXT:
         return joined[: MAX_SCREEN_TEXT - 1] + "…"
@@ -800,10 +856,19 @@ def decode_menu_state(
     if not tiles or len(tiles) < TILEMAP_SIZE or not pokemon:
         return None
     in_battle = bool(pokemon.get("in_battle"))
+    boxes = find_text_boxes(tiles)
+    if not in_battle:
+        fly_dest = fly_map_destination(tiles, pokemon, boxes=boxes)
+        if fly_dest is not None:
+            return {
+                "kind": "fly_map",
+                "cursor": 0,
+                "selected": fly_dest,
+                "items": [fly_dest],
+            }
     if not text_box_open(pokemon) and not in_battle:
         return None
 
-    boxes = find_text_boxes(tiles)
     top_y = _label_int(pokemon, "top_menu_y")
     top_x = _label_int(pokemon, "top_menu_x")
 
@@ -893,8 +958,6 @@ def read_menu_state(
     labels = pokemon if pokemon is not None else read_pokemon_labels(symbols, read_byte)
     if not labels:
         return None
-    if not text_box_open(labels) and not labels.get("in_battle"):
-        return None
     live_tiles = tiles if tiles is not None else read_tilemap(symbols, read_byte)
     if live_tiles is None:
         return None
@@ -979,7 +1042,11 @@ def attach_gen1_perception(
         )
         if front:
             status["in_front"] = front
-    if tiles is not None and (text_box_open(pokemon) or pokemon.get("in_battle")):
+    if tiles is not None and (
+        text_box_open(pokemon)
+        or pokemon.get("in_battle")
+        or (isinstance(menu, dict) and menu.get("kind") == "fly_map")
+    ):
         screen_text = decode_tilemap(tiles, pokemon) or None
     else:
         screen_text = None

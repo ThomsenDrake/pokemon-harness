@@ -54,7 +54,11 @@ _TM_TEACH_PROMPT_RE = re.compile(
     r"(?i)(?:booted\s+up\s+a\s+(?:tm|hm)|teach\s+.+\s+to\s+a\s+|contained\s+)"
 )
 _FIELD_MOVE_REJECT_RE = re.compile(
-    r"(?i)(?:new\s+badge\s+is\s+required|badge\s+is\s+required|can'?t\s+use\s+that\s+here|nothing\s+to\s+cut|isn'?t\s+the\s+time|not\s+enough\s+hp|can'?t\s+fly\s+here|can'?t\s+dig\s+here|can'?t\s+surf)"
+    r"(?i)(?:new\s+badge\s+is\s+required|badge\s+is\s+required|"
+    r"isn'?t\s+anything\s+to\s+cut|nothing\s+to\s+cut|"
+    r"can'?t\s+use\s+(?:that|[a-z]+)\s+(?:here|now)|cannot\s+use\s+(?:that|[a-z]+)\s+(?:here|now)|"
+    r"isn'?t\s+the\s+time|not\s+enough\s+hp|won'?t\s+have\s+any\s+effect|"
+    r"can'?t\s+(?:fly|dig|surf|teleport|flash|cut|strength)\b)"
 )
 _MART_PRICE_RE = re.compile(r"^(.+?)\s+[¥₽]\s*([\d,]+)\s*$")
 _MART_NO_MONEY_RE = re.compile(r"(?i)(?:don'?t\s+have\s+enough\s+money|not\s+enough\s+money)")
@@ -799,6 +803,8 @@ class MenuActionController:
             result["party_order_after"] = self._party_order(status)
         else:
             result["move"] = move
+            if second_slot is not None:
+                result["second_slot"] = second_slot
         if error is not None:
             result["error"] = error
         return result
@@ -901,6 +907,26 @@ class MenuActionController:
                         state=state, error=f"{mon_label} (slot {parsed_slot}) knows multiple field moves ({', '.join(known)}) — specify move_name",
                     )
                 chosen_move = known[0]
+            if chosen_move == "SOFTBOILED":
+                if second_slot is None:
+                    return self._party_action_result(
+                        ok=False, action=act, slot=parsed_slot, second_slot=None,
+                        move=chosen_move, state=state,
+                        error="second_slot is required for SOFTBOILED",
+                    )
+                parsed_second = _parse_int_arg(second_slot)
+                if parsed_second is None or parsed_second < 1 or parsed_second > party_count:
+                    return self._party_action_result(
+                        ok=False, action=act, slot=parsed_slot, second_slot=parsed_second,
+                        move=chosen_move, state=state,
+                        error=f"invalid second_slot {second_slot} (party has {party_count} Pokemon)",
+                    )
+                if parsed_second == parsed_slot:
+                    return self._party_action_result(
+                        ok=False, action=act, slot=parsed_slot, second_slot=parsed_second,
+                        move=chosen_move, state=state,
+                        error="second_slot must differ from slot for SOFTBOILED",
+                    )
 
         if not _is_party_roster_menu(init_menu):
             if init_menu is None or init_menu.get("kind") != "start":
@@ -964,6 +990,7 @@ class MenuActionController:
         if chosen_move == "FLY":
             return self._finish_fly(parsed_slot, fly_destination, state)
 
+        softboiled_transferred = False
         last_text: str | None = None
         for _ in range(MAX_TEXT_ADVANCE_POLLS):
             if self._env.should_stop():
@@ -992,14 +1019,39 @@ class MenuActionController:
             menu = _menu_dict(status)
             if _control_mode(status, pokemon) == "OVERWORLD" and menu is None:
                 return self._party_action_result(
-                    ok=True, action=act, slot=parsed_slot, move=chosen_move,
-                    state=state, screen_text_override=last_text,
+                    ok=True, action=act, slot=parsed_slot, second_slot=parsed_second,
+                    move=chosen_move, state=state, screen_text_override=last_text,
                 )
-            if _is_party_roster_menu(menu) or (menu is not None and menu.get("kind") == "start"):
+            if _is_party_roster_menu(menu):
+                if chosen_move == "SOFTBOILED" and not softboiled_transferred:
+                    if parsed_second is None:
+                        state = self._back_out_to_overworld()
+                        return self._party_action_result(
+                            ok=False, action=act, slot=parsed_slot, move=chosen_move,
+                            state=state, error="second_slot is required for SOFTBOILED",
+                            screen_text_override=last_text,
+                        )
+                    ok_rec, state, err = self._move_party_cursor(parsed_second - 1)
+                    if not ok_rec:
+                        state = self._back_out_to_overworld()
+                        return self._party_action_result(
+                            ok=False, action=act, slot=parsed_slot, second_slot=parsed_second,
+                            move=chosen_move, state=state, error=err,
+                            screen_text_override=last_text,
+                        )
+                    softboiled_transferred = True
+                    state = self._press_menu("A")
+                    continue
                 state = self._back_out_to_overworld()
                 return self._party_action_result(
-                    ok=True, action=act, slot=parsed_slot, move=chosen_move,
-                    state=state, screen_text_override=last_text,
+                    ok=True, action=act, slot=parsed_slot, second_slot=parsed_second,
+                    move=chosen_move, state=state, screen_text_override=last_text,
+                )
+            if menu is not None and menu.get("kind") == "start":
+                state = self._back_out_to_overworld()
+                return self._party_action_result(
+                    ok=True, action=act, slot=parsed_slot, second_slot=parsed_second,
+                    move=chosen_move, state=state, screen_text_override=last_text,
                 )
             if self._is_yes_no(status, pokemon):
                 return self._party_action_result(
@@ -1030,8 +1082,13 @@ class MenuActionController:
                 state=state, error=reject_text, screen_text_override=reject_text,
             )
         target_clean = fly_destination.strip() if isinstance(fly_destination, str) else ""
+        menu = _menu_dict(status)
         if not target_clean:
-            town_text = str(screen_text) if isinstance(screen_text, str) else None
+            selected_town = str(menu.get("selected") or "").strip() if menu else ""
+            town_text = (
+                selected_town
+                or (str(screen_text) if isinstance(screen_text, str) and screen_text.strip() else None)
+            )
             state = self._back_out_to_overworld()
             return self._party_action_result(
                 ok=False, action="field_move", slot=slot, move="FLY",
@@ -1040,7 +1097,11 @@ class MenuActionController:
             )
         wanted = normalize_item_name(target_clean)
         matched = False
-        last_label: str | None = str(screen_text) if isinstance(screen_text, str) else None
+        last_label: str | None = (
+            str(menu.get("selected") or "").strip()
+            if menu and menu.get("selected")
+            else (str(screen_text) if isinstance(screen_text, str) else None)
+        )
         for _ in range(MAX_FLY_STEPS):
             if self._env.should_stop():
                 break
@@ -1053,12 +1114,14 @@ class MenuActionController:
                 )
             menu = _menu_dict(status)
             raw_text = status.get("screen_text")
-            if isinstance(raw_text, str) and raw_text.strip():
+            selected = str(menu.get("selected") or "").strip() if menu else ""
+            if selected:
+                last_label = selected
+            elif isinstance(raw_text, str) and raw_text.strip():
                 last_label = raw_text
-            selected = str(menu.get("selected") or "") if menu else ""
             candidates = [
-                normalize_item_name(str(raw_text or "")),
                 normalize_item_name(selected),
+                normalize_item_name(str(raw_text or "")),
             ]
             if any(wanted and wanted in cand for cand in candidates if cand):
                 matched = True
@@ -1132,7 +1195,12 @@ class MenuActionController:
             menu = _menu_dict(status)
             if _is_mart_top_menu(menu):
                 return True, state, None
-            if desired_sub == "buy" and _is_mart_buy_list(menu):
+            if (
+                desired_sub == "buy"
+                and _is_mart_buy_list(menu)
+                and _menu_scroll(menu, pokemon) == 0
+                and _menu_cursor(menu, pokemon) == 0
+            ):
                 return True, state, None
             if menu is not None and menu.get("kind") == "quantity":
                 state = self._press_menu("B")
@@ -1920,7 +1988,19 @@ class MenuActionController:
                     party_count_after=len(real_party(state.get("status") or {})),
                     error=err,
                 )
-            menu = _menu_dict(state.get("status") or {})
+            status = state.get("status") or {}
+            raw_box_text = status.get("screen_text")
+            norm_box_text = normalize_screen_text(raw_box_text)
+            if norm_box_text and _PC_BOX_FULL_RE.search(norm_box_text):
+                err_text = str(raw_box_text)
+                state = self._back_out_to_bills_pc()
+                return self._pc_result(
+                    ok=False, action=act, state=state, slot=parsed_slot,
+                    party_count_before=party_count_before,
+                    party_count_after=len(real_party(state.get("status") or {})),
+                    error=err_text, screen_text_override=err_text,
+                )
+            menu = _menu_dict(status)
             if _is_party_roster_menu(menu):
                 ok_idx, state, err = self._move_party_cursor(parsed_slot - 1)
             else:

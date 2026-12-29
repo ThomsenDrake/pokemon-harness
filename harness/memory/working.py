@@ -247,7 +247,8 @@ _TM_CANT_LEARN_RE = re.compile(
     r"(?:\s*[!?.]|\s*/|$)",
     re.IGNORECASE,
 )
-_PC_BOX_NUM_RE = re.compile(r"\bBOX\s*#?\s*(\d{1,2})\b", re.IGNORECASE)
+_PC_BOX_NUM_RE = re.compile(r"\bBOX\s*(?:No\.?\s*|#\s*)?(\d{1,2})\b", re.IGNORECASE)
+_PC_BOX_PICKER_ITEM_RE = re.compile(r"^BOX\s*(?:No\.?\s*|#\s*)?\d{1,2}$", re.IGNORECASE)
 _PC_NO_POKEMON_RE = re.compile(r"(?i)\bno\s+pok[eé]mon\b")
 _PC_NOTHING_HERE_RE = re.compile(r"(?i)there'?s\s+nothing\s+here\b")
 _PC_MON_ITEM_RE = re.compile(
@@ -370,11 +371,19 @@ def _status_party_count(
     return None
 
 
-def _status_box_num(status: Mapping[str, Any]) -> int | None:
+def _status_box_num(
+    status: Mapping[str, Any], pokemon: Mapping[str, Any] | None = None
+) -> int | None:
     for key in ("pc_box", "current_box", "box_num"):
         raw = status.get(key)
-        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 12:
             return raw
+    if isinstance(pokemon, Mapping):
+        raw_cur = pokemon.get("current_box_num")
+        if isinstance(raw_cur, int) and not isinstance(raw_cur, bool):
+            box_num = (raw_cur & 0x7F) + 1
+            if 1 <= box_num <= 12:
+                return box_num
     return None
 
 
@@ -578,7 +587,7 @@ class FactualJournal:
         has_party_field = isinstance(status.get("party"), list)
         party_species, party_nicknames, _ = _party_member_info(status)
         party_count = _status_party_count(status, pokemon)
-        explicit_box = _status_box_num(status)
+        explicit_box = _status_box_num(status, pokemon)
         badges = status.get("badges")
         badge_count = len(badges) if isinstance(badges, list) else None
         map_id = status.get("map_id")
@@ -653,6 +662,7 @@ class FactualJournal:
     def _update_transient_context(
         self,
         status: Mapping[str, Any],
+        pokemon: Mapping[str, Any] | None,
         screen_text: str,
         menu: Mapping[str, Any] | None,
     ) -> int | None:
@@ -683,15 +693,24 @@ class FactualJournal:
                 if move_name:
                     self._pending_tm_move = move_name
 
-        explicit_box = _status_box_num(status)
-        if explicit_box is None and menu_kind == "pc" and selected:
-            box_sel = _PC_BOX_NUM_RE.search(selected)
-            if box_sel is not None:
-                explicit_box = int(box_sel.group(1))
-        if explicit_box is None and screen_text:
+        explicit_box = _status_box_num(status, pokemon)
+        raw_menu_items = menu.get("items") if isinstance(menu, Mapping) else None
+        is_box_picker = bool(
+            menu_kind == "pc"
+            and isinstance(raw_menu_items, list)
+            and sum(
+                1
+                for item in raw_menu_items
+                if isinstance(item, str) and _PC_BOX_PICKER_ITEM_RE.match(item.strip())
+            )
+            >= 2
+        )
+        if explicit_box is None and not is_box_picker and screen_text:
             box_txt = _PC_BOX_NUM_RE.search(screen_text)
             if box_txt is not None:
-                explicit_box = int(box_txt.group(1))
+                parsed_box = int(box_txt.group(1))
+                if 1 <= parsed_box <= 12:
+                    explicit_box = parsed_box
         if explicit_box is not None and explicit_box >= 1:
             self._active_box_num = explicit_box
 
@@ -1078,7 +1097,7 @@ class FactualJournal:
         raw_menu = status.get("menu")
         menu: Mapping[str, Any] | None = raw_menu if isinstance(raw_menu, Mapping) else None
 
-        explicit_box = self._update_transient_context(status, screen_text, menu)
+        explicit_box = self._update_transient_context(status, pokemon, screen_text, menu)
         changed = self._invalidate(status, pokemon)
         if explicit_box is not None:
             before_box = len(self.entries)
