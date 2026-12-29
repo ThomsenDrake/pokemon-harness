@@ -29,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Scenario JSON/YAML file path (repeatable)",
     )
-    run_p.add_argument("--preset", choices=("eval", "stream"), default="eval")
+    run_p.add_argument("--preset", choices=("eval", "stream"), default=None)
     run_p.add_argument("--model", default=None, help="Model id override")
     run_p.add_argument("--provider", default=None, help="LLM provider override")
     run_p.add_argument("--trials", type=int, default=1, help="Trials per scenario (default 1)")
@@ -166,7 +166,8 @@ def _compare_command(args: argparse.Namespace) -> int:
     else:
         print(diff["markdown"])
     if args.out is not None:
-        print(f"wrote {args.out / 'compare.md'} and {args.out / 'compare.json'}")
+        notice = f"wrote {args.out / 'compare.md'} and {args.out / 'compare.json'}"
+        print(notice, file=sys.stderr if args.as_json else sys.stdout)
     return 0
 
 

@@ -15,9 +15,20 @@ from env.emulator import FakeEmulator
 from harness.config import HarnessConfig, file_sha256
 from harness.eval.__main__ import main as eval_cli_main
 from harness.eval.__main__ import parse_args as eval_parse_args
-from harness.eval.report import compare_runs
-from harness.eval.runner import run_scenario, run_suite
-from harness.eval.scenario import load_scenario, load_suite, suite_from_scenarios
+from harness.eval.report import (
+    _signed_delta,
+    compare_runs,
+    load_trial_results,
+    write_suite_report,
+)
+from harness.eval.runner import _safe_scenario_dir, run_scenario, run_suite
+from harness.eval.scenario import (
+    Scenario,
+    SuccessDef,
+    load_scenario,
+    load_suite,
+    suite_from_scenarios,
+)
 from harness.llm import LLMResponse
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -572,6 +583,8 @@ def test_compare_runs_matching_and_differing_comparability_hashes(
     assert same_diff["comparability"]["hashes_match"] is True
     assert "**MATCH**" in same_diff["markdown"]
     assert same_diff["deltas"]["total_cost_usd"] == pytest.approx(-0.002)
+    assert "-$0.0020" in same_diff["markdown"]
+    assert "$-0.0020" not in same_diff["markdown"]
     assert (same_out / "compare.json").is_file()
     assert (same_out / "compare.md").is_file()
 
@@ -682,3 +695,416 @@ def test_eval_cli_argument_parsing_and_report_compare_commands(
     )
     assert proc.returncode == 0
     assert "run" in proc.stdout and "compare" in proc.stdout and "replay" in proc.stdout
+
+
+def test_scenario_id_rejects_path_traversal_and_runner_enforces_containment(
+    tmp_path: Path,
+) -> None:
+    for bad in ("..", ".", "../escape", ".hidden", "nested/dir", "a\\b"):
+        path = tmp_path / "bad.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "id": bad,
+                    "name": "safe-name",
+                    "start_state": "s.state",
+                    "success": {"kind": "map_id", "map_id": 1},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            load_scenario(path)
+
+        path_name = tmp_path / "bad-name.json"
+        path_name.write_text(
+            json.dumps(
+                {
+                    "name": bad,
+                    "start_state": "s.state",
+                    "success": {"kind": "map_id", "map_id": 1},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            load_scenario(path_name)
+
+        with pytest.raises(ValueError):
+            Scenario(
+                name="ok",
+                id=bad,
+                path=tmp_path / "s.json",
+                start_state=tmp_path / "s.state",
+                memory=None,
+                sav=None,
+                max_turns=5,
+                success=SuccessDef(kind="map_id", spec={"map_id": 1}),
+                metrics=(),
+                raw={},
+            )
+
+        with pytest.raises(ValueError):
+            _safe_scenario_dir(tmp_path / "out", bad)
+
+
+def test_report_refuses_to_overwrite_replay_or_single_trial_metrics(
+    tmp_path: Path,
+) -> None:
+    replay_dir = tmp_path / "replay-out"
+    replay_dir.mkdir()
+    replay_metrics = replay_dir / "metrics.json"
+    replay_payload = '{"turns": 12, "single_a_presses": 4}\n'
+    replay_metrics.write_text(replay_payload, encoding="utf-8")
+    (replay_dir / "turns.json").write_text("[]\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="replay directory"):
+        write_suite_report(replay_dir)
+    assert replay_metrics.read_text(encoding="utf-8") == replay_payload
+
+    trial_dir = tmp_path / "trial_001"
+    trial_dir.mkdir()
+    trial_metrics = trial_dir / "metrics.json"
+    trial_payload = '{"scenario": "s1", "trial": 1, "turns": 5, "passed": true}\n'
+    trial_metrics.write_text(trial_payload, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="non-suite metrics.json"):
+        write_suite_report(trial_dir)
+    assert trial_metrics.read_text(encoding="utf-8") == trial_payload
+
+
+def test_suite_defaults_apply_to_referenced_scenario_files(tmp_path: Path) -> None:
+    inherited_path = tmp_path / "inherited.json"
+    inherited_path.write_text(
+        json.dumps(
+            {
+                "name": "inherited",
+                "start_state": "s.state",
+                "success": {"kind": "map_id", "map_id": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    explicit_path = tmp_path / "explicit.json"
+    explicit_path.write_text(
+        json.dumps(
+            {
+                "name": "explicit",
+                "start_state": "s.state",
+                "max_turns": 11,
+                "budget_usd": 0.4,
+                "success": {"kind": "map_id", "map_id": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    suite_path = tmp_path / "suite.json"
+    suite_path.write_text(
+        json.dumps(
+            {
+                "name": "defaults-suite",
+                "default_max_turns": 25,
+                "default_budget_usd": 0.9,
+                "scenarios": [str(inherited_path), str(explicit_path)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    suite = load_suite(suite_path)
+    assert suite.scenarios[0].max_turns == 25
+    assert suite.scenarios[0].budget_usd == 0.9
+    assert suite.scenarios[1].max_turns == 11
+    assert suite.scenarios[1].budget_usd == 0.4
+
+
+def test_suite_default_preset_honored_by_runner_and_cli(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path
+) -> None:
+    rom, sym, state_path = _setup_rom_and_state(tmp_path, fake_rom, fake_sym, map_id=5)
+    parsed = eval_parse_args(["run", "--suite", "suite.yaml", "--out", str(tmp_path / "o")])
+    assert parsed.preset is None
+
+    suite_path = tmp_path / "stream-suite.json"
+    suite_path.write_text(
+        json.dumps(
+            {
+                "name": "stream-default",
+                "default_preset": "stream",
+                "scenarios": [
+                    {
+                        "name": "s1",
+                        "start_state": str(state_path),
+                        "max_turns": 1,
+                        "success": {"kind": "map_id", "map_id": 5},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    suite = load_suite(suite_path)
+
+    out_default = tmp_path / "out-default"
+    res_default = run_suite(
+        suite,
+        out_dir=out_default,
+        rom_path=rom,
+        sym_path=sym,
+        emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+        llm=_ScriptedLLM(),
+    )
+    assert res_default["manifest"]["preset"] == "stream"
+    assert res_default["trials"][0]["preset"] == "stream"
+
+    out_override = tmp_path / "out-override"
+    res_override = run_suite(
+        suite,
+        out_dir=out_override,
+        preset="eval",
+        rom_path=rom,
+        sym_path=sym,
+        emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+        llm=_ScriptedLLM(),
+    )
+    assert res_override["manifest"]["preset"] == "eval"
+    assert res_override["trials"][0]["preset"] == "eval"
+
+    out_cfg = tmp_path / "out-cfg"
+    res_cfg = run_suite(
+        suite,
+        out_dir=out_cfg,
+        config=HarnessConfig.eval_preset(model="openai/gpt-5-nano"),
+        rom_path=rom,
+        sym_path=sym,
+        emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+        llm=_ScriptedLLM(),
+    )
+    assert res_cfg["manifest"]["preset"] == "eval"
+    assert res_cfg["trials"][0]["preset"] == "eval"
+
+
+class _MilestoneTransitionEmulator(UnifiedFakeEmulator):
+    def press(self, button: Any, frames: int = 8) -> None:
+        super().press(button, frames)
+        if button == "A":
+            self.map_id = 37
+            self._sync_memory()
+
+
+def test_milestone_success_stops_on_exact_turn_reached(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path
+) -> None:
+    rom, sym, state_path = _setup_rom_and_state(
+        tmp_path, fake_rom, fake_sym, map_id=38, x=3, y=6, state_name="bedroom.state"
+    )
+    scen_path = tmp_path / "leave-bedroom.json"
+    scen_path.write_text(
+        json.dumps(
+            {
+                "name": "leave-bedroom",
+                "start_state": str(state_path),
+                "max_turns": 5,
+                "success": {"kind": "milestone", "milestone": "leave-bedroom"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    llm = _ScriptedLLM([[("press", {"buttons": ["A"]})]])
+    out_dir = tmp_path / "ms-out"
+    res = run_scenario(
+        scenario_path=scen_path,
+        trials=1,
+        out_dir=out_dir,
+        preset="eval",
+        rom_path=rom,
+        sym_path=sym,
+        emulator_factory=lambda _r, _s: _MilestoneTransitionEmulator(_r),
+        llm=llm,
+    )
+    trial = res["trials"][0]
+    assert trial["passed"] is True
+    assert trial["stop_reason"] == "passed"
+    assert trial["turns"] == 1
+    assert llm.calls == 1
+    assert "leave-bedroom" in trial["progression"]["milestones_reached"]
+
+
+def test_report_excludes_removed_scenarios_when_reusing_out_dir(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path
+) -> None:
+    rom, sym, state_path = _setup_rom_and_state(tmp_path, fake_rom, fake_sym, map_id=5)
+    scen_a = tmp_path / "a.json"
+    scen_b = tmp_path / "b.json"
+    for p, name in ((scen_a, "alpha"), (scen_b, "beta")):
+        p.write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "start_state": str(state_path),
+                    "max_turns": 1,
+                    "success": {"kind": "map_id", "map_id": 5},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    out_dir = tmp_path / "reused-out"
+    run_suite(
+        suite_from_scenarios([load_scenario(scen_a), load_scenario(scen_b)], name="s"),
+        out_dir=out_dir,
+        rom_path=rom,
+        sym_path=sym,
+        emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+        llm=_ScriptedLLM(),
+    )
+    assert (out_dir / "beta" / "trial_001" / "metrics.json").is_file()
+
+    run_suite(
+        suite_from_scenarios([load_scenario(scen_a)], name="s"),
+        out_dir=out_dir,
+        rom_path=rom,
+        sym_path=sym,
+        emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+        llm=_ScriptedLLM(),
+    )
+
+    loaded = load_trial_results(out_dir)
+    assert [row["scenario_id"] for row in loaded] == ["alpha"]
+    summary = write_suite_report(out_dir)
+    assert list(summary["scenarios"].keys()) == ["alpha"]
+    assert summary["trial_count"] == 1
+
+
+def test_variant_prefixed_scenario_id_loads_in_unified_report(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path
+) -> None:
+    rom, sym, state_path = _setup_rom_and_state(tmp_path, fake_rom, fake_sym, map_id=5)
+    scen_path = tmp_path / "variant-a.json"
+    scen_path.write_text(
+        json.dumps(
+            {
+                "name": "variant-a",
+                "start_state": str(state_path),
+                "max_turns": 1,
+                "success": {"kind": "map_id", "map_id": 5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "variant-out"
+    run_scenario(
+        scenario_path=scen_path,
+        trials=1,
+        out_dir=out_dir,
+        rom_path=rom,
+        sym_path=sym,
+        emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+        llm=_ScriptedLLM(),
+    )
+    loaded = load_trial_results(out_dir)
+    assert len(loaded) == 1
+    assert loaded[0]["scenario_id"] == "variant-a"
+    summary = write_suite_report(out_dir)
+    assert list(summary["scenarios"].keys()) == ["variant-a"]
+    assert summary["passed_count"] == 1
+
+
+def test_compare_runs_detects_changed_scenario_success_criteria(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path
+) -> None:
+    rom, sym, state_path = _setup_rom_and_state(tmp_path, fake_rom, fake_sym, map_id=5)
+    scen_a = tmp_path / "succ-a.json"
+    scen_b = tmp_path / "succ-b.json"
+    scen_a.write_text(
+        json.dumps(
+            {
+                "name": "same-slice",
+                "start_state": str(state_path),
+                "max_turns": 1,
+                "success": {"kind": "map_id", "map_id": 99},
+            }
+        ),
+        encoding="utf-8",
+    )
+    scen_b.write_text(
+        json.dumps(
+            {
+                "name": "same-slice",
+                "start_state": str(state_path),
+                "max_turns": 1,
+                "success": {"kind": "map_id", "map_id": 98},
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_a = tmp_path / "succ-run-a"
+    run_b = tmp_path / "succ-run-b"
+    for scen, dest in ((scen_a, run_a), (scen_b, run_b)):
+        run_scenario(
+            scenario_path=scen,
+            trials=1,
+            out_dir=dest,
+            preset="eval",
+            rom_path=rom,
+            sym_path=sym,
+            model="openai/gpt-5-nano",
+            emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+            llm=_ScriptedLLM(),
+        )
+
+    man_a = json.loads((run_a / "same-slice" / "trial_001" / "manifest.json").read_text(encoding="utf-8"))
+    man_b = json.loads((run_b / "same-slice" / "trial_001" / "manifest.json").read_text(encoding="utf-8"))
+    assert man_a["scenario"]["success"] == {"kind": "map_id", "spec": {"kind": "map_id", "map_id": 99}}
+    assert man_a["comparability_hash"] != man_b["comparability_hash"]
+
+    diff = compare_runs(run_a, run_b)
+    assert diff["comparability"]["hashes_match"] is False
+    assert "**DIFFER**" in diff["markdown"]
+    assert any("scenario.success" in d for d in diff["comparability"]["differences"])
+
+
+def test_compare_json_with_out_keeps_stdout_valid_json(
+    tmp_path: Path, fake_rom: Path, fake_sym: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rom, sym, state_path = _setup_rom_and_state(tmp_path, fake_rom, fake_sym, map_id=5)
+    scen_path = tmp_path / "cj.json"
+    scen_path.write_text(
+        json.dumps(
+            {
+                "name": "cj-slice",
+                "start_state": str(state_path),
+                "max_turns": 1,
+                "success": {"kind": "map_id", "map_id": 5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_a = tmp_path / "cj-a"
+    run_b = tmp_path / "cj-b"
+    for dest in (run_a, run_b):
+        run_scenario(
+            scenario_path=scen_path,
+            trials=1,
+            out_dir=dest,
+            rom_path=rom,
+            sym_path=sym,
+            emulator_factory=lambda _r, _s: UnifiedFakeEmulator(_r),
+            llm=_ScriptedLLM(),
+        )
+    capsys.readouterr()
+
+    cmp_out = tmp_path / "cmp-files"
+    rc = eval_cli_main(["compare", str(run_a), str(run_b), "--json", "--out", str(cmp_out)])
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["comparability"]["hashes_match"] is True
+    assert "wrote " in captured.err
+    assert (cmp_out / "compare.json").is_file()
+    assert (cmp_out / "compare.md").is_file()
+
+
+def test_negative_usd_delta_sign_placement() -> None:
+    assert _signed_delta(-0.002, fmt="usd") == "-$0.0020"
+    assert _signed_delta(0.002, fmt="usd") == "+$0.0020"
+    assert _signed_delta(0.0, fmt="usd") == "$0.0000"

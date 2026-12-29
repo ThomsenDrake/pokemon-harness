@@ -34,11 +34,14 @@ def _cell(value: Any) -> str:
 def _signed_delta(value: float | int | None, *, fmt: str = "num") -> str:
     if value is None:
         return "—"
+    if fmt == "usd":
+        if value < 0:
+            return f"-${abs(value):.4f}"
+        sign = "+" if value > 0 else ""
+        return f"{sign}${value:.4f}"
     sign = "+" if value > 0 else ""
     if fmt == "pct":
         return f"{sign}{value * 100:.1f}pp"
-    if fmt == "usd":
-        return f"{sign}${value:.4f}"
     return f"{sign}{_cell(value)}"
 
 
@@ -53,14 +56,64 @@ def _parse_trial_index(dirname: str) -> int | None:
     return None
 
 
+def _active_scenario_ids(run_dir: Path) -> list[str] | None:
+    manifest = _read_json(run_dir / "manifest.json")
+    if manifest is None:
+        return None
+    raw_scenarios = manifest.get("scenarios")
+    if not isinstance(raw_scenarios, list):
+        return None
+    ids: list[str] = []
+    for item in raw_scenarios:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+            ids.append(item["id"])
+    return ids
+
+
+def _unified_scenario_dirs(run_dir: Path) -> list[Path]:
+    active_ids = _active_scenario_ids(run_dir)
+    if active_ids is not None:
+        return [
+            run_dir / sid
+            for sid in active_ids
+            if not sid.startswith(".") and (run_dir / sid).is_dir()
+        ]
+    return [
+        child
+        for child in sorted(run_dir.iterdir())
+        if child.is_dir() and not child.name.startswith(".")
+    ]
+
+
+def _has_unified_trials(run_dir: Path) -> bool:
+    if _active_scenario_ids(run_dir) is not None:
+        return True
+    for child in run_dir.iterdir():
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        for trial_dir in child.glob("trial_*"):
+            if trial_dir.is_dir() and (trial_dir / "metrics.json").is_file():
+                return True
+    return False
+
+
+def _has_legacy_trials(run_dir: Path) -> bool:
+    for variant_dir in run_dir.glob("variant-*"):
+        if not variant_dir.is_dir():
+            continue
+        for trial_json in variant_dir.glob("trial-*/trial.json"):
+            if trial_json.is_file():
+                return True
+    return False
+
+
 def load_trial_results(run_dir: Path) -> list[dict[str, Any]]:
     trials: list[dict[str, Any]] = []
     if not run_dir.is_dir():
         return trials
 
-    variant_dirs = sorted(p for p in run_dir.glob("variant-*") if p.is_dir())
-    if variant_dirs:
-        for variant_dir in variant_dirs:
+    if not _has_unified_trials(run_dir) and _has_legacy_trials(run_dir):
+        for variant_dir in sorted(p for p in run_dir.glob("variant-*") if p.is_dir()):
             batch = _read_json(variant_dir / "batch.json")
             active: set[int] | None = None
             if batch and isinstance(batch.get("trials"), list):
@@ -75,9 +128,7 @@ def load_trial_results(run_dir: Path) -> list[dict[str, Any]]:
                     trials.append(payload)
         return trials
 
-    for child in sorted(run_dir.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
+    for child in _unified_scenario_dirs(run_dir):
         batch = _read_json(child / "batch.json")
         active = None
         if batch and isinstance(batch.get("trials"), list):
@@ -97,15 +148,21 @@ def load_trial_results(run_dir: Path) -> list[dict[str, Any]]:
 
 def _load_run_manifests(run_dir: Path) -> list[dict[str, Any]]:
     manifests: list[dict[str, Any]] = []
-    for child in sorted(run_dir.iterdir()) if run_dir.is_dir() else []:
-        if not child.is_dir() or child.name.startswith("."):
-            continue
-        for trial_dir in sorted(child.glob("trial_*")):
-            if not trial_dir.is_dir():
-                continue
-            manifest = _read_json(trial_dir / "manifest.json")
-            if manifest is not None:
-                manifests.append(manifest)
+    if run_dir.is_dir():
+        for child in _unified_scenario_dirs(run_dir):
+            batch = _read_json(child / "batch.json")
+            active: set[int] | None = None
+            if batch and isinstance(batch.get("trials"), list):
+                active = {int(i) for i in batch["trials"] if isinstance(i, int)}
+            for trial_dir in sorted(child.glob("trial_*")):
+                if not trial_dir.is_dir():
+                    continue
+                idx = _parse_trial_index(trial_dir.name)
+                if idx is None or (active is not None and idx not in active):
+                    continue
+                manifest = _read_json(trial_dir / "manifest.json")
+                if manifest is not None:
+                    manifests.append(manifest)
     if not manifests:
         top = _read_json(run_dir / "manifest.json")
         if top is not None:
@@ -219,7 +276,25 @@ def write_suite_report(
     trials: list[dict[str, Any]] | None = None,
     suite_name: str | None = None,
 ) -> dict[str, Any]:
-    loaded_trials = trials if trials is not None else load_trial_results(run_dir)
+    if trials is None:
+        if not run_dir.is_dir():
+            raise ValueError(f"run directory not found: {run_dir}")
+        if (run_dir / "turns.json").is_file():
+            raise ValueError(
+                f"refusing to write suite report into replay directory: {run_dir}"
+            )
+        loaded_trials = load_trial_results(run_dir)
+        if not loaded_trials:
+            existing = _read_json(run_dir / "metrics.json")
+            if existing is not None and not (
+                isinstance(existing.get("scenarios"), dict) and "pass_rate" in existing
+            ):
+                raise ValueError(
+                    f"refusing to overwrite non-suite metrics.json in {run_dir}; "
+                    "pass a suite run directory"
+                )
+    else:
+        loaded_trials = trials
     if suite_name is None:
         manifest = _read_json(run_dir / "manifest.json")
         suite_name = str((manifest or {}).get("suite") or run_dir.name)
@@ -240,6 +315,7 @@ def _summarize_manifests(manifests: list[dict[str, Any]]) -> dict[str, Any]:
     tools: list[str] = []
     seeds: list[str | None] = []
     roms: list[str | None] = []
+    success_specs: list[Any] = []
     configs: dict[str, list[Any]] = {}
 
     for m in manifests:
@@ -265,6 +341,11 @@ def _summarize_manifests(manifests: list[dict[str, Any]]) -> dict[str, Any]:
         rom = m.get("rom_sha256")
         if rom not in roms:
             roms.append(rom if isinstance(rom, str) else None)
+        raw_scen = m.get("scenario")
+        if isinstance(raw_scen, dict) and isinstance(raw_scen.get("success"), dict):
+            s_val = raw_scen["success"]
+            if s_val not in success_specs:
+                success_specs.append(s_val)
         for key in (
             "guidance_mode",
             "rom_oracle_nav",
@@ -288,6 +369,7 @@ def _summarize_manifests(manifests: list[dict[str, Any]]) -> dict[str, Any]:
         "tools_sha256": tools,
         "memory_seed_sha256": seeds,
         "rom_sha256": roms,
+        "scenario_success": success_specs,
         "config_flags": configs,
     }
 
@@ -303,6 +385,7 @@ def _manifest_differences(
         ("tools_sha256", "tools_sha256"),
         ("memory_seed_sha256", "memory_seed_sha256"),
         ("rom_sha256", "rom_sha256"),
+        ("scenario.success", "scenario_success"),
     ):
         b_val = base_info.get(key)
         c_val = cand_info.get(key)

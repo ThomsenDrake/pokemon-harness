@@ -4,11 +4,12 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import shutil
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, cast
 
 from env.emulator import PyBoyEmulator
 from env.paths import configured_rom_path, default_rom_path, resolve_sym_path
@@ -36,6 +37,7 @@ from harness.eval.scenario import Scenario, Suite, load_scenario, suite_from_sce
 from harness.runtime.loop import PokemonRunner
 
 HARD_MAX_TURNS = 500
+_SAFE_SCENARIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 REQUIRED_EVAL_LABELS = (
     "wCurMap",
     "wXCoord",
@@ -80,6 +82,34 @@ def resolve_eval_sym(rom_path: Path, sym_path: Path | None) -> Path:
             + ", ".join(missing)
         )
     return resolved
+
+
+def _safe_scenario_dir(run_dir: Path, scenario_id: str) -> Path:
+    if not _SAFE_SCENARIO_ID_RE.fullmatch(scenario_id):
+        raise ValueError(
+            f"unsafe scenario id {scenario_id!r}; expected [A-Za-z0-9][A-Za-z0-9_-]*"
+        )
+    resolved_run = run_dir.resolve()
+    scenario_dir = (resolved_run / scenario_id).resolve()
+    if scenario_dir.parent != resolved_run:
+        raise ValueError(
+            f"scenario directory {scenario_dir} escapes run directory {resolved_run}"
+        )
+    return scenario_dir
+
+
+def _resolve_suite_preset(
+    preset: PresetName | None,
+    suite: Suite,
+    config: HarnessConfig | None,
+) -> PresetName:
+    if config is not None:
+        return config.preset
+    if preset is not None:
+        return preset
+    if suite.default_preset in {"eval", "stream"}:
+        return cast(PresetName, suite.default_preset)
+    return "eval"
 
 
 def _trial_sav_paths(
@@ -239,10 +269,12 @@ def run_trial(
     env_snapshot = dict(os.environ) if environ is None else dict(environ)
     resolved_live = live_paths if live_paths is not None else live_paths_from_env(env_snapshot)
 
-    scenario_dir = run_dir / scenario.id
+    scenario_dir = _safe_scenario_dir(run_dir, scenario.id)
     scenario_dir.mkdir(parents=True, exist_ok=True)
-    final_dir = scenario_dir / f"trial_{trial_index:03d}"
-    trial_dir = scenario_dir / f".trial_{trial_index:03d}.staging"
+    final_dir = (scenario_dir / f"trial_{trial_index:03d}").resolve()
+    trial_dir = (scenario_dir / f".trial_{trial_index:03d}.staging").resolve()
+    if final_dir.parent != scenario_dir or trial_dir.parent != scenario_dir:
+        raise ValueError(f"trial directory escapes scenario directory {scenario_dir}")
     if trial_dir.exists():
         shutil.rmtree(trial_dir)
     trial_dir.mkdir(parents=True)
@@ -386,7 +418,7 @@ def run_trial(
             def _on_run_start() -> None:
                 _check_and_snapshot()
 
-            def _on_turn_end(_turn_no: int, _counted: bool) -> None:
+            def _on_post_observe(_turn_no: int, _counted: bool) -> None:
                 _check_and_snapshot()
 
             def client_factory(_base_url: str) -> LocalEnvClient:
@@ -401,7 +433,7 @@ def run_trial(
                     config=trial_config,
                     llm=trial_llm,
                     on_run_start=_on_run_start,
-                    on_turn_end=_on_turn_end,
+                    on_post_observe=_on_post_observe,
                 )
             except KeyError as exc:
                 raise SystemExit(f"missing API key env var: {exc}") from None
@@ -429,6 +461,10 @@ def run_trial(
             maps_visited = [int(k) for k in runner._world.keys() if isinstance(k, int)]
             journal_entries = len(getattr(runner._factual_journal, "entries", []) or [])
 
+            normalized_success = {
+                "kind": scenario.success.kind,
+                "spec": dict(scenario.success.spec),
+            }
             manifest = build_run_manifest(
                 trial_config,
                 system_prompt=runner._active_system_prompt(),
@@ -437,6 +473,7 @@ def run_trial(
                 rom_sha256=file_sha256(rom_path),
                 start_state_sha256=file_sha256(scenario.start_state),
                 memory_seed_sha256=memory_seed_sha256,
+                scenario_success=normalized_success,
             )
             manifest["tools_sha256"] = manifest["tool_schemas_sha256"]
             manifest["scenario"] = {
@@ -447,6 +484,7 @@ def run_trial(
                 "goal": scenario.goal,
                 "start_state": str(scenario.start_state),
                 "memory_seed": str(scenario.memory) if scenario.memory is not None else None,
+                "success": normalized_success,
             }
         finally:
             if emulator is not None:
@@ -496,11 +534,13 @@ def run_trial(
 
 
 def _publish_scenario_batch(run_dir: Path, scenario: Scenario, trials: int) -> None:
-    scenario_dir = run_dir / scenario.id
+    scenario_dir = _safe_scenario_dir(run_dir, scenario.id)
     scenario_dir.mkdir(parents=True, exist_ok=True)
     active = list(range(1, trials + 1))
     for path in scenario_dir.glob("trial_*"):
         if not path.is_dir():
+            continue
+        if path.resolve().parent != scenario_dir:
             continue
         try:
             idx = int(path.name.split("_", 1)[1])
@@ -525,7 +565,7 @@ def run_suite(
     out_dir: Path,
     trials: int = 1,
     workers: int = 1,
-    preset: PresetName = "eval",
+    preset: PresetName | None = None,
     config: HarnessConfig | None = None,
     config_factory: Callable[..., HarnessConfig] | None = None,
     rom_path: Path | None = None,
@@ -552,6 +592,7 @@ def run_suite(
     if workers < 1:
         raise SystemExit("--workers must be >= 1")
 
+    resolved_preset = _resolve_suite_preset(preset, suite, config)
     env_snapshot = dict(os.environ) if environ is None else dict(environ)
     live_paths = live_paths_from_env(env_snapshot)
     resolved_out = out_dir.resolve()
@@ -572,7 +613,7 @@ def run_suite(
             trial_index=t_idx,
             run_dir=resolved_out,
             rom_path=s_rom,
-            preset=preset,
+            preset=resolved_preset,
             config=config,
             config_factory=config_factory,
             max_turns=max_turns,
@@ -615,7 +656,7 @@ def run_suite(
     suite_manifest = {
         "suite": suite.name,
         "suite_path": str(suite.path) if suite.path is not None else None,
-        "preset": config.preset if config is not None else preset,
+        "preset": resolved_preset,
         "model": model,
         "trials_per_scenario": trials,
         "workers": workers,
@@ -637,7 +678,7 @@ def run_scenario(
     workers: int = 1,
     max_turns: int | None = None,
     out_dir: Path,
-    preset: PresetName = "eval",
+    preset: PresetName | None = None,
     rom_path: Path | None = None,
     model: str | None = None,
     provider: str | None = None,

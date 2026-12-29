@@ -51,9 +51,26 @@ FIRST_TURN_KINDS = frozenset(
 )
 
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
 def _slugify(text: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", text.strip()).strip("-")
-    return slug or "scenario"
+    raw = text.strip()
+    if not raw or raw in {".", ".."} or "/" in raw or "\\" in raw or ".." in raw or raw.startswith("."):
+        raise ValueError(f"invalid scenario name/id: {text!r}")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-")
+    if not slug or not _SAFE_ID_RE.fullmatch(slug):
+        raise ValueError(f"invalid scenario name/id: {text!r}")
+    return slug
+
+
+def _validate_explicit_id(text: str) -> str:
+    raw = text.strip()
+    if not _SAFE_ID_RE.fullmatch(raw):
+        raise ValueError(
+            f"scenario id must match [A-Za-z0-9][A-Za-z0-9_-]* (got {text!r})"
+        )
+    return raw
 
 
 @dataclass(frozen=True)
@@ -90,6 +107,8 @@ class Scenario:
     def __post_init__(self) -> None:
         if not self.id:
             object.__setattr__(self, "id", _slugify(self.name))
+        else:
+            _validate_explicit_id(self.id)
 
 
 @dataclass(frozen=True)
@@ -252,7 +271,7 @@ def _parse_scenario_dict(
     if id_raw is None:
         scenario_id = _slugify(name)
     elif isinstance(id_raw, str) and id_raw.strip():
-        scenario_id = _slugify(id_raw)
+        scenario_id = _validate_explicit_id(id_raw)
     else:
         raise ValueError("scenario id must be a non-empty string")
 
@@ -326,10 +345,21 @@ def _parse_scenario_dict(
     )
 
 
-def load_scenario(path: Path) -> Scenario:
+def load_scenario(
+    path: Path,
+    *,
+    default_max_turns: int = 80,
+    default_budget_usd: float | None = None,
+) -> Scenario:
     resolved = path.resolve()
     payload = _read_structured_file(resolved, label="scenario")
-    return _parse_scenario_dict(payload, anchor_path=resolved, default_name=resolved.stem)
+    return _parse_scenario_dict(
+        payload,
+        anchor_path=resolved,
+        default_name=resolved.stem,
+        default_max_turns=default_max_turns,
+        default_budget_usd=default_budget_usd,
+    )
 
 
 def suite_from_scenarios(
@@ -401,7 +431,13 @@ def load_suite(path: Path) -> Suite:
             if not entry.strip():
                 raise ValueError(f"suite scenarios[{index}] path must be non-empty")
             scenario_path = _resolve_path(resolved, entry.strip())
-            loaded.append(load_scenario(scenario_path))
+            loaded.append(
+                load_scenario(
+                    scenario_path,
+                    default_max_turns=default_max_turns or 80,
+                    default_budget_usd=default_budget_usd,
+                )
+            )
         elif isinstance(entry, dict):
             loaded.append(
                 _parse_scenario_dict(

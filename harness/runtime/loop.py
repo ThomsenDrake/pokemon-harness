@@ -229,6 +229,7 @@ class PokemonRunner(PokemonAgent):
         on_run_start: Callable[[], None] | None = None,
         on_turn_start: Callable[[], None] | None = None,
         on_turn_end: Callable[[int, bool], None] | None = None,
+        on_post_observe: Callable[[int, bool], None] | None = None,
         **kwargs: Any,
     ) -> None:
         resolved_config = config if config is not None else HarnessConfig.from_env()
@@ -239,6 +240,7 @@ class PokemonRunner(PokemonAgent):
         self._on_run_start = on_run_start
         self._on_turn_start = on_turn_start
         self._on_turn_end = on_turn_end
+        self._on_post_observe = on_post_observe
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._working_memory = WorkingMemory(
@@ -2512,6 +2514,8 @@ class PokemonRunner(PokemonAgent):
                             "rolled_back": False,
                             "over_budget": self._run_cost >= self._meta.config.budget_usd,
                         }
+                    if self._on_post_observe is not None:
+                        self._on_post_observe(int(self._turn_counter or 0), counted_turn)
                 finally:
                     if restore_speed is not None:
                         self._client.set_speed(restore_speed)
