@@ -13,8 +13,8 @@ from env.emulator import PyBoyEmulator
 from env.paths import configured_rom_path, default_rom_path, resolve_sym_path
 from env.symbols import parse_sym_file
 from harness.bench.isolate import (
+    build_bench_config,
     copy_if_file,
-    isolated_bench_env,
     live_paths_from_env,
     refuse_live_out_dir,
     refuse_live_writes,
@@ -27,8 +27,8 @@ from harness.bench.variants import Variant, get_variant, variant_prompt
 from harness.durable_memory import memory_mismatch_reason
 from harness.eval.local_env import LocalEnvClient
 from harness.eval.replay import resolve_eval_sym
-from harness.examples.gym_agent import GymAgent, _cached
-from harness.llm import resolve_agent_model
+from harness.examples.gym_agent import GymAgent
+from harness.llm import gym_system_message
 
 HARD_MAX_TURNS = 500
 
@@ -73,7 +73,7 @@ class BenchGymAgent(GymAgent):
         if prompt is not None:
             with self._lock:
                 if not self._history:
-                    self._history = [_cached(prompt)]
+                    self._history = [gym_system_message(prompt, config=self._config)]
         elif not self._history:
             # Keep the live prompt path identical for variant A.
             pass
@@ -226,54 +226,63 @@ def run_trial(
 
     resolved_sym = resolve_eval_sym(rom_path, sym_path)
     symbols = parse_sym_file(resolved_sym)
-    chosen_model = resolve_agent_model(model)
+    bench_config = build_bench_config(
+        memory_path=memory_path,
+        sav_path=sav_path,
+        sav_writeback=sav_writeback,
+        model=model,
+        turns=max_turns,
+    )
+    chosen_model = bench_config.resolved_model()
 
     emulator = None
     client: LocalEnvClient | None = None
     started = time.monotonic()
     try:
         try:
-            with isolated_bench_env(
-                memory_path=memory_path,
-                sav_path=sav_path,
-                sav_writeback=sav_writeback,
-                model=model,
-                turns=max_turns,
-            ):
-                factory = emulator_factory or (lambda rom, sym: PyBoyEmulator(rom, sym))
-                emulator = factory(rom_path, resolved_sym)
-                client = LocalEnvClient(
-                    emulator=emulator,
-                    rom_path=rom_path,
-                    symbols=symbols,
-                    out_dir=trial_dir,
-                    run_id=f"bench-{variant.name}-{trial_index:03d}",
-                    sym_path=resolved_sym,
+            factory = emulator_factory or (
+                lambda rom, sym: PyBoyEmulator(
+                    rom,
+                    sym,
+                    sav_path=sav_path,
+                    sav_writeback_path=sav_writeback,
+                    use_env_sav=False,
                 )
-                client.load_state_file(scenario.start_state)
+            )
+            emulator = factory(rom_path, resolved_sym)
+            client = LocalEnvClient(
+                emulator=emulator,
+                rom_path=rom_path,
+                symbols=symbols,
+                out_dir=trial_dir,
+                run_id=f"bench-{variant.name}-{trial_index:03d}",
+                sym_path=resolved_sym,
+            )
+            client.load_state_file(scenario.start_state)
 
-                def client_factory(_base_url: str) -> LocalEnvClient:
-                    assert client is not None
-                    return client
+            def client_factory(_base_url: str) -> LocalEnvClient:
+                assert client is not None
+                return client
 
-                try:
-                    agent = BenchGymAgent(
-                        base_url="local://bench",
-                        load_state=None,
-                        client_factory=client_factory,
-                        variant=variant,
-                        success=scenario.success,
-                    )
-                except KeyError as exc:
-                    raise SystemExit(f"missing API key env var: {exc}") from None
-                agent.force_memory_seed = scenario.memory is not None
-                if llm is not None:
-                    agent._llm = llm
-                agent._prepare_durable_memory()
-                agent._maybe_restore_durable_memory()
-                agent.run()
-                success = bool(agent.success_hit or agent._success_now())
-                turns = int(agent._turn_counter or 0)
+            try:
+                agent = BenchGymAgent(
+                    base_url="local://bench",
+                    load_state=None,
+                    client_factory=client_factory,
+                    config=bench_config,
+                    variant=variant,
+                    success=scenario.success,
+                )
+            except KeyError as exc:
+                raise SystemExit(f"missing API key env var: {exc}") from None
+            agent.force_memory_seed = scenario.memory is not None
+            if llm is not None:
+                agent._llm = llm
+            agent._prepare_durable_memory()
+            agent._maybe_restore_durable_memory()
+            agent.run()
+            success = bool(agent.success_hit or agent._success_now())
+            turns = int(agent._turn_counter or 0)
         finally:
             if emulator is not None:
                 try:

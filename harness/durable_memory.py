@@ -14,9 +14,12 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from env.paths import STATES_DIR
+
+if TYPE_CHECKING:
+    from harness.config import HarnessConfig
 
 MEMORY_VERSION = 1
 MEMORY_WRITE_MODE = 0o600
@@ -86,12 +89,38 @@ def rom_stem(filename: str | None) -> str | None:
     return Path(str(filename)).stem or None
 
 
-def memory_path_from_env(rom_filename: str | None = None) -> Path:
+def memory_path_for_config(
+    config: HarnessConfig,
+    rom_filename: str | None = None,
+) -> Path:
+    override = (config.memory_path or "").strip()
+    sav = (config.sav_path or "").strip()
+    memory_dir = (config.memory_dir or "").strip()
+    loaded_stem = rom_stem(rom_filename)
+    base_dir = Path(memory_dir) if memory_dir else (STATES_DIR / "shared")
+    if sav and loaded_stem and Path(sav).stem != loaded_stem:
+        return base_dir / f"agent-memory-{loaded_stem}.json"
+    if override:
+        return Path(override)
+    if sav:
+        return Path(sav + ".memory.json")
+    if loaded_stem:
+        return base_dir / f"agent-memory-{loaded_stem}.json"
+    return base_dir / "agent-memory.json"
+
+
+def memory_path_from_env(
+    rom_filename: str | None = None,
+    *,
+    config: HarnessConfig | None = None,
+) -> Path:
     """Configurable path; default next to the battery save, else states/shared/.
 
     When a battery save is configured but the loaded ROM stem does not match,
     keep that save's memory untouched and use a ROM-scoped shared file instead.
     """
+    if config is not None:
+        return memory_path_for_config(config, rom_filename)
     override = os.environ.get("POKEMON_AGENT_MEMORY_PATH", "").strip()
     sav = os.environ.get("POKEMON_SAV_PATH", "").strip()
     loaded_stem = rom_stem(rom_filename)
@@ -218,6 +247,12 @@ def merge_learned_warps(
     return merged, added
 
 
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
 def durable_payload(
     history: dict[str, Any],
     *,
@@ -253,12 +288,7 @@ def durable_payload(
             if isinstance(history.get("steer_hint"), dict)
             else None
         ),
-        "memory_turn": (
-            history.get("memory_turn")
-            if isinstance(history.get("memory_turn"), int)
-            and history.get("memory_turn") >= 0
-            else 0
-        ),
+        "memory_turn": _non_negative_int(history.get("memory_turn")),
         "breaker_evidence": (
             history.get("breaker_evidence")
             if isinstance(history.get("breaker_evidence"), str)
@@ -354,12 +384,7 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if isinstance(payload.get("steer_hint"), dict)
             else None
         ),
-        "memory_turn": (
-            payload.get("memory_turn")
-            if isinstance(payload.get("memory_turn"), int)
-            and payload.get("memory_turn") >= 0
-            else 0
-        ),
+        "memory_turn": _non_negative_int(payload.get("memory_turn")),
         "breaker_evidence": (
             payload.get("breaker_evidence")
             if isinstance(payload.get("breaker_evidence"), str)

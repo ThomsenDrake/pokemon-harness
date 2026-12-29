@@ -308,10 +308,12 @@ def _live_map_view(
             if isinstance(exit_tile.get("x"), int) and isinstance(exit_tile.get("y"), int):
                 warps.append({"x": exit_tile["x"], "y": exit_tile["y"], "landings": []})
     connections: dict[str, Any] = {}
-    cached_conns = cached_map.get("connections") if isinstance(cached_map.get("connections"), dict) else {}
+    raw_conns = cached_map.get("connections")
+    cached_conns: dict[str, Any] = raw_conns if isinstance(raw_conns, dict) else {}
     width, height = bounds
     for direction, name in live_connections.items():
-        spec = cached_conns.get(direction) if isinstance(cached_conns.get(direction), dict) else {}
+        raw_spec = cached_conns.get(direction)
+        spec: dict[str, Any] = raw_spec if isinstance(raw_spec, dict) else {}
         edges = [dict(edge) for edge in (spec.get("edges") or []) if isinstance(edge, dict)]
         if live_crossings is not None and direction in live_crossings:
             allowed = set(live_crossings[direction])

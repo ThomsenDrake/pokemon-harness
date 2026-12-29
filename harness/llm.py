@@ -11,9 +11,12 @@ import re
 import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 import openai
+
+if TYPE_CHECKING:
+    from harness.config import HarnessConfig
 
 
 @dataclass(frozen=True)
@@ -205,10 +208,17 @@ class OpenAIChatProvider:
             self._client = openai.OpenAI(**kwargs)
 
     @classmethod
-    def from_env(cls, config: LLMProviderConfig) -> OpenAIChatProvider:
-        import os
-
-        timeout_s = float(os.environ.get("POKEMON_LLM_TIMEOUT_S", "60"))
+    def from_env(
+        cls,
+        config: LLMProviderConfig,
+        *,
+        timeout_s: float | None = None,
+    ) -> OpenAIChatProvider:
+        resolved_timeout = (
+            float(timeout_s)
+            if timeout_s is not None
+            else float(os.environ.get("POKEMON_LLM_TIMEOUT_S", "60"))
+        )
         api_key = os.environ.get(config.api_key_env) or ""
         if not api_key and config.api_key_env == "MISTRAL_API_KEY":
             api_key = os.environ.get("MISTRAL_AI_API_KEY") or ""
@@ -219,7 +229,7 @@ class OpenAIChatProvider:
             default_model=config.default_model,
             api_key=api_key,
             base_url=config.base_url,
-            timeout_s=timeout_s,
+            timeout_s=resolved_timeout,
         )
 
     def complete(self, *, model: str, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
@@ -231,21 +241,33 @@ def llm_provider_name_from_env() -> str:
     return os.environ.get("POKEMON_LLM_PROVIDER", "openrouter").strip().lower()
 
 
-def provider_from_env(name: str | None = None) -> OpenAIChatProvider:
-    preset_name = name if name is not None else llm_provider_name_from_env()
+def provider_from_env(
+    name: str | None = None,
+    *,
+    config: HarnessConfig | None = None,
+) -> OpenAIChatProvider:
+    if name is not None:
+        preset_name = name
+    elif config is not None:
+        preset_name = config.resolved_provider()
+    else:
+        preset_name = llm_provider_name_from_env()
     try:
-        config = PROVIDER_PRESETS[preset_name]
+        provider_config = PROVIDER_PRESETS[preset_name]
     except KeyError as exc:
         known = ", ".join(sorted(PROVIDER_PRESETS))
         raise ValueError(f"Unknown provider preset {preset_name!r}. Known presets: {known}") from exc
-    return OpenAIChatProvider.from_env(config)
+    timeout_s = config.llm_timeout_s if config is not None else None
+    return OpenAIChatProvider.from_env(provider_config, timeout_s=timeout_s)
 
 
 DEFAULT_MAX_COMPLETION_TOKENS = 1024
 
 
-def max_completion_tokens_from_env() -> int:
+def max_completion_tokens_from_env(config: HarnessConfig | None = None) -> int:
     """Per-call completion cap. New name first, then the older env alias."""
+    if config is not None:
+        return config.resolved_max_tokens()
     raw = (
         os.environ.get("POKEMON_MAX_COMPLETION_TOKENS")
         or os.environ.get("POKEMON_LLM_MAX_TOKENS")
@@ -258,9 +280,9 @@ def max_completion_tokens_from_env() -> int:
     return value if value > 0 else DEFAULT_MAX_COMPLETION_TOKENS
 
 
-def chat_completion_caps_from_env() -> dict[str, Any]:
+def chat_completion_caps_from_env(config: HarnessConfig | None = None) -> dict[str, Any]:
     """Sane per-call caps for long-running agents (override via env)."""
-    return {"max_tokens": max_completion_tokens_from_env()}
+    return {"max_tokens": max_completion_tokens_from_env(config)}
 
 
 def completion_hit_cap(response: LLMResponse, max_tokens: int | None = None) -> bool:
@@ -273,10 +295,19 @@ def completion_hit_cap(response: LLMResponse, max_tokens: int | None = None) -> 
     return isinstance(tokens, int) and tokens >= cap
 
 
-def resolve_agent_model(explicit: str | None = None) -> str:
-    chosen = (explicit or os.environ.get("POKEMON_AGENT_MODEL") or "").strip()
+def resolve_agent_model(
+    explicit: str | None = None,
+    *,
+    config: HarnessConfig | None = None,
+) -> str:
+    chosen = (explicit or "").strip()
     if chosen:
         return chosen
+    if config is not None:
+        return config.resolved_model()
+    env_chosen = (os.environ.get("POKEMON_AGENT_MODEL") or "").strip()
+    if env_chosen:
+        return env_chosen
     provider = llm_provider_name_from_env()
     preset = PROVIDER_PRESETS.get(provider)
     if preset is not None and provider != "openrouter":
@@ -288,25 +319,43 @@ def mistral_accepts_reasoning_effort(model: str) -> bool:
     return model in {"mistral-5-flash", "mistral-5-0-flash", "mistral-5-nano", "mistral-5-0-nano"}
 
 
-def gym_completion_kwargs(model: str) -> dict[str, Any]:
+def gym_completion_kwargs(
+    model: str,
+    *,
+    config: HarnessConfig | None = None,
+) -> dict[str, Any]:
     """Provider-safe kwargs for one gym-agent completion."""
-    kwargs = chat_completion_caps_from_env()
-    if llm_provider_name_from_env() == "mistral":
+    kwargs = chat_completion_caps_from_env(config)
+    provider = config.resolved_provider() if config is not None else llm_provider_name_from_env()
+    effort = (config.reasoning_effort or "low") if config is not None else "low"
+    if config is not None and config.temperature is not None:
+        kwargs["temperature"] = config.temperature
+    if provider == "mistral":
         if mistral_accepts_reasoning_effort(model):
-            kwargs["reasoning_effort"] = "low"
+            kwargs["reasoning_effort"] = effort
         return kwargs
-    kwargs["extra_body"] = {"reasoning": {"effort": "low"}}
+    kwargs["extra_body"] = {"reasoning": {"effort": effort}}
     return kwargs
 
 
-def gym_system_message(text: str) -> dict[str, Any]:
-    if llm_provider_name_from_env() == "mistral":
+def gym_system_message(
+    text: str,
+    *,
+    config: HarnessConfig | None = None,
+) -> dict[str, Any]:
+    provider = config.resolved_provider() if config is not None else llm_provider_name_from_env()
+    if provider == "mistral":
         return {"role": "system", "content": text}
     return {"role": "system", "content": [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]}
 
 
-def gym_history_assistant_message(text: str) -> dict[str, Any]:
-    if llm_provider_name_from_env() == "mistral":
+def gym_history_assistant_message(
+    text: str,
+    *,
+    config: HarnessConfig | None = None,
+) -> dict[str, Any]:
+    provider = config.resolved_provider() if config is not None else llm_provider_name_from_env()
+    if provider == "mistral":
         return {"role": "assistant", "content": text}
     return {
         "role": "assistant",
@@ -415,7 +464,14 @@ def _explicit_budget_usd() -> float | None:
     return float(raw)
 
 
-def budget_usd_for_models(*models: str) -> float:
+_UNSET_BUDGET: Any = object()
+
+
+def budget_usd_for_models(
+    *models: str,
+    explicit_budget: Any = _UNSET_BUDGET,
+    provider: str | None = None,
+) -> float:
     """USD ceiling for a run. Unknown prices disable the ceiling instead of guessing.
 
     An explicit POKEMON_BUDGET_USD cannot be enforced for an unpriced model, so
@@ -424,7 +480,9 @@ def budget_usd_for_models(*models: str) -> float:
     names = tuple(model for model in models if model)
     if not names:
         names = ("",)
-    explicit = _explicit_budget_usd()
+    explicit: float | None = (
+        _explicit_budget_usd() if explicit_budget is _UNSET_BUDGET else explicit_budget
+    )
     unpriced = [model for model in names if published_cost_per_1m(model) is None]
     if unpriced:
         if explicit is not None:
@@ -435,8 +493,8 @@ def budget_usd_for_models(*models: str) -> float:
         return float("inf")
     if explicit is not None:
         return explicit
-    if llm_provider_name_from_env() == "mistral":
-        # Unattended gym cadence measured ~$0.80/hour; $100 covers several days.
+    resolved_provider = provider if provider is not None else llm_provider_name_from_env()
+    if resolved_provider == "mistral":
         return 100.0
     return 2.0
 
@@ -446,37 +504,41 @@ def budget_usd_for_model(model: str) -> float:
     return budget_usd_for_models(model)
 
 
-def gym_agent_llm_turn_budget() -> dict[str, Any]:
+def gym_agent_llm_turn_budget(config: HarnessConfig | None = None) -> dict[str, Any]:
     """Document what the bundled gym agent sends on a typical overworld turn."""
-    import os
-
+    provider = config.resolved_provider() if config is not None else llm_provider_name_from_env()
+    effort = (config.reasoning_effort or "low") if config is not None else "low"
     return {
-        "history_turns_cap": 10,
+        "history_turns_cap": config.history_turns if config is not None else 10,
         "images_per_turn": 1,
         "tools_in_request": True,
         "tool_choice": "auto",
         "max_tool_calls_per_turn": 6,
-        "max_tokens": max_completion_tokens_from_env(),
+        "max_tokens": max_completion_tokens_from_env(config),
         "reasoning": (
-            {"reasoning_effort": "low"}
-            if llm_provider_name_from_env() == "mistral"
-            else {"extra_body_reasoning_effort": "low"}
+            {"reasoning_effort": effort}
+            if provider == "mistral"
+            else {"extra_body_reasoning_effort": effort}
         ),
-        "model": resolve_agent_model(),
+        "model": resolve_agent_model(config=config),
     }
 
 
 class LLMClient:
     def __init__(
         self,
-        provider: LLMProvider,
+        provider: LLMProvider | None = None,
         *,
+        config: HarnessConfig | None = None,
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.perf_counter,
         cancel_fn: Callable[[], bool] | None = None,
     ) -> None:
-        self.provider = provider
+        self.config = config
+        self.provider: LLMProvider = (
+            provider if provider is not None else provider_from_env(config=config)
+        )
         self.retry_policy = retry_policy or RetryPolicy()
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
@@ -491,7 +553,11 @@ class LLMClient:
         model: str | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        selected_model = model or self.provider.default_model
+        selected_model = (
+            model
+            or (self.config.resolved_model() if self.config is not None else None)
+            or self.provider.default_model
+        )
         attempts = 0
         started_at = self._monotonic()
         self._wait_out_cooldown()

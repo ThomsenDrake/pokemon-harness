@@ -3,16 +3,17 @@ from __future__ import annotations
 
 import os
 import shutil
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Mapping
 
 from env.paths import PROJECT_ROOT
+from harness.config import HarnessConfig
 
 LIVE_PATH_ENV = (
     "POKEMON_SAV_PATH",
     "POKEMON_SAV_WRITEBACK_PATH",
     "POKEMON_AGENT_MEMORY_PATH",
+    "POKEMON_AGENT_MEMORY_DIR",
     "POKEMON_STREAM_STATUS_PATH",
     "POKEMON_FRAME_SINK",
 )
@@ -32,7 +33,7 @@ def _resolved(path: Path) -> Path:
         return path.expanduser()
 
 
-def live_paths_from_env(env: dict[str, str] | None = None) -> list[Path]:
+def live_paths_from_env(env: Mapping[str, str] | None = None) -> list[Path]:
     """Return the live save/memory files a trial must never write."""
     source = env if env is not None else os.environ
     paths: list[Path] = []
@@ -124,33 +125,34 @@ def snapshot_live_files(trial_dir: Path, live_paths: list[Path]) -> dict[str, Pa
     return copied
 
 
-@contextmanager
-def isolated_bench_env(
+def build_bench_config(
     *,
     memory_path: Path,
     sav_path: Path | None,
     sav_writeback: Path | None,
     model: str | None,
     turns: int,
-) -> Iterator[None]:
-    """Point durable memory and battery save at trial copies; hide stream hooks."""
-    saved = dict(os.environ)
-    try:
-        for key in list(os.environ):
-            if key in LIVE_PATH_ENV or key.startswith(STREAM_ENV_PREFIXES):
-                os.environ.pop(key, None)
-        os.environ["POKEMON_AGENT_MEMORY_PATH"] = str(memory_path)
-        os.environ["POKEMON_MAX_TURNS"] = str(turns)
-        os.environ.pop("POKEMON_STALL_TURNS", None)
-        os.environ["POKEMON_INGAME_SAVE_INTERVAL_SEC"] = "0"
-        os.environ.pop("POKEMON_STOP_AFTER_BADGE", None)
-        if sav_path is not None:
-            os.environ["POKEMON_SAV_PATH"] = str(sav_path)
-        if sav_writeback is not None:
-            os.environ["POKEMON_SAV_WRITEBACK_PATH"] = str(sav_writeback)
-        if model:
-            os.environ["POKEMON_AGENT_MODEL"] = model
-        yield
-    finally:
-        os.environ.clear()
-        os.environ.update(saved)
+    environ: Mapping[str, str] | None = None,
+) -> HarnessConfig:
+    source = os.environ if environ is None else environ
+    filtered = {
+        key: value
+        for key, value in source.items()
+        if key not in LIVE_PATH_ENV
+        and not key.startswith(STREAM_ENV_PREFIXES)
+        and key not in {"POKEMON_STALL_TURNS", "POKEMON_STOP_AFTER_BADGE"}
+    }
+    overrides: dict[str, Any] = {
+        "memory_path": str(memory_path),
+        "memory_dir": None,
+        "sav_path": str(sav_path) if sav_path is not None else None,
+        "sav_writeback_path": str(sav_writeback) if sav_writeback is not None else None,
+        "stream_status_path": None,
+        "max_turns": turns,
+        "stall_turns": None,
+        "ingame_save_interval_sec": 0.0,
+        "stop_after_badge": None,
+    }
+    if model:
+        overrides["model"] = model
+    return HarnessConfig.from_env(filtered, **overrides)

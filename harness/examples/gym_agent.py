@@ -46,6 +46,7 @@ from env.text_gen1 import (
     text_box_open,
 )
 from harness import PokemonAgent
+from harness.config import HarnessConfig, build_run_manifest, file_sha256
 from harness.durable_memory import (
     DEFAULT_MEMORY_INTERVAL_SEC,
     atomic_write_json,
@@ -57,7 +58,7 @@ from harness.durable_memory import (
     live_memory_path,
     load_memory_file,
     memory_mismatch_reason,
-    memory_path_from_env,
+    memory_path_for_config,
     merge_learned_warps,
     play_time_minutes,
     rom_stem,
@@ -85,7 +86,6 @@ from harness.llm import (
     gym_completion_kwargs,
     gym_history_assistant_message,
     gym_system_message,
-    max_completion_tokens_from_env,
     provider_from_env,
     resolve_agent_model,
     sanitize_chat_messages,
@@ -110,23 +110,12 @@ def _gym_budget_usd() -> float:
     return budget_usd_for_models(start, default_escalation_model(start))
 
 
-BUDGET_USD = _gym_budget_usd()
+def __getattr__(name: str) -> Any:
+    if name == "BUDGET_USD":
+        return _gym_budget_usd()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _stop_after_badge_enabled() -> bool:
-    raw = os.environ.get("POKEMON_STOP_AFTER_BADGE", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _steer_max_turns() -> int:
-    raw = os.environ.get("POKEMON_STEER_MAX_TURNS", "").strip()
-    if not raw:
-        return DEFAULT_STEER_MAX_TURNS
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_STEER_MAX_TURNS
-    return value if value > 0 else DEFAULT_STEER_MAX_TURNS
 # A Gen 1 step takes ~16 frames AFTER the input registers, and pressing a
 # direction you are not facing spends ~8 frames just turning. Read position
 # only after the step animation has fully committed.
@@ -816,13 +805,26 @@ def _replay_assistant_content(content: Any) -> Any:
     return content
 
 
+class _GymModelDescriptor:
+    def __get__(self, instance: GymAgent | None, owner: type[GymAgent]) -> str:
+        if instance is None:
+            return resolve_agent_model()
+        return instance._config.resolved_model()
+
+
 class GymAgent(PokemonAgent):
     name = "Gym Agent"
-    model = resolve_agent_model()
+    model: Any = _GymModelDescriptor()
 
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._llm = LLMClient(provider_from_env(), cancel_fn=self.should_stop)
+    def __init__(self, *, config: HarnessConfig | None = None, **kwargs: Any) -> None:
+        resolved_config = config if config is not None else HarnessConfig.from_env()
+        super().__init__(config=resolved_config, **kwargs)
+        self._config: HarnessConfig = resolved_config
+        self._llm = LLMClient(
+            provider_from_env(config=resolved_config),
+            config=resolved_config,
+            cancel_fn=self.should_stop,
+        )
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._notes: str = ""
@@ -893,20 +895,12 @@ class GymAgent(PokemonAgent):
         self._pending_warp_transition: dict[str, int] | None = None
         self._route_crossed = False
         self._run_cost = 0.0
-        # Optional hard turn cap for benchmarking (scripts/bench.py). 0/unset = no cap.
-        self._max_turns = int(os.environ.get("POKEMON_MAX_TURNS", "0")) or None
-        # Optional stall abort: stop the run if no NEW milestone is reached for this many
-        # turns (so a benchmark never waits out a hopelessly stuck agent). 0/unset = off.
-        self._stall_turns = int(os.environ.get("POKEMON_STALL_TURNS", "0")) or None
+        self._max_turns = resolved_config.max_turns
+        self._stall_turns = resolved_config.stall_turns
         self._last_ms_count = 0
         self._stall_base_turn = 0
-        # Set after Continue (or an already-started overworld) so later in-game
-        # menus that disable sprites cannot retrigger the boot sequence.
         self._continue_boot_done = False
-        # Monotonic clock for the in-process save interval. None until a
-        # matching Gen 1 battery-save session is live.
         self._ingame_save_clock: float | None = None
-        # Unix time of the last successful in-game save. Survives restarts.
         self._last_ingame_save_unix: float | None = None
         self._ingame_save_schedule_logged = False
         self._last_save_badges: tuple[str, ...] | None = None
@@ -914,18 +908,13 @@ class GymAgent(PokemonAgent):
         self._pending_event_save = False
         self._unsafe_save_logged = False
         self._ingame_save_failures = 0
-        # Softlock recovery: track how long the player has been frozen on one tile, to
-        # escape the known-hard Oak's-lab rival cutscene via the post-starter checkpoint.
         self._frozen_xy: tuple[Any, Any, Any] | None = None
         self._frozen_turns = 0
         self._meta = MetaHarness(
             emit=self.emit,
             save_checkpoint=self.save_state,
             load_checkpoint=self.load_state,
-            config=MetaConfig(
-                budget_usd=_gym_budget_usd(),
-                overworld_model=resolve_agent_model(),
-            ),
+            config=MetaConfig.from_harness_config(resolved_config),
         )
         # Save-keyed durable memory (notes/walls/world/milestones). Loaded from
         # disk at Play; applied only after WRAM identity matches the file.
@@ -1133,7 +1122,7 @@ class GymAgent(PokemonAgent):
         return rom or self._durable_memory_rom
 
     def _committed_memory_path(self, rom_filename: str | None = None):
-        return memory_path_from_env(rom_filename or self._durable_memory_rom)
+        return memory_path_for_config(self._config, rom_filename or self._durable_memory_rom)
 
     def _set_durable_anchor(self, status: dict[str, Any]) -> None:
         play_time = status.get("play_time")
@@ -1371,17 +1360,17 @@ class GymAgent(PokemonAgent):
         Continue can roll the cartridge back. Warp destinations are ROM facts,
         so `.live`-only keys are merged even when that file is ahead of WRAM.
         """
-        committed_raw = committed.get("warps") if isinstance(committed.get("warps"), dict) else {}
+        raw_committed_warps = committed.get("warps")
+        committed_raw: dict[str, Any] = (
+            raw_committed_warps if isinstance(raw_committed_warps, dict) else {}
+        )
         committed_kept = len(self._warps)
         dropped = max(0, len(committed_raw) - committed_kept)
 
         live_path = live_memory_path(self._committed_memory_path(rom))
         live = load_memory_file(live_path)
-        live_raw = (
-            live.get("warps")
-            if isinstance(live, dict) and isinstance(live.get("warps"), dict)
-            else {}
-        )
+        raw_live_warps = live.get("warps") if isinstance(live, dict) else None
+        live_raw: dict[str, Any] = raw_live_warps if isinstance(raw_live_warps, dict) else {}
         live_parsed = self._parse_warps(live_raw)
         dropped += max(0, len(live_raw) - len(live_parsed))
 
@@ -1711,9 +1700,12 @@ class GymAgent(PokemonAgent):
         if not control:
             control = classify_control(pokemon, status)
         text = status.get("screen_text")
-        battle = status.get("battle") if isinstance(status.get("battle"), dict) else {}
-        mine = battle.get("my") if isinstance(battle.get("my"), dict) else {}
-        moves = mine.get("moves") if isinstance(mine.get("moves"), list) else []
+        raw_battle = status.get("battle")
+        battle: dict[str, Any] = raw_battle if isinstance(raw_battle, dict) else {}
+        raw_mine = battle.get("my")
+        mine: dict[str, Any] = raw_mine if isinstance(raw_mine, dict) else {}
+        raw_moves = mine.get("moves")
+        moves: list[Any] = raw_moves if isinstance(raw_moves, list) else []
         move_pp = tuple(
             (entry.get("slot"), entry.get("pp"))
             for entry in moves
@@ -2108,7 +2100,10 @@ class GymAgent(PokemonAgent):
         target_id = before.get("in_front_id")
         if not isinstance(target_id, str) or not target_id.strip():
             target_id = _target_identity(target)
-        bag = before.get("bag") if isinstance(before.get("bag"), dict) else {}
+        raw_before_bag = before.get("bag")
+        bag: dict[str, Any] = raw_before_bag if isinstance(raw_before_bag, dict) else {}
+        raw_after_bag = after.get("bag")
+        after_bag: dict[str, Any] = raw_after_bag if isinstance(raw_after_bag, dict) else bag
         self._open_interaction = {
             "target": target,
             "target_id": target_id,
@@ -2123,7 +2118,7 @@ class GymAgent(PokemonAgent):
                 before.get("objective_key") if isinstance(before.get("objective_key"), str) else ""
             ),
             "start_bits": before.get("objective_bits") if isinstance(before.get("objective_bits"), int) else 0,
-            "bag": dict(after.get("bag") if isinstance(after.get("bag"), dict) else bag),
+            "bag": dict(after_bag),
             "events": after.get("event_bits") if isinstance(after.get("event_bits"), str) else "",
             "objective": (
                 after.get("objective_key") if isinstance(after.get("objective_key"), str) else ""
@@ -2177,10 +2172,10 @@ class GymAgent(PokemonAgent):
         return lines
 
     def _identity_at_tile(self, status: dict[str, Any], tx: int, ty: int) -> str:
-        objects = status.get("objects") if isinstance(status.get("objects"), list) else []
-        bg_objects = (
-            status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
-        )
+        raw_objects = status.get("objects")
+        objects: list[Any] = raw_objects if isinstance(raw_objects, list) else []
+        raw_bg_objects = status.get("bg_objects")
+        bg_objects: list[Any] = raw_bg_objects if isinstance(raw_bg_objects, list) else []
         for obj in objects:
             if obj.get("x") == tx and obj.get("y") == ty:
                 slot = obj.get("slot")
@@ -3737,22 +3732,22 @@ class GymAgent(PokemonAgent):
             pokemon = state.get("pokemon") or {}
             map_id, x, y = status.get("map_id"), pokemon.get("x"), pokemon.get("y")
             snap = (map_id, x, y)
-            idle = (
+            if (
                 isinstance(map_id, int)
                 and map_id != src_map
                 and isinstance(x, int)
                 and isinstance(y, int)
                 and not status.get("battle")
                 and not self._warp_in_progress()
-            )
-            if idle and snap == last:
-                stable += 1
-                if stable >= needed:
-                    name = status.get("map_name") or f"map {map_id}"
-                    return map_id, x, y, str(name)
-            elif idle:
-                last = snap
-                stable = 1
+            ):
+                if snap == last:
+                    stable += 1
+                    if stable >= needed:
+                        name = status.get("map_name") or f"map {map_id}"
+                        return map_id, x, y, str(name)
+                else:
+                    last = snap
+                    stable = 1
             else:
                 last = None
                 stable = 0
@@ -4178,7 +4173,7 @@ class GymAgent(PokemonAgent):
             (start_x, start_y), walls, avoid=warp_tiles, hops=hops, bounds=bounds,
             extra_points=((tx, ty),),
         )
-        candidates: list[tuple[int, int, int, int, int]] = []
+        candidates: list[tuple[int, int, int, int]] = []
         pc_target = self._bg_pc_tile(status, tx, ty)
         for dx, dy in _DELTA.values():
             nx, ny = tx + dx, ty + dy
@@ -4839,7 +4834,10 @@ class GymAgent(PokemonAgent):
             slot = entry.get("slot")
             live = by_slot.get(slot) if isinstance(slot, int) else None
             if live is None:
-                live = by_tile.get((entry.get("x"), entry.get("y")))
+                entry_x = entry.get("x")
+                entry_y = entry.get("y")
+                if isinstance(entry_x, int) and isinstance(entry_y, int):
+                    live = by_tile.get((entry_x, entry_y))
             if live is None:
                 changed = True
                 continue
@@ -6096,7 +6094,7 @@ class GymAgent(PokemonAgent):
 
     def _objective_key_order(self) -> tuple[str, ...]:
         milestones = getattr(self._meta, "milestones", None)
-        if milestones is FRLG_MILESTONES:
+        if milestones is FRLG_MILESTONES and milestones is not None:
             return tuple(str(item.key) for item in milestones)
         return _OBJECTIVE_KEY_ORDER
 
@@ -6378,7 +6376,7 @@ class GymAgent(PokemonAgent):
         if hint_key and key and hint_key != key:
             self._expire_steer("objective")
             return
-        if self._steer_age(hint) >= _steer_max_turns():
+        if self._steer_age(hint) >= self._config.steer_max_turns:
             self._expire_steer("turns")
 
     def _format_steer_observation(self, steer: list[str] | None) -> str:
@@ -6530,38 +6528,86 @@ class GymAgent(PokemonAgent):
 
     # ── main loop ──────────────────────────────────────────────────────
 
+    def _active_system_prompt(self) -> str:
+        with self._lock:
+            first = self._history[0] if self._history else None
+        if isinstance(first, dict) and first.get("role") == "system":
+            content = first.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                parts = [
+                    str(block.get("text") or "")
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                ]
+                joined = "".join(parts)
+                if joined:
+                    return joined
+        return SYSTEM_PROMPT
+
+    def _active_model(self) -> str:
+        model_fn = getattr(self._meta, "model", None)
+        if callable(model_fn):
+            active = model_fn()
+            if isinstance(active, str) and active:
+                return active
+        return self._config.resolved_model()
+
+    def _emit_run_manifest(self, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        rom_info = (state.get("rom") if isinstance(state, dict) else None) or {}
+        rom_path = rom_info.get("path") if isinstance(rom_info, dict) else None
+        rom_filename = rom_info.get("filename") if isinstance(rom_info, dict) else None
+        start_state_path = getattr(self._client, "start_state_path", None)
+        memory_seed_sha256 = (
+            file_sha256(
+                self._committed_memory_path(
+                    rom_filename if isinstance(rom_filename, str) else None
+                )
+            )
+            if self._config.durable_memory
+            else None
+        )
+        manifest = build_run_manifest(
+            self._config,
+            system_prompt=self._active_system_prompt(),
+            tool_schemas=TOOLS,
+            resolved_model=self._active_model(),
+            rom_sha256=file_sha256(rom_path) if isinstance(rom_path, str) else None,
+            start_state_sha256=file_sha256(start_state_path),
+            memory_seed_sha256=memory_seed_sha256,
+        )
+        self._emit_safe("run_manifest", manifest)
+        return manifest
+
     def run(self) -> None:
         with self._lock:
             if not self._history:
-                self._history = [_cached(SYSTEM_PROMPT)]
+                self._history = [gym_system_message(SYSTEM_PROMPT, config=self._config)]
         self._run_cost = 0.0
         self._continue_boot_done = False
         self._prepare_durable_memory()
 
-        # Pick the milestone journey for the loaded game: Fire Red (.gba) uses FRLG map ids.
+        initial_state: dict[str, Any] | None = None
         try:
-            rom = (self.state().get("rom") or {}).get("filename", "") or ""
+            initial_state = self.state()
+            rom = (initial_state.get("rom") or {}).get("filename", "") or ""
             if rom.lower().endswith(".gba"):
                 self._meta.milestones = FRLG_MILESTONES
                 self.emit("lifecycle", {"status": "frlg_milestones", "rom": rom})
         except Exception:
             pass
 
+        self._emit_run_manifest(initial_state)
+
         try:
             self._run_loop()
         finally:
-            # Live notes may be ahead of the cartridge save; keep the committed
-            # snapshot keyed to the last Continue/save play time.
             self._persist_durable_memory(force=True)
             self._checkpoint_sidecar_applied = False
 
     def _run_loop(self) -> None:
         while not self.should_stop():
-            # Headless benchmark stop conditions (scripts/bench.py): a turn cap and
-            # "journey complete". The budget stop is handled inside the turn below.
-            # Use _turn_counter (true count, never reset) — NOT meta.state.turns, which
-            # rollback restores backwards (meta.serialize carries `turns`), so a model
-            # that keeps rolling back would otherwise never hit either cap.
             if self._max_turns and self._turn_counter >= self._max_turns:
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "max_turns_reached", "turns": self._turn_counter})
@@ -6570,12 +6616,11 @@ class GymAgent(PokemonAgent):
             self._maybe_commit_boot_snapshot()
             status_now = self._status()
             self._meta.note_status(status_now)
-            # Default is keep playing after a badge (and even after Champion).
-            # Benchmarks opt in with POKEMON_STOP_AFTER_BADGE=1.
-            if _stop_after_badge_enabled() and (
-                status_now.get("badges") or status_now.get("champion")
+            stop_badge = self._config.stop_after_badge
+            badges_now = status_now.get("badges") or []
+            if stop_badge is not None and (
+                len(badges_now) >= stop_badge or status_now.get("champion")
             ):
-                # Flush leftover reward dialogue and write the badge before exit.
                 self._flush_ingame_save_before_exit()
                 self.emit("lifecycle", {"status": "all_milestones_complete"})
                 return
@@ -6632,7 +6677,7 @@ class GymAgent(PokemonAgent):
                 self._persist_durable_memory()
 
     def _battery_save_configured(self) -> bool:
-        return bool(os.environ.get("POKEMON_SAV_PATH", "").strip())
+        return bool((self._config.sav_path or "").strip())
 
     def _battery_save_for_run(self, state: dict[str, Any] | None = None) -> bool:
         """True when POKEMON_SAV_PATH is set and its stem matches the loaded ROM.
@@ -6641,7 +6686,7 @@ class GymAgent(PokemonAgent):
         so Continue must not run and the model must still be allowed to start
         a new game.
         """
-        raw = os.environ.get("POKEMON_SAV_PATH", "").strip()
+        raw = (self._config.sav_path or "").strip()
         if not raw:
             return False
         state = state if state is not None else self.state()
@@ -6783,18 +6828,11 @@ class GymAgent(PokemonAgent):
         return rounds
 
     def _ingame_save_interval_sec(self) -> float:
-        raw = os.environ.get("POKEMON_INGAME_SAVE_INTERVAL_SEC", "").strip()
-        if not raw:
-            return DEFAULT_INGAME_SAVE_INTERVAL_SEC
-        try:
-            value = float(raw)
-        except ValueError:
-            return DEFAULT_INGAME_SAVE_INTERVAL_SEC
-        return value if value > 0 else 0.0
+        return self._config.ingame_save_interval_sec
 
     def _battery_sav_mtime(self) -> float | None:
         """Source `.sav` mtime. `.live` writeback mtime is not an in-game save."""
-        raw = os.environ.get("POKEMON_SAV_PATH", "").strip()
+        raw = (self._config.sav_path or "").strip()
         if not raw:
             return None
         try:
@@ -7381,8 +7419,10 @@ class GymAgent(PokemonAgent):
         if not last:
             return "repeated overworld actions", None, None
         name = str(last.get("name") or "")
-        args = last.get("args") if isinstance(last.get("args"), dict) else {}
-        result = last.get("result") if isinstance(last.get("result"), dict) else {}
+        raw_args = last.get("args")
+        args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+        raw_result = last.get("result")
+        result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
         summary = self._history_action_summary(
             [{"tool": name, "args": args, "result": result}]
         )
@@ -7889,7 +7929,7 @@ class GymAgent(PokemonAgent):
         last_response = None
         llm_failed = False
         truncation_retried = False
-        completion_cap = max_completion_tokens_from_env()
+        completion_cap = self._config.resolved_max_tokens()
         for _ in range(MAX_TOOL_CALLS_PER_TURN):
             if self.should_stop():
                 break
@@ -7899,7 +7939,7 @@ class GymAgent(PokemonAgent):
                     model=model,
                     tools=TOOLS,
                     tool_choice="auto",
-                    **gym_completion_kwargs(model),
+                    **gym_completion_kwargs(model, config=self._config),
                 )
             except LLMCancelledError:
                 llm_failed = True
@@ -8035,10 +8075,11 @@ class GymAgent(PokemonAgent):
                     if isinstance(b, dict)
                 ]
             self._history.append({"role": "user", "content": self._observation_brief(after_status)})
-            self._history.append(gym_history_assistant_message(summary))
-            max_msgs = 1 + MAX_HISTORY_TURNS * 2
+            self._history.append(gym_history_assistant_message(summary, config=self._config))
+            history_turns = self._config.history_turns
+            max_msgs = 1 + history_turns * 2
             if len(self._history) > max_msgs:
-                self._history = [self._history[0]] + self._history[-(MAX_HISTORY_TURNS * 2):]
+                self._history = [self._history[0]] + self._history[-(history_turns * 2):]
             self._history = sanitize_chat_messages(self._history)
 
         return not llm_failed
@@ -8054,7 +8095,7 @@ class GymAgent(PokemonAgent):
 
         from env.frame_sink import write_stream_status
 
-        path_raw = os.environ.get("POKEMON_STREAM_STATUS_PATH", "").strip()
+        path_raw = (self._config.stream_status_path or "").strip()
         if not path_raw:
             return
         party = status.get("party") or []

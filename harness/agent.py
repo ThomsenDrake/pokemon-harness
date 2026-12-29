@@ -15,6 +15,7 @@ from queue import Empty, Queue
 from typing import Any, Callable, Generator
 
 from harness.client import PokemonEnvClient, _DPAD, _current_turn_id
+from harness.config import HarnessConfig
 
 logger = logging.getLogger("pokemon_harness.agent")
 
@@ -36,7 +37,9 @@ class PokemonAgent:
         run_id: str | None = None,
         load_state: str | None = "bedroom",
         client_factory: Callable[[str], PokemonEnvClient] | None = None,
+        config: HarnessConfig | None = None,
     ) -> None:
+        self._config: HarnessConfig | None = config
         self._base_url = base_url
         self._run_id_prefix = run_id or "agent"
         self._run_id = self._new_run_id()
@@ -271,9 +274,11 @@ class PokemonAgent:
         register_payload: dict[str, Any] = {"name": self.name}
         if self.model is not None:
             register_payload["model"] = self.model
-        # Set by the backend's AgentProcessManager when it spawns this process,
-        # so the UI can match this registration back to its agents.yaml entry.
-        agent_key = os.environ.get("POKEMON_AGENT_KEY")
+        agent_key = (
+            self._config.agent_key
+            if self._config is not None
+            else os.environ.get("POKEMON_AGENT_KEY")
+        )
         if agent_key:
             register_payload["metadata"] = {"agent_key": agent_key}
         resp = self._client._post("/api/harness/register", register_payload)
@@ -516,7 +521,11 @@ class PokemonAgent:
             )
             self._turn_counter = 0
             self._emit_safe("lifecycle", {"status": "run_started", "run_id": self._run_id})
-            sav_path = os.environ.get("POKEMON_SAV_PATH", "").strip()
+            sav_path = (
+                (self._config.sav_path or "")
+                if self._config is not None
+                else os.environ.get("POKEMON_SAV_PATH", "").strip()
+            )
             if self._load_state and sav_path:
                 # A savestate restore replaces cartridge RAM, which would wipe the
                 # battery save PyBoy just loaded from POKEMON_SAV_PATH.

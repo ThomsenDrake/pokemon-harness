@@ -11,13 +11,13 @@ import os
 import random
 import shutil
 import sys
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Mapping
 
 from env.emulator import PyBoyEmulator
 from env.paths import PROJECT_ROOT, resolve_sym_path
 from env.symbols import parse_sym_file
+from harness.config import HarnessConfig
 from harness.eval.local_env import LocalEnvClient
 from env.text_gen1 import classify_control
 from harness.eval.metrics import (
@@ -29,7 +29,6 @@ from harness.eval.metrics import (
 )
 from harness.durable_memory import load_memory_file, memory_mismatch_reason
 from harness.examples.gym_agent import GymAgent
-from harness.llm import resolve_agent_model
 
 DEFAULT_TURNS = 150
 HARD_MAX_TURNS = 500
@@ -37,6 +36,7 @@ LIVE_PATH_ENV = (
     "POKEMON_SAV_PATH",
     "POKEMON_SAV_WRITEBACK_PATH",
     "POKEMON_AGENT_MEMORY_PATH",
+    "POKEMON_AGENT_MEMORY_DIR",
     "POKEMON_STREAM_STATUS_PATH",
     "POKEMON_FRAME_SINK",
 )
@@ -286,30 +286,31 @@ def compare_metrics(left_path: Path, right_path: Path) -> str:
     return format_compare_table(left, right)
 
 
-@contextmanager
-def isolated_eval_env(*, memory_path: Path, model: str | None, turns: int) -> Iterator[None]:
-    """Point durable memory at the eval copy and hide live save/stream paths."""
-    saved = {key: os.environ.get(key) for key in (
-        *LIVE_PATH_ENV,
-        "POKEMON_AGENT_MODEL",
-        "POKEMON_MAX_TURNS",
-        "POKEMON_STALL_TURNS",
-    )}
-    try:
-        for key in LIVE_PATH_ENV:
-            os.environ.pop(key, None)
-        os.environ["POKEMON_AGENT_MEMORY_PATH"] = str(memory_path)
-        os.environ["POKEMON_MAX_TURNS"] = str(turns)
-        os.environ.pop("POKEMON_STALL_TURNS", None)
-        if model:
-            os.environ["POKEMON_AGENT_MODEL"] = model
-        yield
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+def build_eval_config(
+    *,
+    memory_path: Path,
+    model: str | None,
+    turns: int,
+    environ: Mapping[str, str] | None = None,
+) -> HarnessConfig:
+    source = os.environ if environ is None else environ
+    filtered = {
+        key: value
+        for key, value in source.items()
+        if key not in LIVE_PATH_ENV and key != "POKEMON_STALL_TURNS"
+    }
+    overrides: dict[str, Any] = {
+        "memory_path": str(memory_path),
+        "memory_dir": None,
+        "sav_path": None,
+        "sav_writeback_path": None,
+        "stream_status_path": None,
+        "max_turns": turns,
+        "stall_turns": None,
+    }
+    if model:
+        overrides["model"] = model
+    return HarnessConfig.from_env(filtered, **overrides)
 
 
 def _refuse_live_out_dir(out_dir: Path) -> None:
@@ -452,7 +453,6 @@ def run_replay(
 
     resolved_sym = resolve_eval_sym(rom_path, sym_path)
     symbols = parse_sym_file(resolved_sym)
-    chosen_model = resolve_agent_model(model)
 
     out_dir = out_dir.resolve()
     _refuse_live_out_dir(out_dir)
@@ -466,94 +466,101 @@ def run_replay(
     if memory_path is not None:
         shutil.copyfile(memory_path, eval_memory)
 
+    eval_config = build_eval_config(memory_path=eval_memory, model=model, turns=turns)
+    chosen_model = eval_config.resolved_model()
+
     if seed is not None:
         random.seed(seed)
 
     emulator = None
     client: LocalEnvClient | None = None
     try:
-        with isolated_eval_env(memory_path=eval_memory, model=model, turns=turns):
-            factory = emulator_factory or (lambda rom, sym: PyBoyEmulator(rom, sym))
-            emulator = factory(rom_path, resolved_sym)
-            if seed is not None:
-                pyboy = getattr(emulator, "pyboy", None)
-                setter = getattr(pyboy, "set_seed", None) if pyboy is not None else None
-                if callable(setter):
-                    setter(seed)
-            client = LocalEnvClient(
-                emulator=emulator,
-                rom_path=rom_path,
-                symbols=symbols,
-                out_dir=staging,
-                sym_path=resolved_sym,
-            )
-            client.load_state_file(state_path)
+        factory = emulator_factory or (
+            lambda rom, sym: PyBoyEmulator(rom, sym, use_env_sav=False)
+        )
+        emulator = factory(rom_path, resolved_sym)
+        if seed is not None:
+            pyboy = getattr(emulator, "pyboy", None)
+            setter = getattr(pyboy, "set_seed", None) if pyboy is not None else None
+            if callable(setter):
+                setter(seed)
+        client = LocalEnvClient(
+            emulator=emulator,
+            rom_path=rom_path,
+            symbols=symbols,
+            out_dir=staging,
+            sym_path=resolved_sym,
+        )
+        client.load_state_file(state_path)
 
-            def client_factory(_base_url: str) -> LocalEnvClient:
-                assert client is not None
-                return client
+        def client_factory(_base_url: str) -> LocalEnvClient:
+            assert client is not None
+            return client
 
-            try:
-                agent = EvalGymAgent(base_url="local://eval", load_state=None, client_factory=client_factory)
-            except KeyError as exc:
-                raise SystemExit(f"missing API key env var: {exc}") from None
-            agent._until_map = until_map
-            agent._until_objective = until_objective
-            agent.force_memory_seed = memory_path is not None
-            if llm is not None:
-                agent._llm = llm
-            # Restore before the turn-zero target check so --until-objective
-            # sees the seeded world, and reject a bad seed before any model call.
-            agent._prepare_durable_memory()
-            agent._maybe_restore_durable_memory()
-            require_eval_memory_seed(
-                agent,
-                memory_path=memory_path,
-                eval_memory=eval_memory,
-                allow_deferred=True,
+        try:
+            agent = EvalGymAgent(
+                base_url="local://eval",
+                load_state=None,
+                client_factory=client_factory,
+                config=eval_config,
             )
-            start = agent._eval_snapshot()
-            if agent._eval_target_reached(start):
-                metrics = compute_metrics(
-                    [],
-                    until_map=until_map,
-                    until_objective=until_objective,
-                )
-                metrics["target_reached"] = True
-                metrics["target_reached_turn"] = 0
-                if metrics.get("target"):
-                    metrics["target"]["reached"] = True
-                    metrics["target"]["turn"] = 0
-            else:
-                agent.run()
-                metrics = compute_metrics(
-                    agent.eval_turns,
-                    until_map=until_map,
-                    until_objective=until_objective,
-                    prompt_tokens=agent.eval_prompt_tokens,
-                    completion_tokens=agent.eval_completion_tokens,
-                )
-            require_eval_memory_seed(
-                agent,
-                memory_path=memory_path,
-                eval_memory=eval_memory,
-                allow_deferred=False,
+        except KeyError as exc:
+            raise SystemExit(f"missing API key env var: {exc}") from None
+        agent._until_map = until_map
+        agent._until_objective = until_objective
+        agent.force_memory_seed = memory_path is not None
+        if llm is not None:
+            agent._llm = llm
+        agent._prepare_durable_memory()
+        agent._maybe_restore_durable_memory()
+        require_eval_memory_seed(
+            agent,
+            memory_path=memory_path,
+            eval_memory=eval_memory,
+            allow_deferred=True,
+        )
+        start = agent._eval_snapshot()
+        if agent._eval_target_reached(start):
+            metrics = compute_metrics(
+                [],
+                until_map=until_map,
+                until_objective=until_objective,
             )
-            notes_active = int(agent.eval_notes_active_start or 0)
-            notes_archived = int(agent.eval_notes_archived_start or 0)
-            metrics["notes_active"] = notes_active
-            metrics["notes_archived"] = notes_archived
-            metrics["model"] = chosen_model
-            metrics["turns_requested"] = turns
-            (staging / "metrics.json").write_text(
-                json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            metrics["target_reached"] = True
+            metrics["target_reached_turn"] = 0
+            if metrics.get("target"):
+                metrics["target"]["reached"] = True
+                metrics["target"]["turn"] = 0
+        else:
+            agent.run()
+            metrics = compute_metrics(
+                agent.eval_turns,
+                until_map=until_map,
+                until_objective=until_objective,
+                prompt_tokens=agent.eval_prompt_tokens,
+                completion_tokens=agent.eval_completion_tokens,
             )
-            (staging / "turns.json").write_text(
-                json.dumps(agent.eval_turns, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            _publish_staging(staging, out_dir)
-            return metrics
+        require_eval_memory_seed(
+            agent,
+            memory_path=memory_path,
+            eval_memory=eval_memory,
+            allow_deferred=False,
+        )
+        notes_active = int(agent.eval_notes_active_start or 0)
+        notes_archived = int(agent.eval_notes_archived_start or 0)
+        metrics["notes_active"] = notes_active
+        metrics["notes_archived"] = notes_archived
+        metrics["model"] = chosen_model
+        metrics["turns_requested"] = turns
+        (staging / "metrics.json").write_text(
+            json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        (staging / "turns.json").write_text(
+            json.dumps(agent.eval_turns, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        _publish_staging(staging, out_dir)
+        return metrics
     finally:
         if emulator is not None:
             try:
