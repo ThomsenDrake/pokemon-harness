@@ -88,7 +88,6 @@ from harness.durable_memory import (
     DEFAULT_MEMORY_INTERVAL_SEC,
     atomic_write_json,
     durable_payload,
-    geography_mismatch_reason,
     history_from_payload,
     identity_from_status,
     identity_ready,
@@ -96,9 +95,28 @@ from harness.durable_memory import (
     load_memory_file,
     memory_mismatch_reason,
     memory_path_for_config,
-    merge_learned_warps,
     play_time_minutes,
     rom_stem,
+)
+from harness.memory.world import (
+    DELTA as _DELTA,
+    MAX_FAILED_GOTO_LINES,
+    MAX_FAILED_GOTOS,
+    MAX_WALLS_PER_MAP,
+    WorldMemory,
+    destination_from_hops,
+    encode_failed_gotos,
+    encode_object_blockers,
+    encode_tiles,
+    failed_goto_age,
+    parse_failed_gotos,
+    parse_object_blockers,
+    parse_pending_goto,
+    parse_tile_coord,
+    parse_tiles,
+    parse_warps,
+    purge_boxed_tiles,
+    step_destination,
 )
 from harness.examples.gym_agent_observation import (
     _format_bag_line,
@@ -195,10 +213,7 @@ MAX_NOTES_CHARS = 1200
 DEFAULT_STEER_MAX_TURNS = 20
 MAX_RECENT_ACTIONS = 20
 HUMAN_NOTE_PREFIX = "[HUMAN]"
-MAX_WALLS_PER_MAP = 200
 MAX_UNEXPLORED_EDGES = 8
-MAX_FAILED_GOTOS = 32
-MAX_FAILED_GOTO_LINES = 6
 MAX_RECENT_EVENTS = 8
 MAX_RECENT_EVENT_CHARS = 160
 RECENT_EVENT_RECENT_COUNT = 3
@@ -438,7 +453,6 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-_DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
 _CONNECTION_OUT = {"north": "UP", "south": "DOWN", "west": "LEFT", "east": "RIGHT"}
 
 
@@ -773,27 +787,7 @@ class GymAgent(PokemonAgent):
         self._memory_turn: int = 0
         self._recent_actions: list[str] = []
         self._breaker_evidence: str = ""
-        # walls[map_id] = set of "x,y,DIR" strings that failed to move.
-        self._walls: dict[int, set[str]] = {}
-        # object_blockers[map_id] = tiles occupied by a live sprite when a step
-        # failed. Revalidated against current sprite RAM; not terrain walls.
-        self._object_blockers: dict[int, list[dict[str, Any]]] = {}
-        # Structured, checkpointed world map: every map_id the agent has actually
-        # set foot on, with its name, when it was first seen, a visit count, and
-        # the outdoor connections observed from it. Inspectable (emitted as
-        # `world_update` on discovery) and rides along in checkpoints.
-        self._world: dict[int, dict[str, Any]] = {}
-        # Warp tiles the player actually used: "src_map,src_x,src_y" -> dest.
-        # Reverse links are not inferred; only observed transitions are stored.
-        self._warps: dict[str, dict[str, Any]] = {}
-        # Tiles the player has stood on, per map. Unique coords only, so the
-        # record saturates at the walkable tiles actually visited.
-        self._tiles: dict[int, set[tuple[int, int]]] = {}
-        # goto no_path results: map, pocket seed, target, count, last turn.
-        self._failed_gotos: list[dict[str, int]] = []
-        # Last goto that stopped short of its tile because of a battle or
-        # another observed interrupt. Factual only; never auto-resumed.
-        self._pending_goto: dict[str, Any] | None = None
+        self._world_memory = WorldMemory(on_dirty=self._mark_durable_dirty)
         # Scoped same-spot stall observation. Factual; expires from live state.
         self._circuit_breaker_note: dict[str, Any] | None = None
         self._last_tool: dict[str, Any] | None = None
@@ -895,6 +889,65 @@ class GymAgent(PokemonAgent):
         # Resume/load_state sidecars already restored checkpoint memory.
         self._checkpoint_sidecar_applied = False
 
+    def _mark_durable_dirty(self) -> None:
+        self._durable_memory_dirty = True
+
+    @property
+    def _walls(self) -> dict[int, set[str]]:
+        return self._world_memory.walls
+
+    @_walls.setter
+    def _walls(self, value: dict[int, set[str]]) -> None:
+        self._world_memory.walls = value
+
+    @property
+    def _object_blockers(self) -> dict[int, list[dict[str, Any]]]:
+        return self._world_memory.object_blockers
+
+    @_object_blockers.setter
+    def _object_blockers(self, value: dict[int, list[dict[str, Any]]]) -> None:
+        self._world_memory.object_blockers = value
+
+    @property
+    def _world(self) -> dict[int, dict[str, Any]]:
+        return self._world_memory.world
+
+    @_world.setter
+    def _world(self, value: dict[int, dict[str, Any]]) -> None:
+        self._world_memory.world = value
+
+    @property
+    def _warps(self) -> dict[str, dict[str, Any]]:
+        return self._world_memory.warps
+
+    @_warps.setter
+    def _warps(self, value: dict[str, dict[str, Any]]) -> None:
+        self._world_memory.warps = value
+
+    @property
+    def _tiles(self) -> dict[int, set[tuple[int, int]]]:
+        return self._world_memory.tiles
+
+    @_tiles.setter
+    def _tiles(self, value: dict[int, set[tuple[int, int]]]) -> None:
+        self._world_memory.tiles = value
+
+    @property
+    def _failed_gotos(self) -> list[dict[str, int]]:
+        return self._world_memory.failed_gotos
+
+    @_failed_gotos.setter
+    def _failed_gotos(self, value: list[dict[str, int]]) -> None:
+        self._world_memory.failed_gotos = value
+
+    @property
+    def _pending_goto(self) -> dict[str, Any] | None:
+        return self._world_memory.pending_goto
+
+    @_pending_goto.setter
+    def _pending_goto(self, value: dict[str, Any] | None) -> None:
+        self._world_memory.pending_goto = value
+
     # ── checkpoint round-trip (includes meta progress + notes + walls) ──
 
     def serialize_history(self) -> dict[str, Any]:
@@ -909,13 +962,7 @@ class GymAgent(PokemonAgent):
                 "steer_hint": dict(self._steer_hint) if self._steer_hint else None,
                 "memory_turn": int(self._memory_turn or 0),
                 "breaker_evidence": self._breaker_evidence,
-                "walls": {str(k): sorted(v) for k, v in self._walls.items()},
-                "object_blockers": self._encode_object_blockers(self._object_blockers),
-                "world": {str(k): v for k, v in self._world.items()},
-                "warps": {k: dict(v) for k, v in sorted(self._warps.items())},
-                "tiles": self._encode_tiles(self._tiles),
-                "failed_gotos": self._encode_failed_gotos(self._failed_gotos),
-                "pending_goto": dict(self._pending_goto) if self._pending_goto else None,
+                **self._world_memory.serialize(),
                 "circuit_breaker": (
                     dict(self._circuit_breaker_note) if self._circuit_breaker_note else None
                 ),
@@ -976,30 +1023,7 @@ class GymAgent(PokemonAgent):
             evidence = data.get("breaker_evidence")
             self._breaker_evidence = evidence if isinstance(evidence, str) else ""
             self._recent_actions = []
-            walls = data.get("walls")
-            if isinstance(walls, dict):
-                self._walls = {
-                    int(k): set(v) for k, v in walls.items() if isinstance(v, list)
-                }
-                # Drop tiles claiming to be boxed in on all four sides — those
-                # came from moves attempted while the game ignored input.
-                for wall_set in self._walls.values():
-                    for entry in list(wall_set):
-                        try:
-                            x, y, _ = entry.split(",")
-                            self._purge_boxed_tiles(wall_set, int(x), int(y))
-                        except ValueError:
-                            continue
-            self._object_blockers = self._parse_object_blockers(data.get("object_blockers"))
-            world = data.get("world")
-            if isinstance(world, dict):
-                self._world = {
-                    int(k): v for k, v in world.items() if isinstance(v, dict)
-                }
-            self._warps = self._parse_warps(data.get("warps"))
-            self._tiles = self._parse_tiles(data.get("tiles"))
-            self._failed_gotos = self._parse_failed_gotos(data.get("failed_gotos"))
-            self._pending_goto = self._parse_pending_goto(data.get("pending_goto"))
+            self._world_memory.restore(data)
             self._map_transitions = self._parse_map_transitions(
                 data.get("map_transitions")
             )
@@ -1162,13 +1186,7 @@ class GymAgent(PokemonAgent):
             self._memory_turn = 0
             self._recent_actions = []
             self._breaker_evidence = ""
-            self._walls = {}
-            self._object_blockers = {}
-            self._world = {}
-            self._warps = {}
-            self._tiles = {}
-            self._failed_gotos = []
-            self._pending_goto = None
+            self._world_memory.clear()
             self._circuit_breaker_note = None
             self._last_tool = None
             self._last_input_line = None
@@ -1304,49 +1322,11 @@ class GymAgent(PokemonAgent):
         identity: dict[str, Any],
         rom: str | None,
     ) -> None:
-        """Keep warps learned after the last in-game save.
-
-        Notes and other progress-tied fields stay on the committed snapshot so
-        Continue can roll the cartridge back. Warp destinations are ROM facts,
-        so `.live`-only keys are merged even when that file is ahead of WRAM.
-        """
-        raw_committed_warps = committed.get("warps")
-        committed_raw: dict[str, Any] = (
-            raw_committed_warps if isinstance(raw_committed_warps, dict) else {}
+        payload = self._world_memory.merge_live_warps(
+            committed,
+            identity,
+            self._committed_memory_path(rom),
         )
-        committed_kept = len(self._warps)
-        dropped = max(0, len(committed_raw) - committed_kept)
-
-        live_path = live_memory_path(self._committed_memory_path(rom))
-        live = load_memory_file(live_path)
-        raw_live_warps = live.get("warps") if isinstance(live, dict) else None
-        live_raw: dict[str, Any] = raw_live_warps if isinstance(raw_live_warps, dict) else {}
-        live_parsed = self._parse_warps(live_raw)
-        dropped += max(0, len(live_raw) - len(live_parsed))
-
-        added = 0
-        live_skip = None
-        if live is None:
-            live_skip = "missing"
-        else:
-            live_skip = geography_mismatch_reason(live, identity)
-            if live_skip is None:
-                self._warps, added = merge_learned_warps(self._warps, live_parsed)
-            else:
-                dropped += sum(1 for key in live_parsed if key not in self._warps)
-
-        if added:
-            self._durable_memory_dirty = True
-        payload: dict[str, Any] = {
-            "status": "durable_warps_merged",
-            "committed": committed_kept,
-            "live": len(live_parsed),
-            "kept": len(self._warps),
-            "added_from_live": added,
-            "dropped": dropped,
-        }
-        if live_skip:
-            payload["live_skip"] = live_skip
         self._emit_safe("lifecycle", payload)
 
     def _maybe_commit_boot_snapshot(self, state: dict[str, Any] | None = None) -> None:
@@ -2884,180 +2864,35 @@ class GymAgent(PokemonAgent):
         return out[:12]
 
     def _update_world(self, status: dict[str, Any]) -> None:
-        """Record the current map in the structured world memory.
-
-        First visit to a map emits a `world_update` trace event so the discovery
-        is observable in the UI; subsequent visits just bump the count and fold in
-        any newly observed outdoor connections.
-        """
-        map_id = status.get("map_id")
-        if not isinstance(map_id, int):
-            return
-        # Title/menu RAM reports map 0; recording that visit would pin Pallet
-        # Town's name to "title screen" for the rest of the run.
-        if status.get("game_started") is False:
-            return
-        entry = self._world.get(map_id)
-        if entry is None:
-            entry = {
-                "name": status.get("map_name") or f"map {map_id}",
-                # _turn_counter is the 1-based current turn (incremented on turn()
-                # entry); meta.state.turns isn't bumped until the end-of-turn
-                # observe(), so it would record a turn too low here.
-                "first_turn": self._turn_counter,
-                "visits": 0,
-                "connections": {},
-            }
-            self._world[map_id] = entry
-            self._mark_route_discovery()
-            self.emit(
-                "world_update",
-                {
-                    "map_id": map_id,
-                    "name": entry["name"],
-                    "discovered_turn": entry["first_turn"],
-                    "known_maps": len(self._world),
-                },
-            )
-        entry["visits"] += 1
-        conns = status.get("connections") or {}
-        if conns:
-            entry["connections"].update(conns)
-        self._durable_memory_dirty = True
+        self._world_memory.update_world(
+            status,
+            turn_counter=self._turn_counter,
+            on_discovery=self._mark_route_discovery,
+            emit=self.emit,
+        )
 
     def _format_visited_maps(self, status: dict[str, Any]) -> str:
-        if not self._world:
-            return ""
-        visited_names = {
-            str(entry.get("name") or "")
-            for entry in self._world.values()
-            if entry.get("name")
-        }
-        nearby: list[str] = []
-
-        def add(name: Any) -> None:
-            if isinstance(name, str) and name and name in visited_names and name not in nearby:
-                nearby.append(name)
-
-        add(status.get("map_name"))
-        map_id = status.get("map_id")
-        if isinstance(map_id, int) and map_id in self._world:
-            add(self._world[map_id].get("name"))
-            for dest in (self._world[map_id].get("connections") or {}).values():
-                add(dest)
-        for dest in (status.get("connections") or {}).values():
-            add(dest)
-        for exit_tile in status.get("exits") or []:
-            if isinstance(exit_tile, dict):
-                add(exit_tile.get("to"))
-        count = len(self._world)
-        noun = "map" if count == 1 else "maps"
-        if nearby:
-            return f"VISITED MAPS: {count} {noun}; nearby: {', '.join(nearby)}"
-        return f"VISITED MAPS: {count} {noun}"
+        return self._world_memory.format_visited_maps(status)
 
     @staticmethod
     def _encode_tiles(tiles: dict[int, set[tuple[int, int]]]) -> dict[str, list[list[int]]]:
-        encoded: dict[str, list[list[int]]] = {}
-        for map_id, coords in tiles.items():
-            encoded[str(map_id)] = [
-                [x, y] for x, y in sorted(coords, key=lambda tile: (tile[1], tile[0]))
-            ]
-        return encoded
+        return encode_tiles(tiles)
 
     @staticmethod
     def _parse_tiles(raw: Any) -> dict[int, set[tuple[int, int]]]:
-        if not isinstance(raw, dict):
-            return {}
-        parsed: dict[int, set[tuple[int, int]]] = {}
-        for key, value in raw.items():
-            try:
-                map_id = int(key)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(value, list):
-                continue
-            coords: set[tuple[int, int]] = set()
-            for item in value:
-                tile = GymAgent._parse_tile_coord(item)
-                if tile is not None:
-                    coords.add(tile)
-            if coords:
-                parsed[map_id] = coords
-        return parsed
+        return parse_tiles(raw)
 
     @staticmethod
     def _parse_tile_coord(item: Any) -> tuple[int, int] | None:
-        if isinstance(item, (list, tuple)) and len(item) >= 2:
-            x, y = item[0], item[1]
-            if isinstance(x, int) and isinstance(y, int) and x >= 0 and y >= 0:
-                return x, y
-            return None
-        if isinstance(item, str) and "," in item:
-            left, right = item.split(",", 1)
-            try:
-                x, y = int(left), int(right)
-            except ValueError:
-                return None
-            if x >= 0 and y >= 0:
-                return x, y
-        return None
+        return parse_tile_coord(item)
 
     @staticmethod
     def _encode_failed_gotos(entries: list[dict[str, int]]) -> list[list[int]]:
-        encoded: list[list[int]] = []
-        for entry in entries:
-            encoded.append(
-                [
-                    entry["map_id"],
-                    entry["seed_x"],
-                    entry["seed_y"],
-                    entry["tx"],
-                    entry["ty"],
-                    entry["count"],
-                    entry["last_turn"],
-                ]
-            )
-        return encoded
+        return encode_failed_gotos(entries)
 
     @staticmethod
     def _parse_failed_gotos(raw: Any) -> list[dict[str, int]]:
-        if not isinstance(raw, list):
-            return []
-        parsed: list[dict[str, int]] = []
-        for item in raw:
-            values: tuple[Any, ...] | None = None
-            if isinstance(item, (list, tuple)) and len(item) >= 7:
-                values = tuple(item[:7])
-            elif isinstance(item, dict):
-                values = (
-                    item.get("map_id"),
-                    item.get("seed_x"),
-                    item.get("seed_y"),
-                    item.get("tx"),
-                    item.get("ty"),
-                    item.get("count"),
-                    item.get("last_turn"),
-                )
-            if values is None or not all(isinstance(v, int) for v in values):
-                continue
-            map_id, seed_x, seed_y, tx, ty, count, last_turn = values
-            if min(seed_x, seed_y, tx, ty) < 0 or count <= 0:
-                continue
-            parsed.append(
-                {
-                    "map_id": map_id,
-                    "seed_x": seed_x,
-                    "seed_y": seed_y,
-                    "tx": tx,
-                    "ty": ty,
-                    "count": count,
-                    "last_turn": last_turn,
-                }
-            )
-        if len(parsed) > MAX_FAILED_GOTOS:
-            parsed = parsed[-MAX_FAILED_GOTOS:]
-        return parsed
+        return parse_failed_gotos(raw)
 
     def _reachable_from(
         self, status: dict[str, Any], x: int, y: int
@@ -3116,11 +2951,7 @@ class GymAgent(PokemonAgent):
         )
 
     def _cap_failed_gotos(self) -> None:
-        if len(self._failed_gotos) <= MAX_FAILED_GOTOS:
-            return
-        # Oldest-to-newest insertion order, not last_turn: resume resets the
-        # turn counter, so a new failure can have a smaller turn number.
-        self._failed_gotos = self._failed_gotos[-MAX_FAILED_GOTOS:]
+        self._world_memory.cap_failed_gotos()
 
     def _failed_goto_clock(self) -> int:
         memory = int(self._memory_turn or 0)
@@ -3129,14 +2960,7 @@ class GymAgent(PokemonAgent):
         return int(self._turn_counter or 0)
 
     def _failed_goto_age(self, last_turn: int) -> str:
-        clock = self._failed_goto_clock()
-        if last_turn <= 0 or clock <= 0 or last_turn > clock:
-            return "earlier"
-        age = clock - last_turn
-        if age <= 0:
-            return "this turn"
-        unit = "turn" if age == 1 else "turns"
-        return f"{age} {unit} ago"
+        return failed_goto_age(last_turn, self._failed_goto_clock())
 
     def _record_failed_goto(
         self,
@@ -3147,40 +2971,15 @@ class GymAgent(PokemonAgent):
         ty: int,
         status: dict[str, Any],
     ) -> None:
-        if not (
-            isinstance(map_id, int)
-            and isinstance(x, int)
-            and isinstance(y, int)
-            and x >= 0
-            and y >= 0
-        ):
-            return
-        turn = self._failed_goto_clock()
-        for index, entry in enumerate(self._failed_gotos):
-            if (
-                entry["map_id"] == map_id
-                and entry["tx"] == tx
-                and entry["ty"] == ty
-                and self._same_pocket(status, x, y, entry["seed_x"], entry["seed_y"])
-            ):
-                entry["count"] += 1
-                entry["last_turn"] = turn
-                self._failed_gotos.append(self._failed_gotos.pop(index))
-                self._durable_memory_dirty = True
-                return
-        self._failed_gotos.append(
-            {
-                "map_id": map_id,
-                "seed_x": x,
-                "seed_y": y,
-                "tx": tx,
-                "ty": ty,
-                "count": 1,
-                "last_turn": turn,
-            }
+        self._world_memory.record_failed_goto(
+            map_id,
+            x,
+            y,
+            tx,
+            ty,
+            turn=self._failed_goto_clock(),
+            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
         )
-        self._cap_failed_gotos()
-        self._durable_memory_dirty = True
 
     def _forget_failed_goto(
         self,
@@ -3191,124 +2990,63 @@ class GymAgent(PokemonAgent):
         ty: int,
         status: dict[str, Any],
     ) -> None:
-        if not (
-            isinstance(map_id, int)
-            and isinstance(x, int)
-            and isinstance(y, int)
-        ):
-            return
-        kept = [
-            entry
-            for entry in self._failed_gotos
-            if not (
-                entry["map_id"] == map_id
-                and entry["tx"] == tx
-                and entry["ty"] == ty
-                and self._same_pocket(status, x, y, entry["seed_x"], entry["seed_y"])
-            )
-        ]
-        if len(kept) != len(self._failed_gotos):
-            self._failed_gotos = kept
-            self._durable_memory_dirty = True
+        self._world_memory.forget_failed_goto(
+            map_id,
+            x,
+            y,
+            tx,
+            ty,
+            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
+        )
 
     def _area_failed_gotos(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> list[dict[str, int]]:
-        map_id = status.get("map_id")
-        if not (
-            isinstance(map_id, int)
-            and isinstance(x, int)
-            and isinstance(y, int)
-        ):
-            return []
-        kept: list[dict[str, int]] = []
-        visible: list[dict[str, int]] = []
-        changed = False
-        for entry in self._failed_gotos:
-            same_area = entry["map_id"] == map_id and self._same_pocket(
-                status, x, y, entry["seed_x"], entry["seed_y"]
-            )
-            if same_area and self._goto_planner_succeeds(
-                status, x, y, entry["tx"], entry["ty"]
-            ):
-                changed = True
-                continue
-            kept.append(entry)
-            if same_area:
-                visible.append(entry)
-        if changed:
-            self._failed_gotos = kept
-            self._durable_memory_dirty = True
-        return visible
+        return self._world_memory.area_failed_gotos(
+            status.get("map_id"),
+            x,
+            y,
+            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
+            planner_succeeds=lambda ax, ay, tx, ty: self._goto_planner_succeeds(
+                status, ax, ay, tx, ty
+            ),
+        )
 
     def _failed_goto_tag(
         self, status: dict[str, Any], x: Any, y: Any, tx: int, ty: int
     ) -> str:
-        count = 0
-        for entry in self._area_failed_gotos(status, x, y):
-            if entry["tx"] == tx and entry["ty"] == ty:
-                count += entry["count"]
-        if count <= 0:
-            return ""
-        return f"; goto failed {count}x from this area"
+        return self._world_memory.failed_goto_tag(
+            status.get("map_id"),
+            x,
+            y,
+            tx,
+            ty,
+            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
+            planner_succeeds=lambda ax, ay, gx, gy: self._goto_planner_succeeds(
+                status, ax, ay, gx, gy
+            ),
+        )
 
     def _format_failed_gotos(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> str:
-        listed = {
-            (exit_tile["x"], exit_tile["y"])
-            for exit_tile in (status.get("exits") or [])[:10]
-            if isinstance(exit_tile.get("x"), int) and isinstance(exit_tile.get("y"), int)
-        }
-        others = [
-            entry
-            for entry in self._area_failed_gotos(status, x, y)
-            if (entry["tx"], entry["ty"]) not in listed
-        ]
-        if not others:
-            return ""
-        others.sort(key=lambda entry: (-entry["count"], -entry["last_turn"], entry["ty"], entry["tx"]))
-        parts = [
-            f"({entry['tx']},{entry['ty']}) failed {entry['count']}x "
-            f"({self._failed_goto_age(entry['last_turn'])})"
-            for entry in others[:MAX_FAILED_GOTO_LINES]
-        ]
-        return "FAILED GOTOS: " + ", ".join(parts)
+        return self._world_memory.format_failed_gotos(
+            status,
+            x,
+            y,
+            clock=self._failed_goto_clock(),
+            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
+            planner_succeeds=lambda ax, ay, tx, ty: self._goto_planner_succeeds(
+                status, ax, ay, tx, ty
+            ),
+        )
 
     @staticmethod
     def _parse_pending_goto(raw: Any) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        map_id = raw.get("map_id")
-        tx, ty = raw.get("tx"), raw.get("ty")
-        x, y = raw.get("x"), raw.get("y")
-        result = raw.get("result")
-        if not (
-            isinstance(map_id, int)
-            and isinstance(tx, int)
-            and isinstance(ty, int)
-            and isinstance(x, int)
-            and isinstance(y, int)
-        ):
-            return None
-        if min(tx, ty, x, y) < 0:
-            return None
-        if not isinstance(result, str) or not result:
-            return None
-        return {
-            "map_id": map_id,
-            "tx": tx,
-            "ty": ty,
-            "x": x,
-            "y": y,
-            "result": result,
-        }
+        return parse_pending_goto(raw)
 
     def _clear_pending_goto(self) -> None:
-        if self._pending_goto is None:
-            return
-        self._pending_goto = None
-        self._durable_memory_dirty = True
+        self._world_memory.clear_pending_goto()
 
     def _set_pending_goto(
         self,
@@ -3319,25 +3057,10 @@ class GymAgent(PokemonAgent):
         y: Any,
         result: str,
     ) -> None:
-        if not (isinstance(x, int) and isinstance(y, int)):
-            return
-        self._pending_goto = {
-            "map_id": map_id,
-            "tx": tx,
-            "ty": ty,
-            "x": x,
-            "y": y,
-            "result": result,
-        }
-        self._durable_memory_dirty = True
+        self._world_memory.set_pending_goto(map_id, tx, ty, x, y, result)
 
     def _replace_pending_goto_if_new_target(self, map_id: Any, tx: int, ty: int) -> None:
-        pending = self._pending_goto
-        if pending is None:
-            return
-        if pending["map_id"] == map_id and pending["tx"] == tx and pending["ty"] == ty:
-            return
-        self._clear_pending_goto()
+        self._world_memory.replace_pending_goto_if_new_target(map_id, tx, ty)
 
     def _goto_interrupt_label(self, after: dict[str, Any]) -> str | None:
         """Cause of a stopped goto, taken from observed battle/dialogue/script state."""
@@ -3368,59 +3091,13 @@ class GymAgent(PokemonAgent):
         y: Any,
         result: dict[str, Any],
     ) -> None:
-        if not isinstance(map_id, int):
-            return
-        pending = self._pending_goto
-        same_target = (
-            pending is not None
-            and pending["map_id"] == map_id
-            and pending["tx"] == tx
-            and pending["ty"] == ty
-        )
-        if result.get("arrived") or result.get("arrived_adjacent"):
-            if same_target:
-                self._clear_pending_goto()
-            return
-        if result.get("entered_new_map"):
-            # A goto target is a tile on the map where the call started.
-            self._clear_pending_goto()
-            return
-        if result.get("no_path"):
-            if same_target:
-                self._set_pending_goto(map_id, tx, ty, x, y, "no_path")
-            return
-        interrupted = result.get("interrupted")
-        if isinstance(interrupted, str) and interrupted:
-            self._set_pending_goto(map_id, tx, ty, x, y, interrupted)
+        self._world_memory.update_pending_goto(map_id, tx, ty, x, y, result)
 
     def _sync_pending_goto(self, status: dict[str, Any], x: Any, y: Any) -> dict[str, Any] | None:
-        """Drop a pending goto that the live map or position has made obsolete.
-
-        Obsolete when the player is no longer on the map where the goto was
-        issued, or is standing on the target tile. A map change makes the
-        stored coordinate meaningless; standing on the tile means it was reached.
-        """
-        pending = self._pending_goto
-        if pending is None:
-            return None
-        map_id = status.get("map_id")
-        if map_id != pending["map_id"]:
-            self._clear_pending_goto()
-            return None
-        if isinstance(x, int) and isinstance(y, int) and (x, y) == (pending["tx"], pending["ty"]):
-            self._clear_pending_goto()
-            return None
-        return pending
+        return self._world_memory.sync_pending_goto(status.get("map_id"), x, y)
 
     def _format_pending_goto(self, status: dict[str, Any], x: Any, y: Any) -> str:
-        pending = self._sync_pending_goto(status, x, y)
-        if pending is None:
-            return ""
-        return (
-            f"PREVIOUS NAVIGATION: target map {pending['map_id']} "
-            f"({pending['tx']},{pending['ty']}) | result: {pending['result']} | "
-            f"last position ({pending['x']},{pending['y']}) | reached: no"
-        )
+        return self._world_memory.format_pending_goto(status.get("map_id"), x, y)
 
     def _record_tile_visit(self, status: dict[str, Any] | None = None) -> None:
         """Remember the tile the player is standing on, if the position is settled."""
@@ -3446,27 +3123,12 @@ class GymAgent(PokemonAgent):
         self._remember_tile(map_id, x, y)
 
     def _remember_tile(self, map_id: int, x: int, y: int) -> None:
-        tiles = self._tiles.setdefault(map_id, set())
-        if (x, y) in tiles:
-            return
-        tiles.add((x, y))
-        self._durable_memory_dirty = True
-        self._mark_route_discovery()
+        self._world_memory.remember_tile(
+            map_id, x, y, on_discovery=self._mark_route_discovery
+        )
 
     def _used_warp_sources(self, map_id: int) -> set[tuple[int, int]]:
-        sources: set[tuple[int, int]] = set()
-        prefix = f"{map_id},"
-        for key in self._warps:
-            if not key.startswith(prefix):
-                continue
-            parts = key.split(",")
-            if len(parts) != 3:
-                continue
-            try:
-                sources.add((int(parts[1]), int(parts[2])))
-            except ValueError:
-                continue
-        return sources
+        return self._world_memory.used_warp_sources(map_id)
 
     def _format_explored(self, status: dict[str, Any], x: Any, y: Any) -> list[str]:
         """Factual coverage of tiles reachable from here. No routing advice."""
@@ -3502,23 +3164,7 @@ class GymAgent(PokemonAgent):
 
     @staticmethod
     def _parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
-        if not isinstance(raw, dict):
-            return {}
-        parsed: dict[str, dict[str, Any]] = {}
-        for key, value in raw.items():
-            if not isinstance(key, str) or not isinstance(value, dict):
-                continue
-            dst_map, dst_x, dst_y = value.get("map_id"), value.get("x"), value.get("y")
-            if not all(isinstance(v, int) for v in (dst_map, dst_x, dst_y)):
-                continue
-            name = value.get("name")
-            parsed[key] = {
-                "map_id": dst_map,
-                "x": dst_x,
-                "y": dst_y,
-                "name": name if isinstance(name, str) and name else f"map {dst_map}",
-            }
-        return parsed
+        return parse_warps(raw)
 
     def _listed_exit_tiles(self, status: dict[str, Any]) -> list[tuple[int, int]]:
         tiles: list[tuple[int, int]] = []
@@ -3658,15 +3304,16 @@ class GymAgent(PokemonAgent):
         if settled is None:
             return
         dst_map, dst_x, dst_y, dst_name = settled
-        key = f"{src_map},{src_tile[0]},{src_tile[1]}"
-        if key not in self._warps:
-            self._mark_route_discovery()
-        self._warps[key] = {
-            "map_id": dst_map,
-            "x": dst_x,
-            "y": dst_y,
-            "name": dst_name,
-        }
+        self._world_memory.record_warp(
+            src_map,
+            src_tile[0],
+            src_tile[1],
+            dst_map,
+            dst_x,
+            dst_y,
+            dst_name,
+            on_discovery=self._mark_route_discovery,
+        )
         self._append_map_transition(
             src_map,
             int(src_tile[0]),
@@ -3678,7 +3325,6 @@ class GymAgent(PokemonAgent):
         self._last_settled_pose = (dst_map, int(dst_x), int(dst_y))
         self._pending_warp_transition = None
         self._remember_tile(src_map, src_tile[0], src_tile[1])
-        self._durable_memory_dirty = True
 
     def _should_wait_for_pending_warp(
         self,
@@ -3709,13 +3355,9 @@ class GymAgent(PokemonAgent):
     def _warp_memory_tag(
         self, map_id: Any, x: Any, y: Any, *, suppress_untaken: bool = False
     ) -> str:
-        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
-            return ""
-        learned = self._warps.get(f"{map_id},{x},{y}")
-        if not learned:
-            return "" if suppress_untaken else " not taken yet"
-        name = learned.get("name") or f"map {learned.get('map_id')}"
-        return f" used, leads to {name} ({learned['x']},{learned['y']})"
+        return self._world_memory.warp_memory_tag(
+            map_id, x, y, suppress_untaken=suppress_untaken
+        )
 
     def _objective_targets_current_map(self, status: dict[str, Any]) -> bool:
         here = status.get("map_id")
@@ -3763,7 +3405,7 @@ class GymAgent(PokemonAgent):
         return True
 
     def _is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:
-        return f"{x},{y},{direction}" in self._walls.get(map_id, set())
+        return self._world_memory.is_wall(map_id, x, y, direction)
 
     def _tool_move(self, direction: str, steps: int) -> dict[str, Any]:
         steps = max(1, min(8, int(steps)))
@@ -4526,36 +4168,23 @@ class GymAgent(PokemonAgent):
         if before_status is not None and dest is not None:
             if self._object_on_tile(before_status, dest) is not None:
                 return
-        walls = self._walls.setdefault(map_id, set())
-        if len(walls) < MAX_WALLS_PER_MAP:
-            walls.add(f"{x},{y},{direction}")
-        self._purge_boxed_tiles(walls, x, y)
-        self._durable_memory_dirty = True
+        self._world_memory.add_wall(map_id, x, y, direction)
 
     def _forget_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> None:
         """Drop a learned edge after a later step from that tile succeeds."""
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
             return
-        walls = self._walls.get(map_id)
-        key = f"{x},{y},{direction}"
-        if walls and key in walls:
-            walls.discard(key)
-            self._durable_memory_dirty = True
+        self._world_memory.discard_wall(map_id, x, y, direction)
         dest = self._move_destination(self._status(), x, y, direction)
         if dest is not None:
             self._forget_object_blocker(map_id, dest[0], dest[1])
 
     def _learned_block_count(self, map_id: Any) -> int:
-        if not isinstance(map_id, int):
-            return 0
-        return len(self._walls.get(map_id, ())) + len(self._object_blockers.get(map_id, ()))
+        return self._world_memory.learned_block_count(map_id)
 
     @staticmethod
     def _step_destination(x: int, y: int, direction: str) -> tuple[int, int] | None:
-        delta = _DELTA.get(direction)
-        if delta is None:
-            return None
-        return x + delta[0], y + delta[1]
+        return step_destination(x, y, direction)
 
     @staticmethod
     def _destination_from_hops(
@@ -4564,11 +4193,7 @@ class GymAgent(PokemonAgent):
         y: int,
         direction: str,
     ) -> tuple[int, int] | None:
-        """Tile a directional step would enter, including a ledge-hop landing."""
-        land = hops.get((x, y, direction))
-        if land is not None:
-            return land
-        return GymAgent._step_destination(x, y, direction)
+        return destination_from_hops(hops, x, y, direction)
 
     def _move_destination(
         self, status: dict[str, Any], x: int, y: int, direction: str
@@ -4614,38 +4239,10 @@ class GymAgent(PokemonAgent):
     def _record_object_blocker(
         self, map_id: int, x: int, y: int, occupant: dict[str, Any]
     ) -> None:
-        blockers = self._object_blockers.setdefault(map_id, [])
-        slot = occupant.get("slot")
-        for entry in blockers:
-            if entry.get("x") == x and entry.get("y") == y:
-                if isinstance(slot, int) and entry.get("slot") != slot:
-                    entry["slot"] = slot
-                    self._durable_memory_dirty = True
-                return
-            if isinstance(slot, int) and entry.get("slot") == slot:
-                entry["x"] = x
-                entry["y"] = y
-                self._durable_memory_dirty = True
-                return
-        if len(blockers) >= MAX_WALLS_PER_MAP:
-            return
-        record: dict[str, Any] = {"x": x, "y": y}
-        if isinstance(slot, int):
-            record["slot"] = slot
-        blockers.append(record)
-        self._durable_memory_dirty = True
+        self._world_memory.record_object_blocker(map_id, x, y, occupant)
 
     def _forget_object_blocker(self, map_id: int, x: int, y: int) -> None:
-        blockers = self._object_blockers.get(map_id)
-        if not blockers:
-            return
-        kept = [entry for entry in blockers if not (entry.get("x") == x and entry.get("y") == y)]
-        if len(kept) != len(blockers):
-            if kept:
-                self._object_blockers[map_id] = kept
-            else:
-                self._object_blockers.pop(map_id, None)
-            self._durable_memory_dirty = True
+        self._world_memory.forget_object_blocker(map_id, x, y)
 
     def _sync_object_blockers(self, status: dict[str, Any]) -> None:
         """Revalidate object blockers against live sprites and migrate stale walls."""
@@ -4661,79 +4258,15 @@ class GymAgent(PokemonAgent):
     def _migrate_object_walls(
         self, status: dict[str, Any], map_id: int, objects: list[dict[str, Any]]
     ) -> None:
-        walls = self._walls.get(map_id)
-        if not walls:
+        if not self._walls.get(map_id):
             return
-        occupied = {
-            (int(obj["x"]), int(obj["y"])): obj
-            for obj in objects
-        }
         _terrain, hops, _bounds = self._collision_constraints(status)
-        changed = False
-        for entry in list(walls):
-            try:
-                ex, ey, direction = entry.split(",")
-                dest = self._destination_from_hops(hops, int(ex), int(ey), direction)
-            except ValueError:
-                continue
-            occupant = occupied.get(dest) if dest is not None else None
-            if occupant is None or dest is None:
-                continue
-            walls.discard(entry)
-            self._record_object_blocker(map_id, dest[0], dest[1], occupant)
-            changed = True
-        if changed:
-            if not walls:
-                self._walls.pop(map_id, None)
-            self._durable_memory_dirty = True
+        self._world_memory.migrate_object_walls(map_id, objects, hops)
 
     def _revalidate_object_blockers(
         self, map_id: int, objects: list[dict[str, Any]]
     ) -> None:
-        blockers = self._object_blockers.get(map_id)
-        if not blockers:
-            return
-        by_slot = {
-            obj["slot"]: obj
-            for obj in objects
-            if isinstance(obj.get("slot"), int)
-        }
-        by_tile = {(int(obj["x"]), int(obj["y"])): obj for obj in objects}
-        kept: list[dict[str, Any]] = []
-        seen: set[tuple[int, int]] = set()
-        changed = False
-        for entry in blockers:
-            slot = entry.get("slot")
-            live = by_slot.get(slot) if isinstance(slot, int) else None
-            if live is None:
-                entry_x = entry.get("x")
-                entry_y = entry.get("y")
-                if isinstance(entry_x, int) and isinstance(entry_y, int):
-                    live = by_tile.get((entry_x, entry_y))
-            if live is None:
-                changed = True
-                continue
-            tile = (int(live["x"]), int(live["y"]))
-            if tile in seen:
-                changed = True
-                continue
-            seen.add(tile)
-            updated: dict[str, Any] = {"x": tile[0], "y": tile[1]}
-            live_slot = live.get("slot")
-            if isinstance(live_slot, int):
-                updated["slot"] = live_slot
-            elif isinstance(slot, int):
-                updated["slot"] = slot
-            if updated != entry:
-                changed = True
-            kept.append(updated)
-        if not changed and kept == blockers:
-            return
-        if kept:
-            self._object_blockers[map_id] = kept
-        else:
-            self._object_blockers.pop(map_id, None)
-        self._durable_memory_dirty = True
+        self._world_memory.revalidate_object_blockers(map_id, objects)
 
     def _object_blocker_edges(
         self,
@@ -4741,32 +4274,9 @@ class GymAgent(PokemonAgent):
         map_id: Any,
         hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
     ) -> set[str]:
-        if not isinstance(map_id, int):
-            return set()
-        objects = self._live_objects(status)
-        blockers = self._object_blockers.get(map_id) or []
-        tiles: set[tuple[int, int]] = set()
-        if objects is None:
-            tiles = {
-                (int(entry["x"]), int(entry["y"]))
-                for entry in blockers
-                if isinstance(entry.get("x"), int) and isinstance(entry.get("y"), int)
-            }
-        else:
-            occupied = {(int(obj["x"]), int(obj["y"])) for obj in objects}
-            for entry in blockers:
-                ex, ey = entry.get("x"), entry.get("y")
-                if isinstance(ex, int) and isinstance(ey, int) and (ex, ey) in occupied:
-                    tiles.add((ex, ey))
-        walls: set[str] = set()
-        for ox, oy in tiles:
-            for direction, (dx, dy) in _DELTA.items():
-                walls.add(f"{ox - dx},{oy - dy},{direction}")
-                walls.add(f"{ox},{oy},{direction}")
-        for (hx, hy, direction), land in (hops or {}).items():
-            if land in tiles:
-                walls.add(f"{hx},{hy},{direction}")
-        return walls
+        return self._world_memory.object_blocker_edges(
+            map_id, self._live_objects(status), hops
+        )
 
     def _blocked_by_object(
         self, status: dict[str, Any], ax: Any, ay: Any, tx: int, ty: int
@@ -4789,62 +4299,15 @@ class GymAgent(PokemonAgent):
     def _encode_object_blockers(
         blockers: dict[int, list[dict[str, Any]]],
     ) -> dict[str, list[dict[str, Any]]]:
-        encoded: dict[str, list[dict[str, Any]]] = {}
-        for map_id, entries in blockers.items():
-            rows: list[dict[str, Any]] = []
-            for entry in entries:
-                x, y = entry.get("x"), entry.get("y")
-                if not (isinstance(x, int) and isinstance(y, int)):
-                    continue
-                row: dict[str, Any] = {"x": x, "y": y}
-                slot = entry.get("slot")
-                if isinstance(slot, int):
-                    row["slot"] = slot
-                rows.append(row)
-            if rows:
-                encoded[str(map_id)] = rows
-        return encoded
+        return encode_object_blockers(blockers)
 
     @staticmethod
     def _parse_object_blockers(raw: Any) -> dict[int, list[dict[str, Any]]]:
-        if not isinstance(raw, dict):
-            return {}
-        parsed: dict[int, list[dict[str, Any]]] = {}
-        for key, entries in raw.items():
-            try:
-                map_id = int(key)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(entries, list):
-                continue
-            rows: list[dict[str, Any]] = []
-            seen: set[tuple[int, int]] = set()
-            for item in entries:
-                if not isinstance(item, dict):
-                    continue
-                x, y = item.get("x"), item.get("y")
-                if not (isinstance(x, int) and isinstance(y, int)):
-                    continue
-                if (x, y) in seen:
-                    continue
-                seen.add((x, y))
-                row: dict[str, Any] = {"x": x, "y": y}
-                slot = item.get("slot")
-                if isinstance(slot, int):
-                    row["slot"] = slot
-                rows.append(row)
-            if rows:
-                parsed[map_id] = rows
-        return parsed
+        return parse_object_blockers(raw)
 
     @staticmethod
     def _purge_boxed_tiles(walls: set[str], x: int, y: int) -> None:
-        """All four directions 'blocked' from one tile means the inputs were
-        being ignored, not that walls exist — drop the bogus entries."""
-        directions = ("UP", "DOWN", "LEFT", "RIGHT")
-        if all(f"{x},{y},{d}" in walls for d in directions):
-            for d in directions:
-                walls.discard(f"{x},{y},{d}")
+        purge_boxed_tiles(walls, x, y)
 
     def _facing_direction(self) -> str | None:
         facing = (self.state().get("pokemon") or {}).get("facing")
@@ -6248,8 +5711,7 @@ class GymAgent(PokemonAgent):
         return current.key if current is not None else None
 
     def _clear_map_blockers(self, map_id: int) -> None:
-        self._walls.pop(map_id, None)
-        self._object_blockers.pop(map_id, None)
+        self._world_memory.clear_map_blockers(map_id)
 
     def _recover_lab_softlock(self) -> bool:
         return self._legacy_skips.recover_lab_softlock()
