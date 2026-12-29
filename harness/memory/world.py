@@ -1,0 +1,1092 @@
+"""Spatial and world memory for visited maps, warps, tiles, walls, blockers, and gotos."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from harness.durable_memory import (
+    geography_mismatch_reason,
+    live_memory_path,
+    load_memory_file,
+    merge_learned_warps,
+)
+
+DELTA: dict[str, tuple[int, int]] = {
+    "UP": (0, -1),
+    "DOWN": (0, 1),
+    "LEFT": (-1, 0),
+    "RIGHT": (1, 0),
+}
+MAX_WALLS_PER_MAP = 200
+MAX_FAILED_GOTOS = 32
+MAX_FAILED_GOTO_LINES = 6
+
+
+def step_destination(x: int, y: int, direction: str) -> tuple[int, int] | None:
+    delta = DELTA.get(direction)
+    if delta is None:
+        return None
+    return x + delta[0], y + delta[1]
+
+
+def destination_from_hops(
+    hops: Mapping[tuple[int, int, str], tuple[int, int]],
+    x: int,
+    y: int,
+    direction: str,
+) -> tuple[int, int] | None:
+    """Tile a directional step would enter, including a ledge-hop landing."""
+    land = hops.get((x, y, direction))
+    if land is not None:
+        return land
+    return step_destination(x, y, direction)
+
+
+def purge_boxed_tiles(walls: set[str], x: int, y: int) -> None:
+    """Drop bogus walls when all four directions from one tile are marked blocked."""
+    directions = ("UP", "DOWN", "LEFT", "RIGHT")
+    if all(f"{x},{y},{d}" in walls for d in directions):
+        for d in directions:
+            walls.discard(f"{x},{y},{d}")
+
+
+def encode_walls(walls: Mapping[int, set[str]]) -> dict[str, list[str]]:
+    return {str(k): sorted(v) for k, v in walls.items()}
+
+
+def parse_walls(raw: Any) -> dict[int, set[str]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[int, set[str]] = {}
+    for key, value in raw.items():
+        if not isinstance(value, list):
+            continue
+        try:
+            map_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        wall_set = {str(entry) for entry in value if isinstance(entry, str)}
+        for entry in list(wall_set):
+            try:
+                x, y, _ = entry.split(",")
+                purge_boxed_tiles(wall_set, int(x), int(y))
+            except ValueError:
+                continue
+        parsed[map_id] = wall_set
+    return parsed
+
+
+def encode_object_blockers(
+    blockers: Mapping[int, list[dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    encoded: dict[str, list[dict[str, Any]]] = {}
+    for map_id, entries in blockers.items():
+        rows: list[dict[str, Any]] = []
+        for entry in entries:
+            x, y = entry.get("x"), entry.get("y")
+            if not (isinstance(x, int) and isinstance(y, int)):
+                continue
+            row: dict[str, Any] = {"x": x, "y": y}
+            slot = entry.get("slot")
+            if isinstance(slot, int):
+                row["slot"] = slot
+            rows.append(row)
+        if rows:
+            encoded[str(map_id)] = rows
+    return encoded
+
+
+def parse_object_blockers(raw: Any) -> dict[int, list[dict[str, Any]]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[int, list[dict[str, Any]]] = {}
+    for key, entries in raw.items():
+        try:
+            map_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(entries, list):
+            continue
+        rows: list[dict[str, Any]] = []
+        seen: set[tuple[int, int]] = set()
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            x, y = item.get("x"), item.get("y")
+            if not (isinstance(x, int) and isinstance(y, int)):
+                continue
+            if (x, y) in seen:
+                continue
+            seen.add((x, y))
+            row: dict[str, Any] = {"x": x, "y": y}
+            slot = item.get("slot")
+            if isinstance(slot, int):
+                row["slot"] = slot
+            rows.append(row)
+        if rows:
+            parsed[map_id] = rows
+    return parsed
+
+
+def encode_world(world: Mapping[int, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {str(k): v for k, v in world.items()}
+
+
+def parse_world(raw: Any) -> dict[int, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[int, dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            map_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        parsed[map_id] = value
+    return parsed
+
+
+def encode_warps(warps: Mapping[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {k: dict(v) for k, v in sorted(warps.items())}
+
+
+def parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, dict):
+            continue
+        dst_map, dst_x, dst_y = value.get("map_id"), value.get("x"), value.get("y")
+        if not (
+            isinstance(dst_map, int)
+            and isinstance(dst_x, int)
+            and isinstance(dst_y, int)
+        ):
+            continue
+        name = value.get("name")
+        parsed[key] = {
+            "map_id": dst_map,
+            "x": dst_x,
+            "y": dst_y,
+            "name": name if isinstance(name, str) and name else f"map {dst_map}",
+        }
+    return parsed
+
+
+def parse_tile_coord(item: Any) -> tuple[int, int] | None:
+    if isinstance(item, (list, tuple)) and len(item) >= 2:
+        x, y = item[0], item[1]
+        if isinstance(x, int) and isinstance(y, int) and x >= 0 and y >= 0:
+            return x, y
+        return None
+    if isinstance(item, str) and "," in item:
+        left, right = item.split(",", 1)
+        try:
+            x, y = int(left), int(right)
+        except ValueError:
+            return None
+        if x >= 0 and y >= 0:
+            return x, y
+    return None
+
+
+def encode_tiles(
+    tiles: Mapping[int, set[tuple[int, int]]],
+) -> dict[str, list[list[int]]]:
+    encoded: dict[str, list[list[int]]] = {}
+    for map_id, coords in tiles.items():
+        encoded[str(map_id)] = [
+            [x, y] for x, y in sorted(coords, key=lambda tile: (tile[1], tile[0]))
+        ]
+    return encoded
+
+
+def parse_tiles(raw: Any) -> dict[int, set[tuple[int, int]]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[int, set[tuple[int, int]]] = {}
+    for key, value in raw.items():
+        try:
+            map_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(value, list):
+            continue
+        coords: set[tuple[int, int]] = set()
+        for item in value:
+            tile = parse_tile_coord(item)
+            if tile is not None:
+                coords.add(tile)
+        if coords:
+            parsed[map_id] = coords
+    return parsed
+
+
+def encode_failed_gotos(entries: list[dict[str, int]]) -> list[list[int]]:
+    return [
+        [
+            entry["map_id"],
+            entry["seed_x"],
+            entry["seed_y"],
+            entry["tx"],
+            entry["ty"],
+            entry["count"],
+            entry["last_turn"],
+        ]
+        for entry in entries
+    ]
+
+
+def parse_failed_gotos(raw: Any) -> list[dict[str, int]]:
+    if not isinstance(raw, list):
+        return []
+    parsed: list[dict[str, int]] = []
+    for item in raw:
+        if isinstance(item, (list, tuple)) and len(item) >= 7:
+            map_id, seed_x, seed_y, tx, ty, count, last_turn = item[:7]
+        elif isinstance(item, dict):
+            map_id = item.get("map_id")
+            seed_x = item.get("seed_x")
+            seed_y = item.get("seed_y")
+            tx = item.get("tx")
+            ty = item.get("ty")
+            count = item.get("count")
+            last_turn = item.get("last_turn")
+        else:
+            continue
+        if not (
+            isinstance(map_id, int)
+            and isinstance(seed_x, int)
+            and isinstance(seed_y, int)
+            and isinstance(tx, int)
+            and isinstance(ty, int)
+            and isinstance(count, int)
+            and isinstance(last_turn, int)
+        ):
+            continue
+        if min(seed_x, seed_y, tx, ty) < 0 or count <= 0:
+            continue
+        parsed.append(
+            {
+                "map_id": map_id,
+                "seed_x": seed_x,
+                "seed_y": seed_y,
+                "tx": tx,
+                "ty": ty,
+                "count": count,
+                "last_turn": last_turn,
+            }
+        )
+    if len(parsed) > MAX_FAILED_GOTOS:
+        parsed = parsed[-MAX_FAILED_GOTOS:]
+    return parsed
+
+
+def parse_pending_goto(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    map_id = raw.get("map_id")
+    tx, ty = raw.get("tx"), raw.get("ty")
+    x, y = raw.get("x"), raw.get("y")
+    result = raw.get("result")
+    if not (
+        isinstance(map_id, int)
+        and isinstance(tx, int)
+        and isinstance(ty, int)
+        and isinstance(x, int)
+        and isinstance(y, int)
+    ):
+        return None
+    if min(tx, ty, x, y) < 0:
+        return None
+    if not isinstance(result, str) or not result:
+        return None
+    return {
+        "map_id": map_id,
+        "tx": tx,
+        "ty": ty,
+        "x": x,
+        "y": y,
+        "result": result,
+    }
+
+
+def failed_goto_age(last_turn: int, clock: int) -> str:
+    if last_turn <= 0 or clock <= 0 or last_turn > clock:
+        return "earlier"
+    age = clock - last_turn
+    if age <= 0:
+        return "this turn"
+    unit = "turn" if age == 1 else "turns"
+    return f"{age} {unit} ago"
+
+
+class WorldMemory:
+    """Discovered spatial and world memory, kept separate from ROM geography lookups."""
+
+    def __init__(self, *, on_dirty: Callable[[], None] | None = None) -> None:
+        self._on_dirty = on_dirty
+        self.walls: dict[int, set[str]] = {}
+        self.object_blockers: dict[int, list[dict[str, Any]]] = {}
+        self.world: dict[int, dict[str, Any]] = {}
+        self.warps: dict[str, dict[str, Any]] = {}
+        self.tiles: dict[int, set[tuple[int, int]]] = {}
+        self.failed_gotos: list[dict[str, int]] = []
+        self.pending_goto: dict[str, Any] | None = None
+
+    def _mark_dirty(self) -> None:
+        if self._on_dirty is not None:
+            self._on_dirty()
+
+    def clear(self) -> None:
+        self.walls = {}
+        self.object_blockers = {}
+        self.world = {}
+        self.warps = {}
+        self.tiles = {}
+        self.failed_gotos = []
+        self.pending_goto = None
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            "walls": encode_walls(self.walls),
+            "object_blockers": encode_object_blockers(self.object_blockers),
+            "world": encode_world(self.world),
+            "warps": encode_warps(self.warps),
+            "tiles": encode_tiles(self.tiles),
+            "failed_gotos": encode_failed_gotos(self.failed_gotos),
+            "pending_goto": dict(self.pending_goto) if self.pending_goto else None,
+        }
+
+    def restore(self, data: Mapping[str, Any]) -> None:
+        raw_walls = data.get("walls")
+        if isinstance(raw_walls, dict):
+            self.walls = parse_walls(raw_walls)
+        self.object_blockers = parse_object_blockers(data.get("object_blockers"))
+        raw_world = data.get("world")
+        if isinstance(raw_world, dict):
+            self.world = parse_world(raw_world)
+        self.warps = parse_warps(data.get("warps"))
+        self.tiles = parse_tiles(data.get("tiles"))
+        self.failed_gotos = parse_failed_gotos(data.get("failed_gotos"))
+        self.pending_goto = parse_pending_goto(data.get("pending_goto"))
+
+    def visited_map_ids(self) -> set[int]:
+        return set(self.world)
+
+    def discovered_connections(self, map_id: int) -> dict[str, str]:
+        entry = self.world.get(map_id)
+        if not isinstance(entry, dict):
+            return {}
+        conns = entry.get("connections")
+        if not isinstance(conns, dict):
+            return {}
+        return {
+            str(direction): str(dest)
+            for direction, dest in conns.items()
+            if isinstance(direction, str) and isinstance(dest, str)
+        }
+
+    def discovered_warps_from(self, map_id: int) -> dict[tuple[int, int], dict[str, Any]]:
+        prefix = f"{map_id},"
+        found: dict[tuple[int, int], dict[str, Any]] = {}
+        for key, dest in self.warps.items():
+            if not key.startswith(prefix):
+                continue
+            parts = key.split(",")
+            if len(parts) != 3:
+                continue
+            try:
+                tile = (int(parts[1]), int(parts[2]))
+            except ValueError:
+                continue
+            found[tile] = dict(dest)
+        return found
+
+    def discovered_topology(self) -> dict[str, Any]:
+        """Return purely discovered maps, observed connections, and observed warps."""
+        maps: dict[int, dict[str, Any]] = {}
+        for map_id, entry in self.world.items():
+            maps[map_id] = {
+                "name": str(entry.get("name") or f"map {map_id}"),
+                "visits": int(entry.get("visits") or 0),
+                "connections": self.discovered_connections(map_id),
+                "warps": self.discovered_warps_from(map_id),
+                "explored_tiles": len(self.tiles.get(map_id, ())),
+            }
+        return {"maps": maps, "warps": encode_warps(self.warps)}
+
+    def update_world(
+        self,
+        status: Mapping[str, Any],
+        *,
+        turn_counter: int = 0,
+        on_discovery: Callable[[], None] | None = None,
+        emit: Callable[[str, dict[str, Any]], Any] | None = None,
+    ) -> bool:
+        """Record the current map in structured world memory; returns True on first discovery."""
+        map_id = status.get("map_id")
+        if not isinstance(map_id, int):
+            return False
+        if status.get("game_started") is False:
+            return False
+        discovered = False
+        entry = self.world.get(map_id)
+        if entry is None:
+            discovered = True
+            entry = {
+                "name": status.get("map_name") or f"map {map_id}",
+                "first_turn": turn_counter,
+                "visits": 0,
+                "connections": {},
+            }
+            self.world[map_id] = entry
+            if on_discovery is not None:
+                on_discovery()
+            if emit is not None:
+                emit(
+                    "world_update",
+                    {
+                        "map_id": map_id,
+                        "name": entry["name"],
+                        "discovered_turn": entry["first_turn"],
+                        "known_maps": len(self.world),
+                    },
+                )
+        entry["visits"] += 1
+        conns = status.get("connections") or {}
+        if conns:
+            entry["connections"].update(conns)
+        self._mark_dirty()
+        return discovered
+
+    def format_visited_maps(self, status: Mapping[str, Any]) -> str:
+        if not self.world:
+            return ""
+        visited_names = {
+            str(entry.get("name") or "")
+            for entry in self.world.values()
+            if entry.get("name")
+        }
+        nearby: list[str] = []
+
+        def add(name: Any) -> None:
+            if (
+                isinstance(name, str)
+                and name
+                and name in visited_names
+                and name not in nearby
+            ):
+                nearby.append(name)
+
+        add(status.get("map_name"))
+        map_id = status.get("map_id")
+        if isinstance(map_id, int) and map_id in self.world:
+            add(self.world[map_id].get("name"))
+            for dest in (self.world[map_id].get("connections") or {}).values():
+                add(dest)
+        for dest in (status.get("connections") or {}).values():
+            add(dest)
+        for exit_tile in status.get("exits") or []:
+            if isinstance(exit_tile, dict):
+                add(exit_tile.get("to"))
+        count = len(self.world)
+        noun = "map" if count == 1 else "maps"
+        if nearby:
+            return f"VISITED MAPS: {count} {noun}; nearby: {', '.join(nearby)}"
+        return f"VISITED MAPS: {count} {noun}"
+
+    def remember_tile(
+        self,
+        map_id: int,
+        x: int,
+        y: int,
+        *,
+        on_discovery: Callable[[], None] | None = None,
+    ) -> bool:
+        tiles = self.tiles.setdefault(map_id, set())
+        if (x, y) in tiles:
+            return False
+        tiles.add((x, y))
+        self._mark_dirty()
+        if on_discovery is not None:
+            on_discovery()
+        return True
+
+    def used_warp_sources(self, map_id: int) -> set[tuple[int, int]]:
+        sources: set[tuple[int, int]] = set()
+        prefix = f"{map_id},"
+        for key in self.warps:
+            if not key.startswith(prefix):
+                continue
+            parts = key.split(",")
+            if len(parts) != 3:
+                continue
+            try:
+                sources.add((int(parts[1]), int(parts[2])))
+            except ValueError:
+                continue
+        return sources
+
+    def record_warp(
+        self,
+        src_map: int,
+        src_x: int,
+        src_y: int,
+        dst_map: int,
+        dst_x: int,
+        dst_y: int,
+        dst_name: str,
+        *,
+        on_discovery: Callable[[], None] | None = None,
+    ) -> bool:
+        key = f"{src_map},{src_x},{src_y}"
+        is_new = key not in self.warps
+        if is_new and on_discovery is not None:
+            on_discovery()
+        self.warps[key] = {
+            "map_id": dst_map,
+            "x": dst_x,
+            "y": dst_y,
+            "name": dst_name,
+        }
+        self._mark_dirty()
+        return is_new
+
+    def merge_live_warps(
+        self,
+        committed: Mapping[str, Any],
+        identity: dict[str, Any],
+        committed_path: Path,
+    ) -> dict[str, Any]:
+        """Merge `.live`-only learned warps onto the committed warp snapshot."""
+        raw_committed_warps = committed.get("warps")
+        committed_raw: dict[str, Any] = (
+            raw_committed_warps if isinstance(raw_committed_warps, dict) else {}
+        )
+        committed_kept = len(self.warps)
+        dropped = max(0, len(committed_raw) - committed_kept)
+
+        live_path = live_memory_path(committed_path)
+        live = load_memory_file(live_path)
+        raw_live_warps = live.get("warps") if isinstance(live, dict) else None
+        live_raw: dict[str, Any] = (
+            raw_live_warps if isinstance(raw_live_warps, dict) else {}
+        )
+        live_parsed = parse_warps(live_raw)
+        dropped += max(0, len(live_raw) - len(live_parsed))
+
+        added = 0
+        live_skip: str | None = None
+        if live is None:
+            live_skip = "missing"
+        else:
+            live_skip = geography_mismatch_reason(live, identity)
+            if live_skip is None:
+                self.warps, added = merge_learned_warps(self.warps, live_parsed)
+            else:
+                dropped += sum(1 for key in live_parsed if key not in self.warps)
+
+        if added:
+            self._mark_dirty()
+        payload: dict[str, Any] = {
+            "status": "durable_warps_merged",
+            "committed": committed_kept,
+            "live": len(live_parsed),
+            "kept": len(self.warps),
+            "added_from_live": added,
+            "dropped": dropped,
+        }
+        if live_skip:
+            payload["live_skip"] = live_skip
+        return payload
+
+    def warp_memory_tag(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        *,
+        suppress_untaken: bool = False,
+    ) -> str:
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return ""
+        learned = self.warps.get(f"{map_id},{x},{y}")
+        if not learned:
+            return "" if suppress_untaken else " not taken yet"
+        name = learned.get("name") or f"map {learned.get('map_id')}"
+        return f" used, leads to {name} ({learned['x']},{learned['y']})"
+
+    def is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:
+        if not isinstance(map_id, int):
+            return False
+        return f"{x},{y},{direction}" in self.walls.get(map_id, set())
+
+    def add_wall(self, map_id: int, x: int, y: int, direction: str) -> None:
+        wall_set = self.walls.setdefault(map_id, set())
+        if len(wall_set) < MAX_WALLS_PER_MAP:
+            wall_set.add(f"{x},{y},{direction}")
+        purge_boxed_tiles(wall_set, x, y)
+        self._mark_dirty()
+
+    def discard_wall(self, map_id: int, x: int, y: int, direction: str) -> bool:
+        wall_set = self.walls.get(map_id)
+        key = f"{x},{y},{direction}"
+        if wall_set and key in wall_set:
+            wall_set.discard(key)
+            self._mark_dirty()
+            return True
+        return False
+
+    def learned_block_count(self, map_id: Any) -> int:
+        if not isinstance(map_id, int):
+            return 0
+        return len(self.walls.get(map_id, ())) + len(
+            self.object_blockers.get(map_id, ())
+        )
+
+    def clear_map_blockers(self, map_id: int) -> None:
+        self.walls.pop(map_id, None)
+        self.object_blockers.pop(map_id, None)
+
+    def record_object_blocker(
+        self,
+        map_id: int,
+        x: int,
+        y: int,
+        occupant: Mapping[str, Any],
+    ) -> None:
+        blockers = self.object_blockers.setdefault(map_id, [])
+        slot = occupant.get("slot")
+        for entry in blockers:
+            if entry.get("x") == x and entry.get("y") == y:
+                if isinstance(slot, int) and entry.get("slot") != slot:
+                    entry["slot"] = slot
+                    self._mark_dirty()
+                return
+            if isinstance(slot, int) and entry.get("slot") == slot:
+                entry["x"] = x
+                entry["y"] = y
+                self._mark_dirty()
+                return
+        if len(blockers) >= MAX_WALLS_PER_MAP:
+            return
+        record: dict[str, Any] = {"x": x, "y": y}
+        if isinstance(slot, int):
+            record["slot"] = slot
+        blockers.append(record)
+        self._mark_dirty()
+
+    def forget_object_blocker(self, map_id: int, x: int, y: int) -> None:
+        blockers = self.object_blockers.get(map_id)
+        if not blockers:
+            return
+        kept = [
+            entry
+            for entry in blockers
+            if not (entry.get("x") == x and entry.get("y") == y)
+        ]
+        if len(kept) != len(blockers):
+            if kept:
+                self.object_blockers[map_id] = kept
+            else:
+                self.object_blockers.pop(map_id, None)
+            self._mark_dirty()
+
+    def migrate_object_walls(
+        self,
+        map_id: int,
+        objects: list[dict[str, Any]],
+        hops: Mapping[tuple[int, int, str], tuple[int, int]],
+    ) -> None:
+        walls = self.walls.get(map_id)
+        if not walls:
+            return
+        occupied = {(int(obj["x"]), int(obj["y"])): obj for obj in objects}
+        changed = False
+        for entry in list(walls):
+            try:
+                ex, ey, direction = entry.split(",")
+                dest = destination_from_hops(hops, int(ex), int(ey), direction)
+            except ValueError:
+                continue
+            occupant = occupied.get(dest) if dest is not None else None
+            if occupant is None or dest is None:
+                continue
+            walls.discard(entry)
+            self.record_object_blocker(map_id, dest[0], dest[1], occupant)
+            changed = True
+        if changed:
+            if not walls:
+                self.walls.pop(map_id, None)
+            self._mark_dirty()
+
+    def revalidate_object_blockers(
+        self,
+        map_id: int,
+        objects: list[dict[str, Any]],
+    ) -> None:
+        blockers = self.object_blockers.get(map_id)
+        if not blockers:
+            return
+        by_slot = {
+            obj["slot"]: obj
+            for obj in objects
+            if isinstance(obj.get("slot"), int)
+        }
+        by_tile = {(int(obj["x"]), int(obj["y"])): obj for obj in objects}
+        kept: list[dict[str, Any]] = []
+        seen: set[tuple[int, int]] = set()
+        changed = False
+        for entry in blockers:
+            slot = entry.get("slot")
+            live = by_slot.get(slot) if isinstance(slot, int) else None
+            if live is None:
+                entry_x = entry.get("x")
+                entry_y = entry.get("y")
+                if isinstance(entry_x, int) and isinstance(entry_y, int):
+                    live = by_tile.get((entry_x, entry_y))
+            if live is None:
+                changed = True
+                continue
+            tile = (int(live["x"]), int(live["y"]))
+            if tile in seen:
+                changed = True
+                continue
+            seen.add(tile)
+            updated: dict[str, Any] = {"x": tile[0], "y": tile[1]}
+            live_slot = live.get("slot")
+            if isinstance(live_slot, int):
+                updated["slot"] = live_slot
+            elif isinstance(slot, int):
+                updated["slot"] = slot
+            if updated != entry:
+                changed = True
+            kept.append(updated)
+        if not changed and kept == blockers:
+            return
+        if kept:
+            self.object_blockers[map_id] = kept
+        else:
+            self.object_blockers.pop(map_id, None)
+        self._mark_dirty()
+
+    def object_blocker_edges(
+        self,
+        map_id: Any,
+        objects: list[dict[str, Any]] | None,
+        hops: Mapping[tuple[int, int, str], tuple[int, int]] | None = None,
+    ) -> set[str]:
+        if not isinstance(map_id, int):
+            return set()
+        blockers = self.object_blockers.get(map_id) or []
+        tiles: set[tuple[int, int]] = set()
+        if objects is None:
+            tiles = {
+                (int(entry["x"]), int(entry["y"]))
+                for entry in blockers
+                if isinstance(entry.get("x"), int) and isinstance(entry.get("y"), int)
+            }
+        else:
+            occupied = {(int(obj["x"]), int(obj["y"])) for obj in objects}
+            for entry in blockers:
+                ex, ey = entry.get("x"), entry.get("y")
+                if (
+                    isinstance(ex, int)
+                    and isinstance(ey, int)
+                    and (ex, ey) in occupied
+                ):
+                    tiles.add((ex, ey))
+        edges: set[str] = set()
+        for ox, oy in tiles:
+            for direction, (dx, dy) in DELTA.items():
+                edges.add(f"{ox - dx},{oy - dy},{direction}")
+                edges.add(f"{ox},{oy},{direction}")
+        for (hx, hy, direction), land in (hops or {}).items():
+            if land in tiles:
+                edges.add(f"{hx},{hy},{direction}")
+        return edges
+
+    def cap_failed_gotos(self) -> None:
+        if len(self.failed_gotos) <= MAX_FAILED_GOTOS:
+            return
+        self.failed_gotos = self.failed_gotos[-MAX_FAILED_GOTOS:]
+
+    def record_failed_goto(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        *,
+        turn: int,
+        same_pocket: Callable[[int, int, int, int], bool],
+    ) -> None:
+        if not (
+            isinstance(map_id, int)
+            and isinstance(x, int)
+            and isinstance(y, int)
+            and x >= 0
+            and y >= 0
+        ):
+            return
+        for index, entry in enumerate(self.failed_gotos):
+            if (
+                entry["map_id"] == map_id
+                and entry["tx"] == tx
+                and entry["ty"] == ty
+                and same_pocket(x, y, entry["seed_x"], entry["seed_y"])
+            ):
+                entry["count"] += 1
+                entry["last_turn"] = turn
+                self.failed_gotos.append(self.failed_gotos.pop(index))
+                self._mark_dirty()
+                return
+        self.failed_gotos.append(
+            {
+                "map_id": map_id,
+                "seed_x": x,
+                "seed_y": y,
+                "tx": tx,
+                "ty": ty,
+                "count": 1,
+                "last_turn": turn,
+            }
+        )
+        self.cap_failed_gotos()
+        self._mark_dirty()
+
+    def forget_failed_goto(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        *,
+        same_pocket: Callable[[int, int, int, int], bool],
+    ) -> None:
+        if not (
+            isinstance(map_id, int)
+            and isinstance(x, int)
+            and isinstance(y, int)
+        ):
+            return
+        kept = [
+            entry
+            for entry in self.failed_gotos
+            if not (
+                entry["map_id"] == map_id
+                and entry["tx"] == tx
+                and entry["ty"] == ty
+                and same_pocket(x, y, entry["seed_x"], entry["seed_y"])
+            )
+        ]
+        if len(kept) != len(self.failed_gotos):
+            self.failed_gotos = kept
+            self._mark_dirty()
+
+    def area_failed_gotos(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        *,
+        same_pocket: Callable[[int, int, int, int], bool],
+        planner_succeeds: Callable[[int, int, int, int], bool],
+    ) -> list[dict[str, int]]:
+        if not (
+            isinstance(map_id, int)
+            and isinstance(x, int)
+            and isinstance(y, int)
+        ):
+            return []
+        kept: list[dict[str, int]] = []
+        visible: list[dict[str, int]] = []
+        changed = False
+        for entry in self.failed_gotos:
+            same_area = entry["map_id"] == map_id and same_pocket(
+                x, y, entry["seed_x"], entry["seed_y"]
+            )
+            if same_area and planner_succeeds(x, y, entry["tx"], entry["ty"]):
+                changed = True
+                continue
+            kept.append(entry)
+            if same_area:
+                visible.append(entry)
+        if changed:
+            self.failed_gotos = kept
+            self._mark_dirty()
+        return visible
+
+    def failed_goto_tag(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        *,
+        same_pocket: Callable[[int, int, int, int], bool],
+        planner_succeeds: Callable[[int, int, int, int], bool],
+    ) -> str:
+        count = 0
+        for entry in self.area_failed_gotos(
+            map_id,
+            x,
+            y,
+            same_pocket=same_pocket,
+            planner_succeeds=planner_succeeds,
+        ):
+            if entry["tx"] == tx and entry["ty"] == ty:
+                count += entry["count"]
+        if count <= 0:
+            return ""
+        return f"; goto failed {count}x from this area"
+
+    def format_failed_gotos(
+        self,
+        status: Mapping[str, Any],
+        x: Any,
+        y: Any,
+        *,
+        clock: int,
+        same_pocket: Callable[[int, int, int, int], bool],
+        planner_succeeds: Callable[[int, int, int, int], bool],
+    ) -> str:
+        listed = {
+            (exit_tile["x"], exit_tile["y"])
+            for exit_tile in (status.get("exits") or [])[:10]
+            if isinstance(exit_tile, dict)
+            and isinstance(exit_tile.get("x"), int)
+            and isinstance(exit_tile.get("y"), int)
+        }
+        others = [
+            entry
+            for entry in self.area_failed_gotos(
+                status.get("map_id"),
+                x,
+                y,
+                same_pocket=same_pocket,
+                planner_succeeds=planner_succeeds,
+            )
+            if (entry["tx"], entry["ty"]) not in listed
+        ]
+        if not others:
+            return ""
+        others.sort(
+            key=lambda entry: (
+                -entry["count"],
+                -entry["last_turn"],
+                entry["ty"],
+                entry["tx"],
+            )
+        )
+        parts = [
+            f"({entry['tx']},{entry['ty']}) failed {entry['count']}x "
+            f"({failed_goto_age(entry['last_turn'], clock)})"
+            for entry in others[:MAX_FAILED_GOTO_LINES]
+        ]
+        return "FAILED GOTOS: " + ", ".join(parts)
+
+    def clear_pending_goto(self) -> None:
+        if self.pending_goto is None:
+            return
+        self.pending_goto = None
+        self._mark_dirty()
+
+    def set_pending_goto(
+        self,
+        map_id: int,
+        tx: int,
+        ty: int,
+        x: Any,
+        y: Any,
+        result: str,
+    ) -> None:
+        if not (isinstance(x, int) and isinstance(y, int)):
+            return
+        self.pending_goto = {
+            "map_id": map_id,
+            "tx": tx,
+            "ty": ty,
+            "x": x,
+            "y": y,
+            "result": result,
+        }
+        self._mark_dirty()
+
+    def replace_pending_goto_if_new_target(
+        self, map_id: Any, tx: int, ty: int
+    ) -> None:
+        pending = self.pending_goto
+        if pending is None:
+            return
+        if pending["map_id"] == map_id and pending["tx"] == tx and pending["ty"] == ty:
+            return
+        self.clear_pending_goto()
+
+    def update_pending_goto(
+        self,
+        map_id: Any,
+        tx: int,
+        ty: int,
+        x: Any,
+        y: Any,
+        result: Mapping[str, Any],
+    ) -> None:
+        if not isinstance(map_id, int):
+            return
+        pending = self.pending_goto
+        same_target = (
+            pending is not None
+            and pending["map_id"] == map_id
+            and pending["tx"] == tx
+            and pending["ty"] == ty
+        )
+        if result.get("arrived") or result.get("arrived_adjacent"):
+            if same_target:
+                self.clear_pending_goto()
+            return
+        if result.get("entered_new_map"):
+            self.clear_pending_goto()
+            return
+        if result.get("no_path"):
+            if same_target:
+                self.set_pending_goto(map_id, tx, ty, x, y, "no_path")
+            return
+        interrupted = result.get("interrupted")
+        if isinstance(interrupted, str) and interrupted:
+            self.set_pending_goto(map_id, tx, ty, x, y, interrupted)
+
+    def sync_pending_goto(
+        self, map_id: Any, x: Any, y: Any
+    ) -> dict[str, Any] | None:
+        """Drop a pending goto that the live map or position has made obsolete."""
+        pending = self.pending_goto
+        if pending is None:
+            return None
+        if map_id != pending["map_id"]:
+            self.clear_pending_goto()
+            return None
+        if (
+            isinstance(x, int)
+            and isinstance(y, int)
+            and (x, y) == (pending["tx"], pending["ty"])
+        ):
+            self.clear_pending_goto()
+            return None
+        return pending
+
+    def format_pending_goto(self, map_id: Any, x: Any, y: Any) -> str:
+        pending = self.sync_pending_goto(map_id, x, y)
+        if pending is None:
+            return ""
+        return (
+            f"PREVIOUS NAVIGATION: target map {pending['map_id']} "
+            f"({pending['tx']},{pending['ty']}) | result: {pending['result']} | "
+            f"last position ({pending['x']},{pending['y']}) | reached: no"
+        )
