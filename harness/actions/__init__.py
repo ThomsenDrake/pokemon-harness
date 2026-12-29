@@ -136,6 +136,7 @@ from harness.actions.raw import (
 )
 from harness.actions.registry import (
     EVAL_SYSTEM_PROMPT,
+    EVAL_SYSTEM_PROMPT_BASE,
     EVAL_TOOLS,
     MEMORY_TOOL_NAMES,
     SEMANTIC_TOOLS,
@@ -181,6 +182,7 @@ __all__ = [
     "CollisionConstraints",
     "DEFAULT_WAIT_FRAMES",
     "EVAL_SYSTEM_PROMPT",
+    "EVAL_SYSTEM_PROMPT_BASE",
     "EVAL_TOOLS",
     "FACING_DIRECTIONS",
     "FRLG_OAKS_LAB_MAP_ID",

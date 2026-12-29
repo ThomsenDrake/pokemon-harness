@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from env.sprites_gen1 import adjacent_direction
 from env.text_gen1 import classify_control, in_front_target
 from harness.memory.world import DELTA
 
@@ -92,6 +93,7 @@ class RawActionEnv:
     on_guidance_interaction: Callable[[tuple[Any, Any]], None]
     party_count: Callable[[], int] | None = None
     tool_goto: Callable[[int, int], dict[str, Any]] | None = None
+    tool_goto_adjacent: Callable[[int, int], dict[str, Any]] | None = None
 
 
 class RawActionController:
@@ -312,6 +314,13 @@ class RawActionController:
                 status=st,
                 error="in battle — interact is only valid in overworld or dialogue",
             )
+        if control_before == "MENU":
+            return self._interact_payload(
+                ok=False,
+                state=state,
+                status=st,
+                error="in menu — interact is only valid in overworld or dialogue; use press to navigate menus",
+            )
 
         if (x is None) != (y is None):
             return self._interact_payload(
@@ -340,15 +349,17 @@ class RawActionController:
                     status=st,
                     error="interact coordinates must be integers",
                 )
-            if self._env.tool_goto is None:
+            goto_fn = self._env.tool_goto_adjacent or self._env.tool_goto
+            if goto_fn is None:
                 return self._interact_payload(
                     ok=False,
                     state=state,
                     status=st,
                     error="navigation unavailable for interact(x, y)",
                 )
-            start_pos = (self._env.position(st), st.get("map_id"))
-            goto_result = self._env.tool_goto(tx, ty)
+            before_map = st.get("map_id")
+            start_pos = (self._env.position(st), before_map)
+            goto_result = goto_fn(tx, ty)
             mid_state = self._env.state()
             mid_status_raw = mid_state.get("status")
             mid_status = (
@@ -358,9 +369,24 @@ class RawActionController:
             )
             mid_pokemon_raw = mid_state.get("pokemon")
             mid_pk = dict(mid_pokemon_raw) if isinstance(mid_pokemon_raw, Mapping) else {}
-            mid_pos = (self._env.position(mid_status), mid_status.get("map_id"))
+            mx, my = self._env.position(mid_status)
+            mid_map = mid_status.get("map_id")
+            mid_pos = ((mx, my), mid_map)
             moved = mid_pos != start_pos
             mid_control = mid_status.get("control") or classify_control(mid_pk, mid_status)
+            mid_facing_raw = mid_status.get("facing")
+            mid_facing = (
+                mid_facing_raw
+                if isinstance(mid_facing_raw, str) and mid_facing_raw
+                else self._env.facing_direction()
+            )
+            is_adjacent_facing = (
+                mid_map == before_map
+                and isinstance(mx, int)
+                and isinstance(my, int)
+                and abs(mx - tx) + abs(my - ty) == 1
+                and adjacent_direction(mx, my, tx, ty) == mid_facing
+            )
 
             abort_reason: str | None = None
             if goto_result.get("error"):
@@ -374,7 +400,7 @@ class RawActionController:
                 abort_reason = str(
                     goto_result.get("interrupted") or "interrupted by battle"
                 )
-            elif goto_result.get("entered_new_map"):
+            elif goto_result.get("entered_new_map") or mid_map != before_map:
                 abort_reason = "entered new map before interacting"
             elif goto_result.get("no_path"):
                 abort_reason = str(goto_result.get("message") or "no path to target")
@@ -385,14 +411,8 @@ class RawActionController:
                 or self._env.text_box_holds_control()
             ):
                 abort_reason = "dialogue or menu opened during approach"
-            elif not (
-                goto_result.get("arrived")
-                or (
-                    goto_result.get("arrived_adjacent")
-                    and goto_result.get("facing_target")
-                )
-            ):
-                abort_reason = "could not reach and face target"
+            elif not is_adjacent_facing:
+                abort_reason = "could not reach an adjacent tile facing target"
 
             if abort_reason is not None:
                 return self._interact_payload(

@@ -876,7 +876,9 @@ class NavigationController:
             "in_battle": bool(after.get("battle")),
         }
 
-    def tool_goto(self, tx: int, ty: int) -> dict[str, Any]:
+    def tool_goto(
+        self, tx: int, ty: int, *, approach_adjacent: bool = False
+    ) -> dict[str, Any]:
         """A* navigation to (tx,ty) on the current map, routing around collision and learned walls."""
         status = self._env.status()
         before_map = status.get("map_id")
@@ -901,15 +903,17 @@ class NavigationController:
         avoid_warps = warp_tiles(status)
         path_tx, path_ty = tx, ty
         approach: tuple[int, int] | None = None
-        if solid_goto_tile(status, tx, ty):
+        no_path = False
+        if approach_adjacent or solid_goto_tile(status, tx, ty):
             approach = self.goto_approach_tile(
                 status, before_map, start_x, start_y, tx, ty, avoid_warps
             )
             if approach is not None:
                 path_tx, path_ty = approach
-        no_path = False
+            elif approach_adjacent:
+                no_path = True
         seen_plans: set[tuple[Any, ...]] = set()
-        for _ in range(64):
+        for _ in range(0 if no_path else 64):
             status = self._env.status()
             if status.get("map_id") != before_map:
                 break

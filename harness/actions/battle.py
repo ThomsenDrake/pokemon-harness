@@ -59,7 +59,15 @@ _SWITCH_REJECT_RE = re.compile(
     r"(?i)(?:already out|no will to fight|can't switch)"
 )
 _CATCH_TEXT_RE = re.compile(r"(?i)(?:gotcha|was caught)")
-_SWITCH_PROMPT_TEXT_RE = re.compile(r"(?i)(?:will you change|use next|switch)")
+_SWITCH_PROMPT_TEXT_RE = re.compile(
+    r"(?i)(?:change\s+(?:#|pk|pok[eé])?mon|use\s+next\s+(?:#|pk|pok[eé])?mon|\bswitch\b)"
+)
+
+
+def _normalize_screen_text(text: Any) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    return " ".join(text.replace("/", " ").split())
 BATTLE_CHOICE_PHASES = frozenset({"faint_switch", "yes_no", "learn_move", "safari_menu"})
 BATTLE_BACK_OUT_PHASES = frozenset({"party_menu", "item_menu"})
 BATTLE_TRANSITIONAL_PHASES = frozenset(
@@ -552,22 +560,27 @@ def _battle_party_switch_submenu_index(
 
 
 def _is_battle_party_roster(
-    pokemon: Mapping[str, Any], menu: Mapping[str, Any] | None
+    pokemon: Mapping[str, Any],
+    menu: Mapping[str, Any] | None,
+    *,
+    two_option_ready: Callable[[Mapping[str, Any]], bool] = two_option_menu_ready,
 ) -> bool:
     if _battle_party_switch_submenu_index(pokemon, menu) is not None:
         return False
+    if isinstance(menu, Mapping):
+        if menu.get("kind") == "party":
+            items = menu.get("items")
+            if isinstance(items, list) and not any(
+                isinstance(i, str) and i.strip().upper() in {"SWITCH", "STATS", "SUMMARY"}
+                for i in items
+            ):
+                return True
+        return False
+    if battle_message_box_up(pokemon, two_option_ready=two_option_ready):
+        return False
     top_y = label_int(pokemon, "top_menu_y")
     top_x = label_int(pokemon, "top_menu_x")
-    if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
-        return True
-    if isinstance(menu, Mapping) and menu.get("kind") == "party":
-        items = menu.get("items")
-        if isinstance(items, list) and not any(
-            isinstance(i, str) and i.strip().upper() in {"SWITCH", "STATS", "SUMMARY"}
-            for i in items
-        ):
-            return True
-    return False
+    return top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X
 
 
 def _battle_bag_use_submenu_index(menu: Mapping[str, Any] | None) -> int | None:
@@ -583,24 +596,30 @@ def _battle_bag_use_submenu_index(menu: Mapping[str, Any] | None) -> int | None:
 
 
 def _is_battle_item_list(
-    pokemon: Mapping[str, Any], menu: Mapping[str, Any] | None
+    pokemon: Mapping[str, Any],
+    menu: Mapping[str, Any] | None,
+    *,
+    two_option_ready: Callable[[Mapping[str, Any]], bool] = two_option_menu_ready,
 ) -> bool:
     if _battle_bag_use_submenu_index(menu) is not None:
         return False
+    if isinstance(menu, Mapping):
+        if menu.get("kind") == "bag" and menu.get("scroll_offset") is not None:
+            return True
+        if menu.get("kind") not in {"bag", "menu"}:
+            return False
+    if battle_message_box_up(pokemon, two_option_ready=two_option_ready):
+        return False
     top_y = label_int(pokemon, "top_menu_y")
     top_x = label_int(pokemon, "top_menu_x")
-    if top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X:
-        return True
-    if isinstance(menu, Mapping) and menu.get("kind") == "bag" and menu.get("scroll_offset") is not None:
-        return True
-    return False
+    return top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X
 
 
 def _is_switch_yes_no(
     status: Mapping[str, Any], pokemon: Mapping[str, Any]
 ) -> bool:
-    screen_text = status.get("screen_text")
-    if isinstance(screen_text, str) and _SWITCH_PROMPT_TEXT_RE.search(screen_text):
+    normalized = _normalize_screen_text(status.get("screen_text"))
+    if normalized and _SWITCH_PROMPT_TEXT_RE.search(normalized):
         return True
     mine = active_battle_mon(status)
     if isinstance(mine, Mapping) and mine.get("hp") == 0:
@@ -1252,7 +1271,9 @@ class BattleController:
             status = state.get("status") or {}
             pokemon = state.get("pokemon") or {}
             menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
-            if not _is_battle_party_roster(pokemon, menu):
+            if not _is_battle_party_roster(
+                pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+            ):
                 return False
             cursor: int | None = None
             if isinstance(menu, Mapping) and menu.get("kind") == "party" and isinstance(menu.get("cursor"), int):
@@ -1268,7 +1289,9 @@ class BattleController:
         status = state.get("status") or {}
         pokemon = state.get("pokemon") or {}
         menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
-        if not _is_battle_party_roster(pokemon, menu):
+        if not _is_battle_party_roster(
+            pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+        ):
             return False
         final_cursor = (
             menu["cursor"]
@@ -1285,13 +1308,13 @@ class BattleController:
     ) -> tuple[dict[str, Any], dict[str, Any], bool, str | None]:
         after_state = self._env.state()
         left_stale_menu = False
-        saw_catch_text = bool(
-            isinstance(initial_screen_text, str) and _CATCH_TEXT_RE.search(initial_screen_text)
-        )
+        initial_norm = _normalize_screen_text(initial_screen_text)
+        saw_catch_text = bool(initial_norm and _CATCH_TEXT_RE.search(initial_norm))
         reject_text: str | None = (
             initial_screen_text
             if isinstance(initial_screen_text, str)
-            and (_ITEM_REJECT_RE.search(initial_screen_text) or _SWITCH_REJECT_RE.search(initial_screen_text))
+            and initial_norm
+            and (_ITEM_REJECT_RE.search(initial_norm) or _SWITCH_REJECT_RE.search(initial_norm))
             else None
         )
         for _ in range(MAX_BATTLE_RESOLVE_POLLS):
@@ -1300,28 +1323,33 @@ class BattleController:
             after_state = self._env.state()
             after = after_state.get("status") or {}
             pokemon = after_state.get("pokemon") or {}
+            menu = after.get("menu") if isinstance(after.get("menu"), Mapping) else None
             self.note_battle_wipe(after)
             self._note_live_enemy_hp(after)
             screen_text = after.get("screen_text")
-            if isinstance(screen_text, str) and screen_text:
-                if _CATCH_TEXT_RE.search(screen_text):
+            normalized_text = _normalize_screen_text(screen_text)
+            if normalized_text:
+                if _CATCH_TEXT_RE.search(normalized_text):
                     saw_catch_text = True
                 if reject_text is None and (
-                    _ITEM_REJECT_RE.search(screen_text) or _SWITCH_REJECT_RE.search(screen_text)
+                    _ITEM_REJECT_RE.search(normalized_text)
+                    or _SWITCH_REJECT_RE.search(normalized_text)
                 ):
-                    reject_text = screen_text
+                    reject_text = str(screen_text)
             phase = self.battle_phase(after_state)
             dialogue = self._battle_message_box_up(pokemon)
             party_wiped = party_all_fainted(after)
             if phase in {"ended", "blackout"} or (not after.get("battle") and not label_int(pokemon, "in_battle")):
                 break
-            if phase == "action_menu" and not dialogue:
-                if left_stale_menu:
-                    break
-                left_stale_menu = True
-                break
             if phase in BATTLE_CHOICE_PHASES:
                 break
+            if phase == "action_menu" and not dialogue:
+                break
+            live_backout_menu = isinstance(menu, Mapping) and menu.get("kind") in {"bag", "party"}
+            if dialogue and not live_backout_menu:
+                left_stale_menu = True
+                self._press_battle("A")
+                continue
             if phase in BATTLE_BACK_OUT_PHASES:
                 if stop_on_item_or_party_reject and reject_text is not None:
                     break
@@ -1397,6 +1425,14 @@ class BattleController:
                 switched_to=None,
                 state=state,
                 error="not in battle",
+            )
+        if not gen1_rom_loaded(state) or not battle_menu_labels_ready(pokemon):
+            return self._switch_result(
+                ok=False,
+                party_slot=party_slot,
+                switched_to=None,
+                state=state,
+                error="battle_switch requires a Gen 1 ROM with battle menu labels",
             )
         party = real_party(status)
         party_count = len(party)
@@ -1480,7 +1516,9 @@ class BattleController:
                     state=state,
                     error="battle ended before switching",
                 )
-            if _is_battle_party_roster(pokemon, menu):
+            if _is_battle_party_roster(
+                pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+            ):
                 opened_party = True
                 break
             if _battle_party_switch_submenu_index(pokemon, menu) is not None:
@@ -1508,10 +1546,16 @@ class BattleController:
                     state=state,
                     error=f"cannot switch during {phase}",
                 )
-            if phase in {"move_select", "item_menu"}:
+            loaded = self.active_battle_mon_loaded(state)
+            dialogue = self._battle_message_box_up(pokemon)
+            if loaded and not dialogue and phase in {"move_select", "item_menu"}:
                 self._press_battle("B")
                 continue
-            if phase == "action_menu" or battle_action_menu_open(pokemon):
+            if (
+                loaded
+                and not dialogue
+                and (phase == "action_menu" or battle_action_menu_open(pokemon))
+            ):
                 if label_int(pokemon, "top_menu_x") != BATTLE_ACTION_MENU_RIGHT_X:
                     self._press_battle("RIGHT")
                     continue
@@ -1552,8 +1596,9 @@ class BattleController:
             pokemon = state.get("pokemon") or {}
             menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
             screen_text = status.get("screen_text")
-            if isinstance(screen_text, str) and _SWITCH_REJECT_RE.search(screen_text):
-                reject_error = screen_text
+            normalized_text = _normalize_screen_text(screen_text)
+            if normalized_text and _SWITCH_REJECT_RE.search(normalized_text):
+                reject_error = str(screen_text)
                 break
             switch_idx = _battle_party_switch_submenu_index(pokemon, menu)
             if switch_idx is not None:
@@ -1568,7 +1613,9 @@ class BattleController:
                     break
                 self._press_battle("DOWN" if sub_cursor < switch_idx else "UP", frames=15)
                 continue
-            if not _is_battle_party_roster(pokemon, menu):
+            if not _is_battle_party_roster(
+                pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+            ):
                 switch_committed = True
                 break
             self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
@@ -1585,7 +1632,8 @@ class BattleController:
         after_state, _after_status, _saw_catch, flush_reject = self._flush_battle_semantic_turn(
             stop_on_item_or_party_reject=True,
         )
-        if flush_reject is not None and _SWITCH_REJECT_RE.search(flush_reject):
+        flush_reject_norm = _normalize_screen_text(flush_reject)
+        if flush_reject is not None and _SWITCH_REJECT_RE.search(flush_reject_norm):
             return self._switch_result(
                 ok=False,
                 party_slot=party_slot,
@@ -1636,8 +1684,11 @@ class BattleController:
             if self._env.should_stop():
                 return
             state = self._env.state()
+            pokemon = state.get("pokemon") or {}
             phase = self.battle_phase(state)
-            if phase in {"action_menu", "ended", "blackout"}:
+            if phase in {"ended", "blackout"}:
+                return
+            if phase == "action_menu" and not self._battle_message_box_up(pokemon):
                 return
             if phase in {"party_menu", "item_menu", "move_select"}:
                 self._press_battle("B")
@@ -1668,6 +1719,17 @@ class BattleController:
                 caught=False,
                 state=state,
                 error="not in battle",
+            )
+        if not gen1_rom_loaded(state) or not battle_menu_labels_ready(pokemon):
+            return self._use_item_result(
+                ok=False,
+                item=cleaned_name,
+                target_slot=target_slot,
+                bag_qty_before=0,
+                bag_qty_after=0,
+                caught=False,
+                state=state,
+                error="battle_use_item requires a Gen 1 ROM with battle menu labels",
             )
         if not cleaned_name:
             return self._use_item_result(
@@ -1814,7 +1876,9 @@ class BattleController:
                     state=state,
                     error="battle ended before opening item menu",
                 )
-            if _is_battle_item_list(pokemon, menu):
+            if _is_battle_item_list(
+                pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+            ):
                 opened_item_menu = True
                 break
             if phase in BATTLE_CHOICE_PHASES:
@@ -1828,10 +1892,16 @@ class BattleController:
                     state=state,
                     error=f"cannot use item during {phase}",
                 )
-            if phase in {"move_select", "party_menu"}:
+            loaded = self.active_battle_mon_loaded(state)
+            dialogue = self._battle_message_box_up(pokemon)
+            if loaded and not dialogue and phase in {"move_select", "party_menu"}:
                 self._press_battle("B")
                 continue
-            if phase == "action_menu" or battle_action_menu_open(pokemon):
+            if (
+                loaded
+                and not dialogue
+                and (phase == "action_menu" or battle_action_menu_open(pokemon))
+            ):
                 if label_int(pokemon, "top_menu_x") == BATTLE_ACTION_MENU_RIGHT_X:
                     self._press_battle("LEFT")
                     continue
@@ -1864,7 +1934,9 @@ class BattleController:
             status = state.get("status") or {}
             pokemon = state.get("pokemon") or {}
             menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
-            if not _is_battle_item_list(pokemon, menu):
+            if not _is_battle_item_list(
+                pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+            ):
                 break
             raw_scroll = (
                 menu.get("scroll_offset")
@@ -1942,11 +2014,12 @@ class BattleController:
             menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
             phase = self.battle_phase(state)
             screen_text = status.get("screen_text")
-            if isinstance(screen_text, str):
-                if _CATCH_TEXT_RE.search(screen_text):
+            normalized_text = _normalize_screen_text(screen_text)
+            if normalized_text:
+                if _CATCH_TEXT_RE.search(normalized_text):
                     saw_catch_early = True
-                if _ITEM_REJECT_RE.search(screen_text):
-                    early_reject = screen_text
+                if _ITEM_REJECT_RE.search(normalized_text):
+                    early_reject = str(screen_text)
 
             use_idx = _battle_bag_use_submenu_index(menu)
             if use_idx is not None:
@@ -1961,7 +2034,13 @@ class BattleController:
                     self._press_battle("DOWN" if sub_cursor < use_idx else "UP", frames=15)
                 continue
 
-            if _is_battle_party_roster(pokemon, menu) or phase in {"party_menu", "faint_switch"}:
+            dialogue = self._battle_message_box_up(pokemon)
+            party_roster_live = _is_battle_party_roster(
+                pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+            )
+            if party_roster_live or (
+                not dialogue and phase in {"party_menu", "faint_switch"}
+            ):
                 if parsed_target is None:
                     self._back_out_to_action_menu()
                     now = self._env.state()
@@ -1992,8 +2071,12 @@ class BattleController:
                 item_committed = True
                 break
 
-            if not _is_battle_item_list(pokemon, menu) or (
-                bag_item_quantity(status, canonical_name, item_id) < bag_qty_before
+            if (
+                dialogue
+                or not _is_battle_item_list(
+                    pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+                )
+                or bag_item_quantity(status, canonical_name, item_id) < bag_qty_before
             ):
                 item_committed = True
                 break

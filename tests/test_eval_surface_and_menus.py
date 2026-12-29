@@ -22,6 +22,7 @@ from env.text_gen1 import (
 )
 from harness.actions import (
     EVAL_SYSTEM_PROMPT,
+    EVAL_SYSTEM_PROMPT_BASE,
     EVAL_TOOLS,
     SEMANTIC_TOOL_NAMES,
     SYSTEM_PROMPT,
@@ -863,7 +864,13 @@ def test_eval_vs_stream_llm_messages_and_tool_schemas_exclude_take_starter_and_c
         strategy_prompt=False,
         guidance_mode="chapter",
     )
-    assert system_prompt_for_config(strategy_off_chapter_cfg) == EVAL_SYSTEM_PROMPT
+    assert system_prompt_for_config(strategy_off_chapter_cfg) == EVAL_SYSTEM_PROMPT_BASE
+    assert (
+        system_prompt_for_config(
+            strategy_off_chapter_cfg.with_overrides(semantic_actions=True)
+        )
+        == EVAL_SYSTEM_PROMPT
+    )
     assert tool_schemas_for_config(strategy_off_chapter_cfg) == filter_tool_schemas(
         EVAL_TOOLS, exclude=SEMANTIC_TOOL_NAMES
     )

@@ -24,6 +24,7 @@ from harness.actions import (
     BATTLE_PARTY_MENU_Y,
     BIT_TRAINER_BATTLE,
     EVAL_SYSTEM_PROMPT,
+    EVAL_SYSTEM_PROMPT_BASE,
     EVAL_TOOLS,
     SEMANTIC_TOOL_NAMES,
     TEXT_BOX_MESSAGE,
@@ -37,6 +38,7 @@ from harness.actions import (
     normalize_item_name,
     parse_text_tool_call,
     parse_text_tool_calls,
+    system_prompt_for_config,
     tool_names,
     tool_schemas_for_config,
 )
@@ -1020,3 +1022,319 @@ def test_config_flag_schemas_manifest_text_recovery_and_free_same_turn_memory() 
     assert [a["tool"] for a in actions] == ["update_memory", "battle_switch"]
     assert actions[1]["result"]["ok"] is True
     assert actions[1]["result"]["switched_to"] == "Pidgey"
+
+
+class _StaleWramSemanticBattle(_FakeSemanticBattle):
+    """Models real Gen 1 stale WRAM coords during PrintText animations and intro."""
+
+    def __init__(
+        self,
+        *,
+        stale_top_y: int = 0,
+        stale_top_x: int = 0,
+        stale_max_item: int = 0,
+        delayed_ball_decrement: bool = False,
+        stale_party_on_medicine: bool = False,
+        wrapped_no_effect: bool = False,
+        my_loaded: bool = True,
+        rom_filename: str = "pokered.gb",
+        omit_menu_labels: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.stale_top_y = stale_top_y
+        self.stale_top_x = stale_top_x
+        self.stale_max_item = stale_max_item
+        self.delayed_ball_decrement = delayed_ball_decrement
+        self.stale_party_on_medicine = stale_party_on_medicine
+        self.wrapped_no_effect = wrapped_no_effect
+        self.my_loaded = my_loaded
+        self.rom_filename = rom_filename
+        self.omit_menu_labels = omit_menu_labels
+        self._pending_ball_item: dict[str, Any] | None = None
+
+    def state(self) -> dict[str, Any]:
+        payload = super().state()
+        payload["rom"] = {"filename": self.rom_filename}
+        pokemon = payload["pokemon"]
+        if self.phase in {"text", "intro"} and self.in_battle:
+            pokemon["text_state"] = TEXT_BOX_MESSAGE
+            pokemon["top_menu_y"] = self.stale_top_y
+            pokemon["top_menu_x"] = self.stale_top_x
+            pokemon["max_menu_item"] = self.stale_max_item
+            payload["status"]["menu"] = None
+        if not self.my_loaded and payload["status"].get("battle"):
+            payload["status"]["battle"].pop("my", None)
+        if self.omit_menu_labels:
+            for key in ("menu_state", "max_menu_item", "top_menu_x", "top_menu_y"):
+                pokemon[key] = None
+        return payload
+
+    def press(self, button: str) -> None:
+        if self.phase == "intro":
+            self.presses.append(button)
+            if button == "A":
+                self.my_loaded = True
+                self.phase = "action"
+                self.screen_text = None
+            return
+        if (
+            self.phase == "item"
+            and button == "A"
+            and self.delayed_ball_decrement
+        ):
+            live_items = [item for item in self.bag if item["quantity"] > 0]
+            idx = self.bag_scroll + self.bag_cursor
+            if idx < len(live_items) and normalize_item_name(live_items[idx]["name"]) == "pokeball":
+                self.presses.append(button)
+                self._pending_ball_item = live_items[idx]
+                self.stale_top_y = BATTLE_ITEM_MENU_Y
+                self.stale_top_x = BATTLE_ITEM_MENU_X
+                self.stale_max_item = 3
+                self.phase = "text"
+                self.screen_text = "RED used / POKE BALL!"
+                if self.catch_succeeds:
+                    self.text_steps = [
+                        ("text", f"Gotcha! / {self.enemy_species} was / caught!"),
+                        ("ended", ""),
+                    ]
+                else:
+                    self.text_steps = [
+                        ("text", "Shoot! It was / so close too!"),
+                        ("action", ""),
+                    ]
+                return
+        if (
+            self.phase == "item_party"
+            and button == "A"
+            and self.pending_item is not None
+            and (self.stale_party_on_medicine or self.wrapped_no_effect)
+        ):
+            self.presses.append(button)
+            self.stale_top_y = BATTLE_PARTY_MENU_Y
+            self.stale_top_x = BATTLE_PARTY_MENU_X
+            self.stale_max_item = len(self.party) - 1
+            if self.wrapped_no_effect:
+                self.phase = "text"
+                self.screen_text = "It won't have any / effect."
+                self.text_steps = [("item", "")]
+            else:
+                self.pending_item["quantity"] -= 1
+                mon = self.party[self.party_cursor]
+                mon["hp"] = min(mon["max_hp"], mon["hp"] + 20)
+                self.phase = "text"
+                self.screen_text = f"{mon['nickname']} / recovered by 20!"
+                self.text_steps = [("action", "")]
+            return
+        if self.phase == "text" and button == "A" and self._pending_ball_item is not None:
+            self._pending_ball_item["quantity"] -= 1
+            if self.catch_succeeds:
+                self.pokedex_owned += 1
+            self._pending_ball_item = None
+        super().press(button)
+
+
+def test_regression_1_poke_ball_catch_and_miss_with_stale_bag_wram_coords() -> None:
+    catch_sim = _StaleWramSemanticBattle(
+        kind="wild",
+        start="action",
+        catch_succeeds=True,
+        delayed_ball_decrement=True,
+    )
+    catch_res = _battle_ctrl(catch_sim).battle_use_item("Poke Ball")
+    assert catch_res["ok"] is True
+    assert catch_res["caught"] is True
+    assert catch_res["battle_ended"] is True
+    assert catch_res["bag_qty_before"] == 5
+    assert catch_res["bag_qty_after"] == 4
+    assert catch_res["phase"] == "ended"
+
+    miss_sim = _StaleWramSemanticBattle(
+        kind="wild",
+        start="action",
+        catch_succeeds=False,
+        delayed_ball_decrement=True,
+    )
+    miss_res = _battle_ctrl(miss_sim).battle_use_item("Poke Ball")
+    assert miss_res["ok"] is True
+    assert miss_res["caught"] is False
+    assert miss_res["battle_ended"] is False
+    assert miss_res["bag_qty_before"] == 5
+    assert miss_res["bag_qty_after"] == 4
+    assert miss_res["phase"] == "action_menu"
+
+
+def test_regression_2_medicine_stale_party_wram_and_wrapped_no_effect_text() -> None:
+    heal_sim = _StaleWramSemanticBattle(
+        kind="wild",
+        start="action",
+        stale_party_on_medicine=True,
+    )
+    heal_res = _battle_ctrl(heal_sim).battle_use_item("Potion", target_slot=1)
+    assert heal_res["ok"] is True
+    assert heal_res["bag_qty_before"] == 3
+    assert heal_res["bag_qty_after"] == 2
+    assert heal_res["phase"] == "action_menu"
+    assert heal_sim.party[0]["hp"] == 26
+
+    reject_sim = _StaleWramSemanticBattle(
+        kind="wild",
+        start="action",
+        wrapped_no_effect=True,
+    )
+    reject_res = _battle_ctrl(reject_sim).battle_use_item("Potion", target_slot=2)
+    assert reject_res["ok"] is False
+    assert "It won't have any / effect." in reject_res["error"]
+    assert reject_res["bag_qty_before"] == 3
+    assert reject_res["bag_qty_after"] == 3
+    assert reject_res["phase"] == "action_menu"
+
+
+def test_regression_3_non_gen1_rom_and_missing_labels_rejected_with_zero_presses() -> None:
+    for rom_name, omit_labels in (("pokefirered.gba", False), ("pokered.gb", True)):
+        sw_sim = _StaleWramSemanticBattle(
+            start="action", rom_filename=rom_name, omit_menu_labels=omit_labels
+        )
+        sw_res = _battle_ctrl(sw_sim).battle_switch(2)
+        assert sw_res["ok"] is False
+        assert "Gen 1" in sw_res["error"]
+        assert sw_sim.presses == []
+
+        item_sim = _StaleWramSemanticBattle(
+            start="action", rom_filename=rom_name, omit_menu_labels=omit_labels
+        )
+        item_res = _battle_ctrl(item_sim).battle_use_item("Potion", target_slot=1)
+        assert item_res["ok"] is False
+        assert "Gen 1" in item_res["error"]
+        assert item_sim.presses == []
+
+
+def test_regression_4_trainer_shift_prompt_with_player_name_and_line_wrap() -> None:
+    sim = _FakeSemanticBattle(
+        kind="trainer",
+        start="yes_no",
+        screen_text="Will RED / change #MON?",
+        active_slot=1,
+    )
+    res = _battle_ctrl(sim).battle_switch(2)
+    assert res["ok"] is True
+    assert res["switched_to"] == "Pidgey"
+    assert res["active_pokemon"] == "Pidgey"
+
+
+def test_regression_5_stale_action_menu_coords_during_intro_and_dialogue() -> None:
+    intro_sw = _StaleWramSemanticBattle(
+        start="intro",
+        my_loaded=False,
+        stale_top_y=BATTLE_ACTION_MENU_Y,
+        stale_top_x=BATTLE_ACTION_MENU_LEFT_X,
+        stale_max_item=1,
+        screen_text="Wild RATTATA / appeared!",
+    )
+    res_sw = _battle_ctrl(intro_sw).battle_switch(2)
+    assert res_sw["ok"] is True
+    assert res_sw["active_pokemon"] == "Pidgey"
+    assert intro_sw.presses[0] == "A"
+
+    intro_item = _StaleWramSemanticBattle(
+        start="intro",
+        my_loaded=False,
+        stale_top_y=BATTLE_ACTION_MENU_Y,
+        stale_top_x=BATTLE_ACTION_MENU_LEFT_X,
+        stale_max_item=1,
+        screen_text="Wild RATTATA / appeared!",
+    )
+    res_item = _battle_ctrl(intro_item).battle_use_item("Potion", target_slot=1)
+    assert res_item["ok"] is True
+    assert res_item["bag_qty_after"] == 2
+    assert intro_item.presses[0] == "A"
+
+    mid_dialogue_sw = _StaleWramSemanticBattle(
+        start="text",
+        my_loaded=True,
+        stale_top_y=BATTLE_ACTION_MENU_Y,
+        stale_top_x=BATTLE_ACTION_MENU_LEFT_X,
+        stale_max_item=1,
+        screen_text="Enemy RATTATA / used TACKLE!",
+    )
+    mid_dialogue_sw.text_steps = [("action", "")]
+    res_mid = _battle_ctrl(mid_dialogue_sw).battle_switch(2)
+    assert res_mid["ok"] is True
+    assert mid_dialogue_sw.presses[0] == "A"
+
+
+def test_regression_6_interact_walkable_tile_stops_adjacent_and_faces_target() -> None:
+    agent = make_agent()
+    walkable_game = GridGame(5, 5, start=(2, 4), blocked=set())
+    walkable_game.facing = 0x00
+    pressed: list[str] = []
+
+    def do_press(button: str) -> None:
+        pressed.append(button)
+        walkable_game.press(button)
+
+    with (
+        patch.object(agent, "state", side_effect=walkable_game.state),
+        patch.object(agent, "press", side_effect=do_press),
+        patch.object(agent, "sequence", side_effect=walkable_game.sequence),
+    ):
+        res = agent._tool_interact(2, 2)
+
+    assert res["ok"] is True
+    assert (walkable_game.x, walkable_game.y) == (2, 3)
+    assert res["pos"]["x"] == 2 and res["pos"]["y"] == 3
+    assert res["facing"] == "UP"
+    assert pressed[-1] == "A"
+
+    onto_game = _FakeOverworldGame(x=2, y=4, facing=0x04)
+
+    def bad_goto_walks_onto(tx: int, ty: int) -> dict[str, Any]:
+        onto_game.x, onto_game.y = tx, ty
+        return {"arrived": True, "entered_new_map": False, "in_battle": False}
+
+    onto_ctrl, _ = _make_raw_for_interact(onto_game, goto_fn=bad_goto_walks_onto)
+    onto_res = onto_ctrl.tool_interact(2, 2)
+    assert onto_res["ok"] is False
+    assert "adjacent" in onto_res["error"]
+    assert onto_game.presses == []
+
+
+def test_regression_7_interact_rejects_menu_control_with_zero_presses() -> None:
+    menu_game = _FakeOverworldGame(
+        control="MENU",
+        menu={"kind": "yes_no", "cursor": 0, "selected": "YES", "items": ["YES", "NO"]},
+        screen_text="Give a nickname to SQUIRTLE?",
+    )
+    ctrl, _ = _make_raw_for_interact(menu_game)
+    res = ctrl.tool_interact()
+    assert res["ok"] is False
+    assert "in menu" in res["error"]
+    assert menu_game.presses == []
+
+
+def test_regression_8_text_recovery_named_xy_args_preserve_order() -> None:
+    assert parse_text_tool_call("interact(y=9, x=5)") == ("interact", {"x": 5, "y": 9})
+    assert parse_text_tool_call("interact(x=5, y=9)") == ("interact", {"x": 5, "y": 9})
+    assert parse_text_tool_call("goto(y=9, x=5)") == ("goto", {"x": 5, "y": 9})
+
+
+def test_regression_9_eval_prompt_and_schemas_omit_semantic_tools_when_disabled() -> None:
+    disabled_cfg = HarnessConfig.eval_preset(semantic_actions=False, model="openai/gpt-5-nano")
+    enabled_cfg = HarnessConfig.eval_preset(semantic_actions=True, model="openai/gpt-5-nano")
+
+    disabled_prompt = system_prompt_for_config(disabled_cfg)
+    enabled_prompt = system_prompt_for_config(enabled_cfg)
+    assert disabled_prompt == EVAL_SYSTEM_PROMPT_BASE
+    assert enabled_prompt == EVAL_SYSTEM_PROMPT
+    for tool_name in SEMANTIC_TOOL_NAMES:
+        assert f"{tool_name}(" not in disabled_prompt
+        assert f"{tool_name}(" in enabled_prompt
+
+    disabled_schemas = tool_schemas_for_config(disabled_cfg)
+    assert SEMANTIC_TOOL_NAMES.isdisjoint(set(tool_names(disabled_schemas)))
+
+    m_disabled = build_run_manifest(disabled_cfg, resolved_model="openai/gpt-5-nano", git_sha="abc", git_dirty=False)
+    m_enabled = build_run_manifest(enabled_cfg, resolved_model="openai/gpt-5-nano", git_sha="abc", git_dirty=False)
+    assert m_disabled["system_prompt_sha256"] != m_enabled["system_prompt_sha256"]
+    assert m_disabled["tool_schemas_sha256"] != m_enabled["tool_schemas_sha256"]
+    assert m_disabled["comparability_hash"] != m_enabled["comparability_hash"]

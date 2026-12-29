@@ -437,6 +437,9 @@ class PokemonRunner(PokemonAgent):
                 on_guidance_interaction=lambda key: self._meta.guidance.interaction(key),
                 party_count=lambda: self._party_count(),
                 tool_goto=lambda tx, ty: self._tool_goto(tx, ty),
+                tool_goto_adjacent=lambda tx, ty: self._nav.tool_goto(
+                    tx, ty, approach_adjacent=True
+                ),
             )
         )
         self._tools = ToolRegistry(

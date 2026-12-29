@@ -55,6 +55,36 @@ direction or press A.
 - Use note() to record discoveries worth remembering (exits found, NPC hints, plans).
 """
 
+EVAL_SYSTEM_PROMPT_BASE = """\
+You are playing Pokemon through an emulator. Base every action on the screenshot \
+and structured observation provided each turn.
+
+World and observation format:
+- The overworld is a tile grid with coordinates (x,y); y increases DOWNWARD (UP decreases y).
+- LOCATION reports the current map and player tile (x,y).
+- CONTROL is OVERWORLD, DIALOGUE, MENU, or BATTLE.
+- FACING and IN FRONT identify the player's direction and adjacent tile or object.
+- ON-SCREEN TEXT shows decoded text currently drawn in an open box.
+- ACTIVE MENU shows the active menu kind, 0-based cursor index, selected item, and visible entries.
+- LAST INPUT reports the measured state change from the previous tool call.
+- EXITS lists warp tiles on the current map and their known destinations (`unknown` until traversed).
+- CONNECTIONS lists outdoor map edges and their known neighbors (`unknown` until crossed).
+- VISIBLE OBJECTS lists nearby sprites and interactable fixtures on the current map.
+- KNOWN WALLS lists directions from nearby tiles that previously did not move.
+- KNOWN FACTS lists auto-recorded game facts that invalidate when state changes.
+- PLAN and NOTES are your persistent working memory across turns.
+
+Tools and turn contract:
+- Call one game tool per turn; plain text alone takes no action. You may call update_memory in the same turn alongside one game tool without spending a turn.
+- move(direction, steps): walk 1-8 tiles in one direction.
+- goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
+- press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
+- battle_move(slot): select move slot 1-4 during battle.
+- run_away(): attempt to flee a wild battle.
+- update_memory(plan, note_op, note_index, note_text): update PLAN and/or edit NOTES at 0 game frames.
+- note(text, op, index): add, replace, or delete entries in your NOTES scratchpad.
+"""
+
 EVAL_SYSTEM_PROMPT = """\
 You are playing Pokemon through an emulator. Base every action on the screenshot \
 and structured observation provided each turn.
@@ -96,6 +126,8 @@ def _use_eval_surface(config: HarnessConfig | None) -> bool:
 
 def system_prompt_for_config(config: HarnessConfig | None = None) -> str:
     if _use_eval_surface(config):
+        if config is not None and not config.semantic_actions:
+            return EVAL_SYSTEM_PROMPT_BASE
         return EVAL_SYSTEM_PROMPT
     return SYSTEM_PROMPT
 
@@ -378,6 +410,7 @@ _BATTLE_USE_ITEM_KW_RE = re.compile(
     r"""(?P<bare>-?\d+|[A-Za-z0-9 .'\-éÉ]+))""",
     re.IGNORECASE,
 )
+_XY_KW_RE = re.compile(r"\b(?P<key>[xy])\s*[:=]\s*(?P<val>-?\d+)\b", re.IGNORECASE)
 _NOTE_CALL_RE = re.compile(r"\bnote\s*\(", re.IGNORECASE)
 _UPDATE_MEMORY_CALL_RE = re.compile(r"\bupdate_memory\s*\(", re.IGNORECASE)
 _NOTE_KW_RE = re.compile(
@@ -532,6 +565,20 @@ def _parse_battle_use_item_text_args(raw: str) -> dict[str, Any] | None:
     return out
 
 
+def _parse_xy_text_args(raw: str) -> dict[str, Any] | None:
+    named: dict[str, int] = {}
+    for match in _XY_KW_RE.finditer(raw):
+        named[match.group("key").lower()] = int(match.group("val"))
+    if "x" in named and "y" in named:
+        return {"x": named["x"], "y": named["y"]}
+    if named:
+        return dict(named)
+    nums = re.findall(r"-?\d+", raw)
+    if len(nums) >= 2:
+        return {"x": int(nums[0]), "y": int(nums[1])}
+    return None
+
+
 def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
     raw = raw.strip()
     if name == "note":
@@ -558,13 +605,11 @@ def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
     except (json.JSONDecodeError, ValueError):
         pass
     if name == "goto":
-        nums = re.findall(r"-?\d+", raw)
-        if len(nums) >= 2:
-            return {"x": int(nums[0]), "y": int(nums[1])}
+        parsed_xy = _parse_xy_text_args(raw)
+        if parsed_xy is not None and "x" in parsed_xy and "y" in parsed_xy:
+            return parsed_xy
     elif name == "interact":
-        nums = re.findall(r"-?\d+", raw)
-        if len(nums) >= 2:
-            return {"x": int(nums[0]), "y": int(nums[1])}
+        return _parse_xy_text_args(raw)
     elif name == "battle_move":
         nums = re.findall(r"-?\d+", raw)
         if nums:
