@@ -25,7 +25,7 @@ import json
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from dotenv import load_dotenv
 
@@ -36,7 +36,6 @@ from env.nav_graph import (
     format_outside_warp,
     query_reachability,
 )
-from env.pokered_names import MOVE_NAMES
 from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction, sprite_label
 from env.text_gen1 import (
     classify_control,
@@ -45,6 +44,45 @@ from env.text_gen1 import (
     text_box_open,
 )
 from harness import PokemonAgent
+from harness.actions.battle import (
+    BATTLE_ACTION_MENU_RIGHT_X,
+    BATTLE_ACTION_MENU_Y,
+    BATTLE_BACK_OUT_PHASES,
+    BATTLE_CHOICE_PHASES,
+    BATTLE_FORGET_MENU_X,
+    BATTLE_FORGET_MENU_Y,
+    BATTLE_ITEM_MENU_X,
+    BATTLE_ITEM_MENU_Y,
+    BATTLE_LEARN_MENU_X,
+    BATTLE_LEARN_MENU_Y,
+    BATTLE_MENU_SETTLE_FRAMES,
+    BATTLE_MOVE_MENU_X,
+    BATTLE_MOVE_MENU_Y,
+    BATTLE_PARTY_MENU_X,
+    BATTLE_PARTY_MENU_Y,
+    BATTLE_SAFARI_MENU_LEFT_X,
+    BATTLE_SAFARI_MENU_RIGHT_X,
+    BATTLE_TRANSITIONAL_PHASES,
+    MAX_BATTLE_MENU_POLLS,
+    MAX_BATTLE_MOVE_ATTEMPTS,
+    MAX_BATTLE_MOVE_CURSOR_STEPS,
+    MAX_BATTLE_RESOLVE_POLLS,
+    PAD_A,
+    PAD_B,
+    STRUGGLE_MOVE_ID,
+    TEXT_BOX_MESSAGE,
+    TEXT_BOX_TWO_OPTION,
+    TWO_OPTION_CHOSE_FIRST,
+    TWO_OPTION_CHOSE_SECOND,
+    BattleController,
+    BattleEnv,
+    money_halved,
+    party_all_fainted,
+    party_fully_healed,
+    party_has_living,
+    real_party,
+    two_option_menu_ready,
+)
 from harness.config import HarnessConfig, build_run_manifest, file_sha256
 from harness.durable_memory import (
     DEFAULT_MEMORY_INTERVAL_SEC,
@@ -260,65 +298,6 @@ WARP_SETTLE_STABLE_READS_NO_FLAGS = 10
 # pret constants/ram_constants.asm wStatusFlags7. CheckFightingMapTrainers sets
 # this when a trainer spots the player, before DisplayTextID and wIsInBattle.
 BIT_TRAINER_BATTLE = 1 << 3
-# pret DisplayBattleMenu / MoveSelectionMenu. The FIGHT list cursor is 1-based:
-# wCurrentMenuItem = wPlayerMoveListIndex+1, wMaxMenuItem = num_moves+1.
-# pokeblue.sym: wTopMenuItemY cc24, wTopMenuItemX cc25, wCurrentMenuItem cc26,
-# wMaxMenuItem cc28, wPlayerMoveListIndex cc2e, wPlayerSelectedMove ccdc.
-BATTLE_ACTION_MENU_Y = 0x0E
-BATTLE_ACTION_MENU_RIGHT_X = 0x0F
-# pret DisplayBattleMenu safari columns: left X=1, right X=$0d. BALL is the
-# top-left item. Safari encounters never load wBattleMon.
-BATTLE_SAFARI_MENU_LEFT_X = 0x01
-BATTLE_SAFARI_MENU_RIGHT_X = 0x0D
-BATTLE_MOVE_MENU_Y = 0x0C
-BATTLE_MOVE_MENU_X = 0x05
-# pret PartyMenuInit / DisplayListMenuID / MoveSelectionMenu .relearnmenu
-BATTLE_PARTY_MENU_Y = 0x01
-BATTLE_PARTY_MENU_X = 0x00
-BATTLE_ITEM_MENU_Y = 0x04
-BATTLE_ITEM_MENU_X = 0x05
-BATTLE_LEARN_MENU_Y = 0x07
-BATTLE_LEARN_MENU_X = 0x05
-# pret TryingToLearn forget list: Y=8, X=5, 0-based cursor, max=wNumMovesMinusOne.
-BATTLE_FORGET_MENU_Y = 0x08
-BATTLE_FORGET_MENU_X = 0x05
-# pret constants/menu_constants.asm. PrintText writes MESSAGE_BOX; DisplayBattleMenu
-# writes BATTLE_MENU_TEMPLATE. Gen 1 keeps hWY=0 for the whole battle, so window_y
-# cannot tell dialogue from the next input menu. The forget list leaves MESSAGE_BOX
-# set, so learn-move coordinates still count as an input prompt.
-# DisplayTwoOptionMenu writes TWO_OPTION_MENU and waits on A/B.
-TEXT_BOX_MESSAGE = 0x01
-TEXT_BOX_TWO_OPTION = 0x14
-PAD_A = 0x01
-PAD_B = 0x02
-# pret constants/menu_constants.asm two-option exit methods. DisplayTwoOptionMenu
-# zeros wMenuExitMethod before HandleMenuInput and writes 1/2 after the choice.
-TWO_OPTION_CHOSE_FIRST = 1
-TWO_OPTION_CHOSE_SECOND = 2
-BATTLE_MENU_SETTLE_FRAMES = 20
-MAX_BATTLE_MENU_POLLS = 48
-MAX_BATTLE_MOVE_CURSOR_STEPS = 8
-MAX_BATTLE_MOVE_ATTEMPTS = 2
-MAX_BATTLE_RESOLVE_POLLS = 32
-BATTLE_CHOICE_PHASES = frozenset({"faint_switch", "yes_no", "learn_move", "safari_menu"})
-BATTLE_BACK_OUT_PHASES = frozenset({"party_menu", "item_menu"})
-BATTLE_TRANSITIONAL_PHASES = frozenset(
-    {
-        "intro",
-        "text",
-        "resolving",
-        "faint_switch",
-        "party_menu",
-        "item_menu",
-        "yes_no",
-        "learn_move",
-        "safari_menu",
-        "blackout",
-    }
-)
-# pret constants/move_constants.asm: STRUGGLE is move 165. AnyMoveToSelect writes
-# it to wPlayerSelectedMove and skips the FIGHT list when every move is unusable.
-STRUGGLE_MOVE_ID = 165
 
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
@@ -830,13 +809,9 @@ class GymAgent(PokemonAgent):
         self._recent_events: list[str] = []
         self._wild_battles: dict[str, int] = {"won": 0, "fled": 0}
         self._event_prev: dict[str, Any] | None = None
-        # Set while a battle tool sees the whole party at 0 HP.
-        self._battle_wipe_seen = False
-        self._last_enemy_hp: int | None = None
         # Cached multi-map reachability for the current observation/goto.
         self._nav_cache_key: tuple[Any, ...] | None = None
         self._nav_cache: dict[str, Any] | None = None
-        self._run_confirmed = False
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -853,6 +828,16 @@ class GymAgent(PokemonAgent):
         self._stall_turns = resolved_config.stall_turns
         self._last_ms_count = 0
         self._stall_base_turn = 0
+        self._battle = BattleController(
+            BattleEnv(
+                state=lambda: self.state(),
+                status=lambda: self._status(),
+                press=lambda button: self.press(button),
+                sequence=lambda steps: self.sequence(steps),
+                should_stop=lambda: self.should_stop(),
+                two_option_menu_ready=lambda pokemon: self._two_option_menu_ready(pokemon),
+            )
+        )
         self._autoplay = AutoplayController(
             resolved_config,
             AutoplayEnv(
@@ -2261,79 +2246,29 @@ class GymAgent(PokemonAgent):
 
     @staticmethod
     def _real_party(status: dict[str, Any] | None) -> list[dict[str, Any]]:
-        party = (status or {}).get("party") or []
-        return [mon for mon in party if isinstance(mon, dict) and (mon.get("level") or 0) >= 1]
+        return real_party(status)
 
     @classmethod
     def _party_all_fainted(cls, status: dict[str, Any] | None) -> bool:
-        party = cls._real_party(status)
-        return bool(party) and all((mon.get("hp") or 0) == 0 for mon in party)
+        return party_all_fainted(status)
 
     @classmethod
     def _party_has_living(cls, status: dict[str, Any] | None) -> bool:
-        return any((mon.get("hp") or 0) > 0 for mon in cls._real_party(status))
+        return party_has_living(status)
 
     @staticmethod
     def _party_fully_healed(party: list[dict[str, Any]]) -> bool:
-        if not party:
-            return False
-        return all(
-            isinstance(mon.get("hp"), int)
-            and isinstance(mon.get("max_hp"), int)
-            and mon["max_hp"] > 0
-            and mon["hp"] == mon["max_hp"]
-            for mon in party
-        )
+        return party_fully_healed(party)
 
     def _note_battle_wipe(self, status: dict[str, Any] | None) -> None:
-        if self._party_all_fainted(status):
-            self._battle_wipe_seen = True
+        self._battle.note_battle_wipe(status)
 
     @staticmethod
     def _money_halved(before: Any, after: Any) -> bool:
-        return (
-            isinstance(before, int)
-            and isinstance(after, int)
-            and before > 0
-            and after == before // 2
-        )
+        return money_halved(before, after)
 
     def _blackout_after_battle(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
-        wiped = (
-            self._battle_wipe_seen
-            or self._party_all_fainted(before)
-            or self._party_all_fainted(after)
-        )
-        money_halved = self._money_halved(before.get("money"), after.get("money"))
-        map_changed = (
-            before.get("map_id") != after.get("map_id") and after.get("map_id") is not None
-        )
-        # Oak's Lab rival loss heals the starter in place with no money drop.
-        if (
-            wiped
-            and self._party_has_living(after)
-            and not money_halved
-            and not map_changed
-            and before.get("money") == after.get("money")
-        ):
-            return False
-        if wiped or self._party_all_fainted(after):
-            return True
-        after_party = self._real_party(after)
-        before_party = self._real_party(before)
-        if money_halved and (map_changed or self._party_fully_healed(after_party)):
-            return True
-        before_money, after_money = before.get("money"), after.get("money")
-        if (
-            map_changed
-            and self._party_fully_healed(after_party)
-            and not self._party_fully_healed(before_party)
-            and isinstance(before_money, int)
-            and isinstance(after_money, int)
-            and after_money < before_money
-        ):
-            return True
-        return False
+        return self._battle.blackout_after_battle(before, after)
 
     def _battle_end_outcome(
         self,
@@ -2344,30 +2279,13 @@ class GymAgent(PokemonAgent):
         last_enemy_hp: Any = None,
         run_confirmed: bool = False,
     ) -> str:
-        if after.get("battle"):
-            return "ended"
-        if self._blackout_after_battle(before, after):
-            return "blackout"
-        result = after.get("battle_result")
-        alive = self._party_has_living(after) or (
-            not self._real_party(after) and self._party_has_living(before)
+        return self._battle.battle_end_outcome(
+            before,
+            after,
+            via_run=via_run,
+            last_enemy_hp=last_enemy_hp,
+            run_confirmed=run_confirmed,
         )
-        if result == 1:
-            return "ended"
-        if via_run:
-            # Wild Teleport leaves wBattleResult unchanged, so a leftover 2
-            # from an earlier run or catch is not evidence of this escape.
-            newly_ran = result == 2 and before.get("battle_result") != 2
-            if alive and (run_confirmed or newly_ran):
-                return "escaped"
-            return "ended"
-        if result == 0 and (last_enemy_hp == 0 or last_enemy_hp is None):
-            return "won" if alive else "ended"
-        if last_enemy_hp == 0 and alive:
-            return "won"
-        if alive and result is None and last_enemy_hp in (0, None):
-            return "won"
-        return "ended"
 
     def _event_snapshot(
         self, status: dict[str, Any], x: Any, y: Any
@@ -5022,9 +4940,6 @@ class GymAgent(PokemonAgent):
             "in_battle": bool(after.get("battle")),
         }
 
-    def _menu_cursor(self) -> int | None:
-        return (self.state().get("pokemon") or {}).get("menu_state")
-
     def _party_count(self) -> int:
         """Raw wPartyCount byte (not the level-gated 'real' count).
 
@@ -5078,788 +4993,38 @@ class GymAgent(PokemonAgent):
             "in_battle": bool(status.get("battle")),
         }
 
-    def _battle_menu_labels_ready(self, pokemon: dict[str, Any]) -> bool:
-        return all(
-            self._label_int(pokemon, key) is not None
-            for key in ("menu_state", "max_menu_item", "top_menu_x", "top_menu_y")
-        )
+    @property
+    def _battle_wipe_seen(self) -> bool:
+        return self._battle.battle_wipe_seen
 
-    def _active_battle_mon(self, status: dict[str, Any] | None) -> dict[str, Any] | None:
-        battle = (status or {}).get("battle")
-        if not isinstance(battle, dict):
-            return None
-        mine = battle.get("my")
-        return mine if isinstance(mine, dict) else None
+    @_battle_wipe_seen.setter
+    def _battle_wipe_seen(self, value: bool) -> None:
+        self._battle.battle_wipe_seen = value
 
-    def _active_battle_mon_loaded(self, state: dict[str, Any] | None = None) -> bool:
-        status = (state or self.state()).get("status") or {}
-        mine = self._active_battle_mon(status)
-        if mine is None:
-            return False
-        return bool(mine.get("species") or mine.get("moves") or mine.get("hp") is not None)
+    @property
+    def _last_enemy_hp(self) -> int | None:
+        return self._battle.last_enemy_hp
 
-    def _battle_text_box_up(self, pokemon: dict[str, Any]) -> bool:
-        font_loaded = self._label_int(pokemon, "font_loaded")
-        window_y = self._label_int(pokemon, "window_y")
-        if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
-            return True
-        return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
+    @_last_enemy_hp.setter
+    def _last_enemy_hp(self, value: int | None) -> None:
+        self._battle.last_enemy_hp = value
 
-    def _battle_input_menu_bytes(self, pokemon: dict[str, Any]) -> bool:
-        top_y = self._label_int(pokemon, "top_menu_y")
-        top_x = self._label_int(pokemon, "top_menu_x")
-        max_item = self._label_int(pokemon, "max_menu_item")
-        if self._battle_action_menu_open(pokemon) or self._battle_move_menu_open(pokemon):
-            return True
-        if top_x == BATTLE_LEARN_MENU_X and top_y in {BATTLE_LEARN_MENU_Y, BATTLE_FORGET_MENU_Y}:
-            return True
-        if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
-            return True
-        if top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X:
-            return True
-        return self._two_option_menu_ready(pokemon)
+    @property
+    def _run_confirmed(self) -> bool:
+        return self._battle.run_confirmed
 
-    def _battle_message_box_up(self, pokemon: dict[str, Any]) -> bool:
-        """True when pret PrintText owns the battle dialogue box.
-
-        Live battles keep hWY at 0, so the window stays visible at the next
-        menu. wTextBoxID is MESSAGE_BOX during PrintText. Snapshots without
-        that label fall back to font/window only when no input menu is up.
-        """
-        text_state = self._label_int(pokemon, "text_state")
-        if isinstance(text_state, int):
-            return text_state == TEXT_BOX_MESSAGE
-        if self._battle_input_menu_bytes(pokemon):
-            return False
-        return self._battle_text_box_up(pokemon)
+    @_run_confirmed.setter
+    def _run_confirmed(self, value: bool) -> None:
+        self._battle.run_confirmed = value
 
     def _battle_phase(self, state: dict[str, Any] | None = None) -> str:
-        """Classify the live Gen 1 battle from RAM/menu bytes.
-
-        Phases: intro, text, action_menu, move_select, party_menu, item_menu,
-        resolving, faint_switch, yes_no, learn_move, safari_menu, ended, blackout.
-        """
-        state = state if state is not None else self.state()
-        status = state.get("status") or {}
-        pokemon = state.get("pokemon") or {}
-        battle = status.get("battle") if isinstance(status.get("battle"), dict) else None
-        in_battle = bool(battle) or bool(self._label_int(pokemon, "in_battle"))
-        if not in_battle:
-            if self._party_all_fainted(status) or self._battle_wipe_seen:
-                return "blackout"
-            return "ended"
-
-        top_y = self._label_int(pokemon, "top_menu_y")
-        top_x = self._label_int(pokemon, "top_menu_x")
-        max_item = self._label_int(pokemon, "max_menu_item")
-        mine = self._active_battle_mon(status)
-        my_hp = mine.get("hp") if isinstance(mine, dict) else None
-        my_loaded = self._active_battle_mon_loaded(state)
-        # Safari Zone never loads wBattleMon. The live BALL/BAIT/ROCK/RUN menu
-        # must not be classified as intro, or battle_move would confirm BALL.
-        if self._safari_battle_menu_open(pokemon) and not self._battle_message_box_up(pokemon):
-            return "safari_menu"
-        # TWO_OPTION_MENU is input-ready even after a faint ("Use next POKéMON?")
-        # and after a catch nickname prompt. Classify it before intro/faint text.
-        if self._two_option_menu_ready(pokemon):
-            return "yes_no"
-        # pret sets wIsInBattle before wBattleMon. Leftover FIGHT bytes from the
-        # previous encounter are not a live menu until the active mon is loaded.
-        if not my_loaded:
-            return "intro"
-
-        if (
-            top_x == BATTLE_LEARN_MENU_X
-            and top_y in {BATTLE_LEARN_MENU_Y, BATTLE_FORGET_MENU_Y}
-            and isinstance(max_item, int)
-            and max_item >= 2
-        ):
-            return "learn_move"
-        if self._battle_move_menu_open(pokemon):
-            if self._label_int(pokemon, "move_menu_type") == 2:
-                return "learn_move"
-            return "move_select"
-        if self._battle_action_menu_open(pokemon):
-            return "action_menu"
-        if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
-            if (not my_loaded) or my_hp == 0:
-                return "faint_switch"
-            return "party_menu"
-        if top_y == BATTLE_ITEM_MENU_Y and top_x == BATTLE_ITEM_MENU_X:
-            return "item_menu"
-
-        if my_hp == 0:
-            return "faint_switch" if top_y == BATTLE_PARTY_MENU_Y else "text"
-        enemy_hp = battle.get("enemy_hp") if isinstance(battle, dict) else None
-        if enemy_hp == 0:
-            return "text"
-        if self._battle_text_box_up(pokemon):
-            return "text"
-        if (max_item or 0) == 0 and (top_y or 0) == 0:
-            # Live RAM always exposes font/window labels. Cleared menus with
-            # those labels idle are mid-animation; missing labels are text.
-            if (
-                self._label_int(pokemon, "font_loaded") is None
-                and self._label_int(pokemon, "window_y") is None
-            ):
-                return "text"
-            return "resolving"
-        return "text"
-
-    def _slot_pp(self, battle: dict[str, Any] | None, slot: int) -> int | None:
-        entry = self._battle_move_entry(battle or {}, slot)
-        if not entry:
-            return None
-        pp = entry.get("pp")
-        return pp if isinstance(pp, int) else None
-
-    def _battle_pp_dropped(self, slot: int, before_pp: int | None) -> bool:
-        if not isinstance(before_pp, int):
-            return False
-        after_pp = self._slot_pp(self._status().get("battle") or {}, slot)
-        return isinstance(after_pp, int) and after_pp < before_pp
-
-    def _battle_turn_resolved(
-        self,
-        *,
-        slot: int,
-        before_pp: int | None,
-        before_enemy: Any,
-        before_mine: Any,
-        committed: bool,
-    ) -> bool:
-        """True when the selected move's PP dropped or the turn otherwise finished."""
-        if self._battle_pp_dropped(slot, before_pp):
-            return True
-        state = self.state()
-        status = state.get("status") or {}
-        phase = self._battle_phase(state)
-        if phase in {"ended", "blackout"}:
-            return committed
-        if not committed:
-            return False
-        if phase in {"action_menu", "faint_switch", "yes_no", "learn_move"}:
-            return True
-        battle = status.get("battle") or {}
-        enemy_hp = battle.get("enemy_hp")
-        my_hp = (battle.get("my") or {}).get("hp")
-        if isinstance(before_enemy, int) and isinstance(enemy_hp, int) and enemy_hp != before_enemy:
-            return True
-        if isinstance(before_mine, int) and isinstance(my_hp, int) and my_hp != before_mine:
-            return True
-        return False
-
-    def _battle_transition_result(self, slot: int, phase: str) -> dict[str, Any]:
-        return {
-            "status": "in_transition",
-            "phase": phase,
-            "used_slot": slot,
-            "battle_over": False,
-        }
-
-    def _battle_yes_no_result(self, slot: int) -> dict[str, Any]:
-        """Factual result when a YES/NO box is waiting. Does not answer it."""
-        return {
-            "status": "yes_no",
-            "phase": "yes_no",
-            "used_slot": slot,
-            "battle_over": False,
-        }
-
-    def _battle_choice_or_transition_result(self, slot: int, phase: str) -> dict[str, Any]:
-        if phase == "yes_no":
-            return self._battle_yes_no_result(slot)
-        return self._battle_transition_result(slot, phase)
-
-    def _battle_move_menu_open(self, pokemon: dict[str, Any]) -> bool:
-        cursor = self._label_int(pokemon, "menu_state")
-        max_item = self._label_int(pokemon, "max_menu_item")
-        return (
-            self._label_int(pokemon, "top_menu_y") == BATTLE_MOVE_MENU_Y
-            and self._label_int(pokemon, "top_menu_x") == BATTLE_MOVE_MENU_X
-            and isinstance(cursor, int)
-            and cursor >= 1
-            and isinstance(max_item, int)
-            and max_item >= 2
-        )
-
-    def _battle_action_menu_open(self, pokemon: dict[str, Any]) -> bool:
-        return (
-            bool(self._label_int(pokemon, "in_battle"))
-            and self._label_int(pokemon, "top_menu_y") == BATTLE_ACTION_MENU_Y
-            and self._label_int(pokemon, "max_menu_item") == 1
-            and not self._safari_battle_menu_open(pokemon)
-        )
-
-    def _safari_battle_menu_open(self, pokemon: dict[str, Any]) -> bool:
-        return (
-            bool(self._label_int(pokemon, "in_battle"))
-            and self._label_int(pokemon, "top_menu_y") == BATTLE_ACTION_MENU_Y
-            and self._label_int(pokemon, "max_menu_item") == 1
-            and self._label_int(pokemon, "top_menu_x")
-            in {BATTLE_SAFARI_MENU_LEFT_X, BATTLE_SAFARI_MENU_RIGHT_X}
-        )
-
-    def _press_battle(self, button: str, frames: int = BATTLE_MENU_SETTLE_FRAMES) -> None:
-        self.press(button)
-        self.sequence([{"type": "wait", "frames": frames}])
-
-    def _battle_move_entry(self, battle: dict[str, Any], slot: int) -> dict[str, Any] | None:
-        for move in (battle.get("my") or {}).get("moves") or []:
-            if move.get("slot") == slot:
-                return move
-        return None
-
-    def _read_selected_battle_move(self, pokemon: dict[str, Any]) -> tuple[int | None, int | None, str | None]:
-        move_id = self._label_int(pokemon, "player_selected_move")
-        if not move_id:
-            move_id = self._label_int(pokemon, "player_move_num") or None
-        index = self._label_int(pokemon, "player_move_list_index")
-        slot = index + 1 if isinstance(index, int) and index >= 0 else None
-        if move_id == STRUGGLE_MOVE_ID:
-            # Struggle is not a FIGHT-list slot; the remembered index is stale.
-            slot = None
-        name = MOVE_NAMES.get(move_id) if isinstance(move_id, int) and move_id else None
-        return move_id, slot, name
-
-    def _fight_committed_struggle(self, pokemon: dict[str, Any], battle: dict[str, Any]) -> bool:
-        if self._label_int(pokemon, "player_selected_move") == STRUGGLE_MOVE_ID:
-            return True
-        moves = (battle.get("my") or {}).get("moves") or []
-        return bool(moves) and all(not move.get("pp") for move in moves)
-
-    def _open_gen1_fight_menu(self) -> str:
-        """Drive the battle to the FIGHT list from the live phase.
-
-        Returns ``moves`` when the 1-based list is up, ``struggle`` when FIGHT
-        already committed Struggle, ``transition`` when a choice/intro phase
-        still owns the screen, ``ended`` if the battle flag cleared, or
-        ``failed`` if the list never appeared.
-        """
-        fight_opened = False
-        for _ in range(MAX_BATTLE_MENU_POLLS):
-            if self.should_stop():
-                return "failed"
-            state = self.state()
-            pokemon = state.get("pokemon") or {}
-            battle = (state.get("status") or {}).get("battle") or {}
-            phase = self._battle_phase(state)
-            loaded = self._active_battle_mon_loaded(state)
-            if phase in {"ended", "blackout"}:
-                return "ended"
-            if loaded and (phase == "move_select" or self._battle_move_menu_open(pokemon)):
-                return "moves"
-            if fight_opened:
-                # FIGHT was confirmed. Struggle never opens the list; waiting
-                # is the only safe action until the turn resolves.
-                if self._fight_committed_struggle(pokemon, battle):
-                    return "struggle"
-                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
-                continue
-            if loaded and (phase == "action_menu" or self._battle_action_menu_open(pokemon)):
-                if self._label_int(pokemon, "top_menu_x") == BATTLE_ACTION_MENU_RIGHT_X:
-                    self._press_battle("LEFT")
-                    continue
-                cursor = self._label_int(pokemon, "menu_state")
-                if cursor == 1:
-                    self._press_battle("UP")
-                    continue
-                if cursor == 0:
-                    self._press_battle("A")
-                    fight_opened = True
-                    continue
-                self._press_battle("UP")
-                continue
-            if phase in BATTLE_CHOICE_PHASES:
-                return "transition"
-            if phase in BATTLE_BACK_OUT_PHASES:
-                # Living-mon PKMN/ITEM menus can be closed; faint-switch cannot.
-                self._press_battle("B")
-                continue
-            if phase in {"intro", "text", "resolving"}:
-                # A advances intro/faint/level-up text. After FIGHT is confirmed
-                # the fight_opened branch waits instead, so A cannot re-select.
-                self._press_battle("A")
-                continue
-            self._press_battle("A")
-        state = self.state()
-        pokemon = state.get("pokemon") or {}
-        battle = (state.get("status") or {}).get("battle") or {}
-        phase = self._battle_phase(state)
-        if self._active_battle_mon_loaded(state) and (
-            phase == "move_select" or self._battle_move_menu_open(pokemon)
-        ):
-            return "moves"
-        if fight_opened and self._fight_committed_struggle(pokemon, battle):
-            return "struggle"
-        if phase in {"ended", "blackout"}:
-            return "ended"
-        if phase in BATTLE_TRANSITIONAL_PHASES or not self._active_battle_mon_loaded(state):
-            return "transition"
-        return "failed"
-
-    def _move_fight_cursor(self, slot: int) -> bool:
-        for _ in range(MAX_BATTLE_MOVE_CURSOR_STEPS):
-            pokemon = self.state().get("pokemon") or {}
-            if not self._battle_move_menu_open(pokemon):
-                return False
-            cursor = self._label_int(pokemon, "menu_state")
-            if cursor == slot:
-                return True
-            if not isinstance(cursor, int):
-                return False
-            self._press_battle("DOWN" if cursor < slot else "UP", frames=15)
-        pokemon = self.state().get("pokemon") or {}
-        return (
-            self._battle_move_menu_open(pokemon)
-            and self._label_int(pokemon, "menu_state") == slot
-        )
-
-    def _tool_battle_move_legacy(self, slot: int) -> dict[str, Any]:
-        """Fire Red / unlabeled fallback: previous open-loop FIGHT presses."""
-        status = self._status()
-        battle = status.get("battle") or {}
-        before_enemy = battle.get("enemy_hp")
-        before_mine = (battle.get("my") or {}).get("hp")
-        self._battle_wipe_seen = False
-        self._run_confirmed = False
-        self._last_enemy_hp = before_enemy if isinstance(before_enemy, int) else None
-        self._note_battle_wipe(status)
-        for button in ("B", "UP", "LEFT"):
-            self.press(button)
-            self.sequence([{"type": "wait", "frames": 20}])
-        self.press("A")
-        self.sequence([{"type": "wait", "frames": 30}])
-        cursor = self._menu_cursor()
-        target = slot - 1
-        if isinstance(cursor, int) and 0 <= cursor <= 3:
-            delta = target - cursor
-            button = "DOWN" if delta > 0 else "UP"
-            for _ in range(abs(delta)):
-                self.press(button)
-                self.sequence([{"type": "wait", "frames": 15}])
-        self.press("A")
-        self.sequence([{"type": "wait", "frames": 300}])
-        self.press("A")
-        self.sequence([{"type": "wait", "frames": 120}])
-        after = self._status()
-        self._note_battle_wipe(after)
-        if after.get("battle"):
-            enemy_hp = (after.get("battle") or {}).get("enemy_hp")
-            if isinstance(enemy_hp, int):
-                self._last_enemy_hp = enemy_hp
-        if not after.get("battle"):
-            for _ in range(3):
-                self.press("A")
-                self.sequence([{"type": "wait", "frames": 60}])
-            after = self._status()
-            self._note_battle_wipe(after)
-        after_battle = after.get("battle") or {}
-        result = {
-            "used_slot": slot,
-            "battle_over": not after.get("battle"),
-            "enemy_hp": after_battle.get("enemy_hp"),
-            "enemy_hp_before": before_enemy,
-            "my_hp": (after_battle.get("my") or {}).get("hp"),
-            "my_hp_before": before_mine,
-        }
-        if result["battle_over"]:
-            result["outcome"] = self._battle_end_outcome(
-                status, after, via_run=False, last_enemy_hp=self._last_enemy_hp
-            )
-            result["hint"] = "battle ended — press A a few times to clear messages, then continue"
-        return result
-
-    def _live_battle_move(self, slot: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        battle = self._status().get("battle") or {}
-        return battle, self._battle_move_entry(battle, slot)
-
-    def _reject_open_fight_list(self, slot: int, error: str, wanted: dict[str, Any] | None) -> dict[str, Any]:
-        self._press_battle("B")
-        pokemon = self.state().get("pokemon") or {}
-        move_id, selected_slot, selected_name = self._read_selected_battle_move(pokemon)
-        result = {
-            "error": error,
-            "used_slot": slot,
-            "selected_slot": selected_slot,
-            "selected_move": selected_name or (wanted or {}).get("name"),
-            "selected_move_id": move_id,
-        }
-        return result
-
-    def _note_live_enemy_hp(self, status: dict[str, Any] | None) -> None:
-        battle = (status or {}).get("battle") or {}
-        enemy_hp = battle.get("enemy_hp")
-        if isinstance(enemy_hp, int):
-            self._last_enemy_hp = enemy_hp
-
-    def _flush_battle_turn(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Wait out the committed turn from live phase, without a second FIGHT."""
-        after_state = self.state()
-        left_stale_menu = False
-        for _ in range(MAX_BATTLE_RESOLVE_POLLS):
-            if self.should_stop():
-                break
-            after_state = self.state()
-            after = after_state.get("status") or {}
-            pokemon = after_state.get("pokemon") or {}
-            self._note_battle_wipe(after)
-            self._note_live_enemy_hp(after)
-            phase = self._battle_phase(after_state)
-            dialogue = self._battle_message_box_up(pokemon)
-            party_wiped = self._party_all_fainted(after)
-            leftover_fight = phase in {"action_menu", "move_select"}
-            choice_prompt = phase in BATTLE_CHOICE_PHASES or phase in BATTLE_BACK_OUT_PHASES
-            if dialogue or party_wiped or not leftover_fight:
-                left_stale_menu = True
-            if phase == "ended" or (phase == "blackout" and not after.get("battle")):
-                break
-            # Shared FIGHT/action bytes linger after confirm. PrintText then
-            # sets wTextBoxID to MESSAGE_BOX while those bytes are still stale.
-            if leftover_fight and dialogue:
-                self.press("A")
-                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
-                continue
-            if leftover_fight and not left_stale_menu:
-                # Struggle / slot-confirm pause: wait; do not treat as the next menu.
-                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
-                continue
-            if left_stale_menu and leftover_fight and not dialogue:
-                # Next live action menu. The battle window stays visible here.
-                break
-            if choice_prompt:
-                # Faint/switch, learn-move, YES/NO, PKMN/ITEM stay for the model.
-                # The forget list keeps wTextBoxID=MESSAGE_BOX, so this wins over A.
-                break
-            if (
-                dialogue
-                or party_wiped
-                or phase in {"text", "resolving", "intro"}
-                or (
-                    not self._battle_action_menu_open(pokemon)
-                    and not self._battle_move_menu_open(pokemon)
-                )
-            ):
-                self.press("A")
-                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
-                continue
-            self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
-        after = after_state.get("status") or {}
-        self._note_battle_wipe(after)
-        self._note_live_enemy_hp(after)
-        if not after.get("battle"):
-            for _ in range(3):
-                after_state = self.state()
-                if self._two_option_menu_ready(after_state.get("pokemon") or {}):
-                    break
-                self.press("A")
-                self.sequence([{"type": "wait", "frames": 60}])
-            after_state = self.state()
-            after = after_state.get("status") or {}
-            self._note_battle_wipe(after)
-            self._note_live_enemy_hp(after)
-        return after_state, after
-
-    def _battle_move_result(
-        self,
-        *,
-        slot: int,
-        wanted: dict[str, Any] | None,
-        before_enemy: Any,
-        before_mine: Any,
-        after_state: dict[str, Any],
-        after: dict[str, Any],
-        struggle: bool = False,
-        before_status: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        after_battle = after.get("battle") or {}
-        move_id, selected_slot, selected_name = self._read_selected_battle_move(
-            after_state.get("pokemon") or {}
-        )
-        if struggle:
-            move_id = move_id or STRUGGLE_MOVE_ID
-            selected_name = selected_name or "Struggle"
-            selected_slot = None
-        result = {
-            "used_slot": slot,
-            "selected_slot": selected_slot,
-            "selected_move": selected_name,
-            "selected_move_id": move_id,
-            "battle_over": not after.get("battle"),
-            "enemy_hp": after_battle.get("enemy_hp"),
-            "enemy_hp_before": before_enemy,
-            "my_hp": (after_battle.get("my") or {}).get("hp"),
-            "my_hp_before": before_mine,
-        }
-        if struggle:
-            result["struggle"] = True
-        elif selected_slot != slot or (
-            wanted and wanted.get("name") and selected_name and selected_name != wanted.get("name")
-        ):
-            result["mismatch"] = True
-        if result["battle_over"]:
-            result["outcome"] = self._battle_end_outcome(
-                before_status or {},
-                after,
-                via_run=False,
-                last_enemy_hp=self._last_enemy_hp,
-            )
-            result["hint"] = "battle ended — press A a few times to clear messages, then continue"
-        return result
+        return self._battle.battle_phase(state)
 
     def _tool_battle_move(self, slot: int) -> dict[str, Any]:
-        slot = max(1, min(4, int(slot)))
-        status = self._status()
-        battle = status.get("battle")
-        if not battle:
-            return {"error": "not in battle"}
-        before_enemy = battle.get("enemy_hp")
-        before_mine = (battle.get("my") or {}).get("hp")
-        before_pp = self._slot_pp(battle, slot)
-        self._battle_wipe_seen = False
-        self._run_confirmed = False
-        self._last_enemy_hp = before_enemy if isinstance(before_enemy, int) else None
-        self._note_battle_wipe(status)
-
-        state = self.state()
-        pokemon = state.get("pokemon") or {}
-        if not self._gen1_rom_loaded(state) or not self._battle_menu_labels_ready(pokemon):
-            return self._tool_battle_move_legacy(slot)
-
-        phase = self._battle_phase(state)
-        if phase == "yes_no" or self._two_option_menu_ready(pokemon):
-            return self._battle_yes_no_result(slot)
-        if phase in BATTLE_CHOICE_PHASES:
-            return self._battle_transition_result(slot, phase)
-
-        last_error = "fight menu did not open"
-        wanted: dict[str, Any] | None = None
-        committed_struggle = False
-        committed = False
-
-        def _already_used() -> bool:
-            return self._battle_turn_resolved(
-                slot=slot,
-                before_pp=before_pp,
-                before_enemy=before_enemy,
-                before_mine=before_mine,
-                committed=committed,
-            )
-
-        for _ in range(MAX_BATTLE_MOVE_ATTEMPTS):
-            if committed or _already_used():
-                committed = True
-                break
-            outcome = self._open_gen1_fight_menu()
-            if outcome == "struggle":
-                committed_struggle = True
-                committed = True
-                break
-            if outcome == "ended":
-                committed = committed or _already_used()
-                break
-            if outcome == "transition":
-                if committed or _already_used():
-                    committed = True
-                    break
-                return self._battle_choice_or_transition_result(slot, self._battle_phase())
-            if outcome != "moves":
-                if committed or _already_used():
-                    committed = True
-                    break
-                last_error = "fight menu did not open"
-                if not self._active_battle_mon_loaded():
-                    return self._battle_choice_or_transition_result(slot, self._battle_phase())
-                continue
-            # Intro sets wIsInBattle before wBattleMon is loaded. Leftover FIGHT
-            # bytes must not stall the tool; retry so intro text can advance.
-            if not self._active_battle_mon_loaded():
-                continue
-            battle, wanted = self._live_battle_move(slot)
-            if before_pp is None:
-                before_pp = self._slot_pp(battle, slot)
-                if before_enemy is None:
-                    before_enemy = battle.get("enemy_hp")
-                if before_mine is None:
-                    before_mine = (battle.get("my") or {}).get("hp")
-            if wanted is None:
-                return self._reject_open_fight_list(slot, f"no move in slot {slot}", None)
-            if not wanted.get("pp"):
-                name = wanted.get("name") or "move"
-                return self._reject_open_fight_list(slot, f"{name} has no PP left", wanted)
-            if not self._move_fight_cursor(slot):
-                if _already_used():
-                    committed = True
-                    break
-                last_error = "could not move cursor to requested slot"
-                self._press_battle("B")
-                continue
-            pokemon = self.state().get("pokemon") or {}
-            cursor = self._label_int(pokemon, "menu_state")
-            hovered_id = self._label_int(pokemon, "player_selected_move")
-            if cursor != slot or not self._battle_move_menu_open(pokemon):
-                if _already_used():
-                    committed = True
-                    break
-                last_error = "cursor did not match requested slot"
-                self._press_battle("B")
-                continue
-            expected_name = wanted.get("name")
-            hovered_name = MOVE_NAMES.get(hovered_id) if hovered_id else None
-            if hovered_name and expected_name and hovered_name != expected_name:
-                if _already_used():
-                    committed = True
-                    break
-                last_error = "highlighted move did not match requested slot"
-                self._press_battle("B")
-                continue
-            battle, wanted = self._live_battle_move(slot)
-            if wanted is None or not wanted.get("pp"):
-                name = (wanted or {}).get("name") or "move"
-                return self._reject_open_fight_list(slot, f"{name} has no PP left", wanted)
-            self._press_battle("A")  # use the verified move
-            committed = True
-            for _settle in range(MAX_BATTLE_MOVE_CURSOR_STEPS):
-                pokemon = self.state().get("pokemon") or {}
-                cursor = self._label_int(pokemon, "menu_state")
-                if _already_used() or not self._battle_move_menu_open(pokemon):
-                    break
-                # pret SelectMenuItem decrements to a 0-based index on confirm.
-                # A live FIGHT list stays 1-based on the requested slot.
-                if cursor != slot:
-                    break
-                self.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
-            pokemon = self.state().get("pokemon") or {}
-            cursor = self._label_int(pokemon, "menu_state")
-            if (
-                self._battle_move_menu_open(pokemon)
-                and cursor == slot
-                and not _already_used()
-            ):
-                # SelectMenuItem saved the slot, then rejected 0 PP / disabled
-                # and reopened MoveSelectionMenu. Do not report the move as used.
-                committed = False
-                last_error = "move selection was rejected"
-                continue
-            break
-        else:
-            if committed or _already_used():
-                committed = True
-            elif not self._active_battle_mon_loaded() or self._battle_phase() in BATTLE_TRANSITIONAL_PHASES:
-                return self._battle_choice_or_transition_result(slot, self._battle_phase())
-            else:
-                pokemon = self.state().get("pokemon") or {}
-                move_id, selected_slot, selected_name = self._read_selected_battle_move(pokemon)
-                return {
-                    "error": last_error,
-                    "used_slot": slot,
-                    "selected_slot": selected_slot,
-                    "selected_move": selected_name,
-                    "selected_move_id": move_id,
-                }
-
-        after_state, after = self._flush_battle_turn()
-        after_pokemon = after_state.get("pokemon") or {}
-        used = committed_struggle or _already_used() or self._battle_pp_dropped(slot, before_pp)
-        if (
-            not used
-            and after.get("battle")
-            and self._battle_move_menu_open(after_pokemon)
-        ):
-            move_id, selected_slot, selected_name = self._read_selected_battle_move(after_pokemon)
-            return {
-                "error": "move selection was rejected",
-                "used_slot": slot,
-                "selected_slot": selected_slot,
-                "selected_move": selected_name,
-                "selected_move_id": move_id,
-            }
-        if not used and after.get("battle") and not committed:
-            phase = self._battle_phase(after_state)
-            if phase in BATTLE_TRANSITIONAL_PHASES:
-                return self._battle_choice_or_transition_result(slot, phase)
-        return self._battle_move_result(
-            slot=slot,
-            wanted=wanted,
-            before_enemy=before_enemy,
-            before_mine=before_mine,
-            after_state=after_state,
-            after=after,
-            struggle=committed_struggle,
-            before_status=status,
-        )
+        return self._battle.battle_move(slot)
 
     def _tool_run_away(self) -> dict[str, Any]:
-        status = self._status()
-        battle = status.get("battle")
-        if not battle:
-            return {"error": "not in battle"}
-        if battle.get("kind") == "trainer":
-            return {"error": "cannot run from a trainer battle — fight with battle_move"}
-        pokemon = self.state().get("pokemon") or {}
-        if self._two_option_menu_ready(pokemon) or self._battle_phase() == "yes_no":
-            # B would choose NO on a live YES/NO box. Leave the prompt for the model.
-            return {
-                "status": "yes_no",
-                "phase": "yes_no",
-                "escaped": False,
-                "battle_over": False,
-            }
-        before = status
-        self._battle_wipe_seen = False
-        self._run_confirmed = False
-        self._last_enemy_hp = battle.get("enemy_hp") if isinstance(battle.get("enemy_hp"), int) else None
-        self._note_battle_wipe(status)
-        attempts = 0
-        while attempts < 3 and self._status().get("battle"):
-            attempts += 1
-            for button in ("B", "UP", "LEFT"):  # park on FIGHT
-                self.press(button)
-                self.sequence([{"type": "wait", "frames": 20}])
-            for button in ("DOWN", "RIGHT", "A"):  # RUN is bottom-right
-                self.press(button)
-                self.sequence([{"type": "wait", "frames": 30}])
-            # A successful RUN ends the battle before the enemy acts.
-            for _ in range(8):
-                mid = self._status()
-                self._note_battle_wipe(mid)
-                if not mid.get("battle"):
-                    self._run_confirmed = True
-                    break
-                self.sequence([{"type": "wait", "frames": 15}])
-            if self._run_confirmed:
-                break
-            self.sequence([{"type": "wait", "frames": 180}])
-            mid = self._status()
-            self._note_battle_wipe(mid)
-            if mid.get("battle"):
-                enemy_hp = (mid.get("battle") or {}).get("enemy_hp")
-                if isinstance(enemy_hp, int):
-                    self._last_enemy_hp = enemy_hp
-        after = self._status()
-        self._note_battle_wipe(after)
-        if not after.get("battle"):
-            for _ in range(2):
-                if self._two_option_menu_ready(self.state().get("pokemon") or {}):
-                    break
-                self.press("A")
-                self.sequence([{"type": "wait", "frames": 45}])
-            after = self._status()
-            self._note_battle_wipe(after)
-        if after.get("battle"):
-            return {"attempts": attempts, "escaped": False}
-        outcome = self._battle_end_outcome(
-            before,
-            after,
-            via_run=True,
-            last_enemy_hp=self._last_enemy_hp,
-            run_confirmed=self._run_confirmed,
-        )
-        return {
-            "attempts": attempts,
-            "escaped": outcome == "escaped",
-            "outcome": outcome,
-        }
+        return self._battle.run_away()
 
     def _current_objective_key(self, status: dict[str, Any] | None = None) -> str:
         if self._meta.guidance.error and self._notes_objective_key:
@@ -6746,43 +5911,8 @@ class GymAgent(PokemonAgent):
     def _yes_no_menu_open(self, pokemon: dict[str, Any]) -> bool:
         return yes_no_menu_open(pokemon)
 
-    def _two_option_menu_ready(self, pokemon: dict[str, Any]) -> bool:
-        """True when a Gen 1 YES/NO box is drawn and waiting for A/B.
-
-        pret DisplayTwoOptionMenu writes wTextBoxID=TWO_OPTION_MENU, wMaxMenuItem=1,
-        the cursor in wCurrentMenuItem, and wMenuWatchedKeys=A|B before
-        HandleMenuInput. Battle prompts do not share one (Y, X): trainer switch
-        and SAVE use (8, 1), nickname uses (8, 15), wild "Use next POKéMON?"
-        uses (10, 14). When wTextBoxID is readable it is authoritative so leftover
-        YES/NO bytes during MESSAGE_BOX dialogue are not treated as a live prompt.
-        Snapshots without wTextBoxID fall back to the two-option menu bytes.
-        After the choice, pret leaves those bytes and wTextBoxID in place;
-        wMenuExitMethod 1/2 is the completed-menu signal when that label exists.
-        """
-        text_state = self._label_int(pokemon, "text_state")
-        max_item = self._label_int(pokemon, "max_menu_item")
-        cursor = self._label_int(pokemon, "menu_state")
-        watched = self._label_int(pokemon, "menu_watched_keys")
-        exit_method = self._label_int(pokemon, "menu_exit_method")
-        top_y = self._label_int(pokemon, "top_menu_y")
-        if isinstance(exit_method, int) and exit_method in {
-            TWO_OPTION_CHOSE_FIRST,
-            TWO_OPTION_CHOSE_SECOND,
-        }:
-            return False
-        if isinstance(watched, int) and (watched & (PAD_A | PAD_B)) == 0:
-            return False
-        if isinstance(cursor, int) and cursor not in {0, 1}:
-            return False
-        if isinstance(text_state, int):
-            if text_state != TEXT_BOX_TWO_OPTION:
-                return False
-            return max_item in {None, YES_NO_MAX_MENU_ITEM}
-        return (
-            max_item == YES_NO_MAX_MENU_ITEM
-            and isinstance(top_y, int)
-            and top_y not in {0, BATTLE_ACTION_MENU_Y}
-        )
+    def _two_option_menu_ready(self, pokemon: Mapping[str, Any]) -> bool:
+        return two_option_menu_ready(pokemon)
 
     def _run_ingame_save(self, trigger: str) -> str:
         return self._autoplay.run_ingame_save(trigger)
