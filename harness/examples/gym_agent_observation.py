@@ -28,7 +28,7 @@ def _observation_brief(self: Any, status: dict[str, Any] | None = None) -> str:
 def _history_action_summary(self: Any, actions: list[dict[str, Any]]) -> str:
     return format_history_action_summary(
         actions,
-        goto_outcome_fn=self._goto_history_outcome,
+        goto_outcome_fn=lambda result: self._goto_history_outcome(result),
     )
 
 

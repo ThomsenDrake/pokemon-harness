@@ -528,3 +528,20 @@ def test_gym_agent_perception_wiring_and_eval_preset_guidance_none() -> None:
     assert gym_agent_observation._story_progress_line is story_progress_line
     assert gym_agent_observation._strip_image_urls is strip_image_urls
     assert gym_agent_observation._goto_history_outcome is goto_history_outcome
+
+
+def test_gym_agent_observation_shim_history_summary_lazy_goto_lookup() -> None:
+    receiver = SimpleNamespace()
+    assert gym_agent_observation._history_action_summary(receiver, []) == "(no action)"
+    summary = gym_agent_observation._history_action_summary(
+        receiver,
+        [
+            {
+                "tool": "press",
+                "args": {"buttons": ["A"]},
+                "result": {"outcome": "dialogue opened"},
+            }
+        ],
+    )
+    assert summary == 'press("buttons":["A"]) -> dialogue opened'
+
