@@ -492,6 +492,7 @@ def build_run_manifest(
     rom_sha256: str | None = None,
     start_state_sha256: str | None = None,
     memory_seed_sha256: str | None = None,
+    scenario_success: dict[str, Any] | None = None,
     git_sha: str | None = None,
     git_dirty: bool | None = None,
 ) -> dict[str, Any]:
@@ -513,7 +514,7 @@ def build_run_manifest(
     config_dict = config.to_dict()
     system_prompt_sha256 = _sha256_bytes(resolved_prompt.encode("utf-8"))
     tool_schemas_sha256 = _sha256_canonical_json(resolved_schemas)
-    comparability_payload = {
+    comparability_payload: dict[str, Any] = {
         "config": config.comparability_dict(),
         "system_prompt_sha256": system_prompt_sha256,
         "tool_schemas_sha256": tool_schemas_sha256,
@@ -521,6 +522,8 @@ def build_run_manifest(
         "start_state_sha256": start_state_sha256,
         "memory_seed_sha256": memory_seed_sha256,
     }
+    if scenario_success is not None:
+        comparability_payload["scenario_success"] = scenario_success
     comparability_hash = _sha256_canonical_json(comparability_payload)
 
     if git_sha is None or git_dirty is None:

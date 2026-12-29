@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from harness.bench.metrics import (
+from harness.eval.metrics import (
     _capture_party_member,
     _snapshots,
     _turn_number,
@@ -25,8 +25,8 @@ from harness.bench.metrics import (
     score_trial,
     success_reached,
 )
-from harness.bench.report import _cell, aggregate_trials, render_markdown
-from harness.bench.scenario import MetricDef, Scenario, SuccessDef, load_scenario
+from harness.eval.report import _cell, aggregate_trials, render_markdown
+from harness.eval.scenario import MetricDef, Scenario, SuccessDef, load_scenario
 
 
 # ---------------------------------------------------------------------------

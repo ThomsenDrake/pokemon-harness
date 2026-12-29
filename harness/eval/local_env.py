@@ -36,6 +36,7 @@ class LocalEnvClient:
         out_dir: Path,
         run_id: str = "eval",
         sym_path: Path | None = None,
+        trace_path: Path | None = None,
     ) -> None:
         self.emulator = emulator
         self.rom_path = rom_path
@@ -46,7 +47,7 @@ class LocalEnvClient:
         self.speed_mode = "paused"
         self.states_dir = out_dir / "states"
         self.states_dir.mkdir(parents=True, exist_ok=True)
-        self.harness_path = out_dir / "harness.jsonl"
+        self.harness_path = trace_path if trace_path is not None else out_dir / "harness.jsonl"
         self.env_path = out_dir / "env.jsonl"
         self._screen_hash_frame: int | None = None
         self._screen_hash_value: str | None = None
