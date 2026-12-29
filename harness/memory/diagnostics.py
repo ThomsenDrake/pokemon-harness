@@ -394,6 +394,38 @@ class LoopDiagnostics:
             for m, px, py in recent
         )
 
+    def format_stall_telemetry(
+        self, status: Mapping[str, Any], x: Any, y: Any
+    ) -> str:
+        map_id = status.get("map_id")
+        map_name = status.get("map_name") or (
+            f"map {map_id}" if isinstance(map_id, int) else "unknown map"
+        )
+        recent = self.recent_positions[-8:]
+        unique_tiles = len(
+            {
+                (px, py)
+                for _m, px, py in recent
+                if isinstance(px, int) and isinstance(py, int)
+            }
+        )
+        turns = max(len(recent), int(self.loop_streak or 0), 1)
+        counts: dict[str, int] = {}
+        for action in self.recent_actions[-8:]:
+            counts[action] = counts.get(action, 0) + 1
+        repeated = sorted(
+            ((name, cnt) for name, cnt in counts.items() if cnt >= 2),
+            key=lambda item: (-item[1], item[0]),
+        )
+        parts = [
+            f"{map_name} (map {map_id}) at ({x},{y})",
+            f"{unique_tiles} unique tiles over last {turns} turns",
+        ]
+        if repeated:
+            top = "; ".join(f"{name} x{cnt}" for name, cnt in repeated[:2])
+            parts.append(f"repeated actions: {top}")
+        return "STALL TELEMETRY: " + " | ".join(parts)
+
     def mark_route_discovery(self) -> None:
         self.route_epoch += 1
         self.clear_route_loop()

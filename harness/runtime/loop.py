@@ -44,12 +44,14 @@ from harness.actions.raw import (
     raw_party_count,
 )
 from harness.actions.registry import (
+    EVAL_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     TOOLS,
     TRUNCATION_RETRY_PROMPT,
     ToolRegistry,
     ToolRegistryEnv,
     parse_tool_arguments,
+    system_prompt_for_config,
     tool_schemas_for_config,
 )
 from harness.config import HarnessConfig, build_run_manifest, file_sha256
@@ -323,6 +325,9 @@ class PokemonRunner(PokemonAgent):
                 is_looping=lambda map_id, x, y: self._is_looping(map_id, x, y),
                 increment_loop_streak=self._increment_loop_streak,
                 reset_loop_streak=self._reset_loop_streak,
+                format_stall_telemetry=lambda st, x, y: self._diagnostics.format_stall_telemetry(
+                    st, x, y
+                ),
                 format_circuit_breaker=lambda st, x, y: self._format_circuit_breaker(
                     st, x, y
                 ),
@@ -384,6 +389,7 @@ class PokemonRunner(PokemonAgent):
                 text_box_holds_control=lambda pokemon=None: self._text_box_holds_control(
                     pokemon
                 ),
+                rom_oracle_nav=lambda: self._config.rom_oracle_nav,
             ),
         )
         self._battle = BattleController(
@@ -448,7 +454,7 @@ class PokemonRunner(PokemonAgent):
                 sync_breaker_after_action=lambda result: self._sync_breaker_after_action(result),
             ),
             schemas=tool_schemas_for_config(resolved_config),
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=system_prompt_for_config(resolved_config),
         )
         self._autoplay = AutoplayController(
             resolved_config,
@@ -1499,10 +1505,14 @@ class PokemonRunner(PokemonAgent):
             turn_counter=self._turn_counter,
             on_discovery=self._mark_route_discovery,
             emit=self.emit,
+            rom_oracle_nav=self._config.rom_oracle_nav,
         )
 
     def _format_visited_maps(self, status: dict[str, Any]) -> str:
-        return self._world_memory.format_visited_maps(status)
+        return self._world_memory.format_visited_maps(
+            status,
+            rom_oracle_nav=self._config.rom_oracle_nav,
+        )
 
     @staticmethod
     def _encode_tiles(tiles: dict[int, set[tuple[int, int]]]) -> dict[str, list[list[int]]]:
@@ -2143,7 +2153,9 @@ class PokemonRunner(PokemonAgent):
                 if joined:
                     return joined
         tools_reg = getattr(self, "_tools", None)
-        return tools_reg.system_prompt if tools_reg is not None else SYSTEM_PROMPT
+        if tools_reg is not None:
+            return tools_reg.system_prompt
+        return system_prompt_for_config(getattr(self, "_config", None))
 
     def _active_model(self) -> str:
         model_fn = getattr(self._meta, "model", None)
@@ -2168,7 +2180,11 @@ class PokemonRunner(PokemonAgent):
             else None
         )
         tools_reg = getattr(self, "_tools", None)
-        tool_schemas = tools_reg.schemas if tools_reg is not None else TOOLS
+        tool_schemas = (
+            tools_reg.schemas
+            if tools_reg is not None
+            else tool_schemas_for_config(self._config)
+        )
         manifest = build_run_manifest(
             self._config,
             system_prompt=self._active_system_prompt(),

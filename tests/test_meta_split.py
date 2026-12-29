@@ -7,6 +7,7 @@ from harness.config import HarnessConfig
 from harness.eval.replay import EvalGymAgent
 from harness.examples.gym_agent import GymAgent
 from harness.meta import (
+    DEFAULT_EVAL_GOAL,
     FRLG_MILESTONES,
     MILESTONES,
     MetaConfig,
@@ -215,8 +216,8 @@ def test_eval_preset_guarantees_zero_rollbacks_zero_escalation_zero_guidance() -
 
     status = _overworld(37)
     assert meta.objective(status, set()) is None
-    assert meta.goal(status) == ""
-    assert meta.render_guidance(status, set()) == ""
+    assert meta.goal(status) == DEFAULT_EVAL_GOAL
+    assert meta.render_guidance(status, set()) == f"GOAL: {DEFAULT_EVAL_GOAL}"
 
 
 def test_eval_preset_gym_agent_emits_no_walkthrough_hints_or_resume_checkpoints() -> None:
@@ -239,7 +240,7 @@ def test_eval_preset_gym_agent_emits_no_walkthrough_hints_or_resume_checkpoints(
     save_state.assert_not_called()
     assert not any(kind in {"objective", "objective_error"} for kind, _ in emitted)
     assert agent._meta.guidance.objective_turns == 0
-    assert "GOAL:" not in obs_text
+    assert f"GOAL: {DEFAULT_EVAL_GOAL}" in obs_text
     assert "CURRENT OBJECTIVE:" not in obs_text
     assert "CHAPTER:" not in obs_text
     assert "HINT:" not in obs_text
@@ -372,7 +373,7 @@ def test_eval_preset_replay_until_objective_matches_start_and_in_run_without_gui
         assert agent._eval_target_reached(start_match) is True
         obs_text = agent._observation_text(bill_status)
 
-    assert "GOAL:" not in obs_text
+    assert f"GOAL: {DEFAULT_EVAL_GOAL}" in obs_text
     assert "CURRENT OBJECTIVE:" not in obs_text
     assert "CHAPTER:" not in obs_text
     assert "HINT:" not in obs_text
@@ -436,7 +437,7 @@ def test_eval_preset_preserves_seeded_substep_notes_without_leaking_objective_ke
     assert [item["text"] for item in agent._active_note_records()] == ["check cottage computer"]
     assert "(turn 10, 2 turns ago) check cottage computer" in obs_text
     assert "obj bill" not in obs_text
-    assert "GOAL:" not in obs_text
+    assert f"GOAL: {DEFAULT_EVAL_GOAL}" in obs_text
     assert "CURRENT OBJECTIVE:" not in obs_text
     assert "CHAPTER:" not in obs_text
     assert "HINT:" not in obs_text

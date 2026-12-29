@@ -468,7 +468,9 @@ def test_observation_builder_assembly_and_guidance_mode_none() -> None:
     assert "CONNECTIONS: south -> Cerulean City" in text
     assert "VISIBLE OBJECTS:" in text
     assert "KNOWN WALLS (from failed moves): (4,5) UP" in text
-    assert "!! LOOP DETECTED:" in text
+    assert "STALL TELEMETRY:" in text
+    assert "!! LOOP DETECTED:" not in text
+    assert "commit to 4+ steps" not in text
     assert "CIRCUIT BREAKER: stuck" in text
     assert "BREAKER EVIDENCE: test" in text
     assert "ROUTE LOOP: 1<->2" in text
@@ -504,7 +506,7 @@ def test_gym_agent_perception_wiring_and_eval_preset_guidance_none() -> None:
     assert "LOCATION: Red's House 2F (map 38), position (3,6)" in eval_text
     assert "CURRENT OBJECTIVE:" in stream_text or "GOAL:" in stream_text
     assert "CURRENT OBJECTIVE:" not in eval_text
-    assert "GOAL:" not in eval_text
+    assert "GOAL: Beat the Pokemon League (8 Badges + Elite Four + Champion)" in eval_text
 
     stream_agent._recent_events = ["12:00 Obtained Boulder badge."]
     stream_agent._wild_battles = {"won": 3, "fled": 2}

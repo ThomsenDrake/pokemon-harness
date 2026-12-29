@@ -115,6 +115,7 @@ class HarnessConfig:
     rom_oracle_nav: bool = True
     strategy_prompt: bool = True
     guidance_mode: GuidanceMode = "walkthrough"
+    eval_goal: str | None = None
     auto_rollback: bool = True
     escalation_model: str | None = DEFAULT_OPENROUTER_ESCALATION_MODEL
     legacy_skips: bool = True
@@ -450,8 +451,8 @@ def _git_runtime_info(repo_root: Path = PROJECT_ROOT) -> tuple[str | None, bool 
 def build_run_manifest(
     config: HarnessConfig,
     *,
-    system_prompt: str,
-    tool_schemas: Any,
+    system_prompt: str | None = None,
+    tool_schemas: Any = None,
     resolved_model: str,
     rom_sha256: str | None = None,
     start_state_sha256: str | None = None,
@@ -459,9 +460,24 @@ def build_run_manifest(
     git_sha: str | None = None,
     git_dirty: bool | None = None,
 ) -> dict[str, Any]:
+    if system_prompt is None or tool_schemas is None:
+        from harness.actions.registry import (
+            system_prompt_for_config,
+            tool_schemas_for_config,
+        )
+
+        resolved_prompt = (
+            system_prompt_for_config(config) if system_prompt is None else system_prompt
+        )
+        resolved_schemas = (
+            tool_schemas_for_config(config) if tool_schemas is None else tool_schemas
+        )
+    else:
+        resolved_prompt = system_prompt
+        resolved_schemas = tool_schemas
     config_dict = config.to_dict()
-    system_prompt_sha256 = _sha256_bytes(system_prompt.encode("utf-8"))
-    tool_schemas_sha256 = _sha256_canonical_json(tool_schemas)
+    system_prompt_sha256 = _sha256_bytes(resolved_prompt.encode("utf-8"))
+    tool_schemas_sha256 = _sha256_canonical_json(resolved_schemas)
     comparability_payload = {
         "config": config.comparability_dict(),
         "system_prompt_sha256": system_prompt_sha256,

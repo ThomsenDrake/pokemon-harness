@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from harness.actions import (
     DEFAULT_WAIT_FRAMES,
+    EVAL_SYSTEM_PROMPT,
+    EVAL_TOOLS,
     FRLG_OAKS_LAB_MAP_ID,
     MAX_PRESS_BUTTONS,
     MAX_WAIT_FRAMES,
@@ -26,6 +28,7 @@ from harness.actions import (
     parse_text_tool_call,
     parse_tool_arguments,
     raw_party_count,
+    system_prompt_for_config,
     tool_names,
     tool_schemas_for_config,
 )
@@ -265,7 +268,7 @@ def test_registry_schemas_filtering_and_text_call_identity() -> None:
         "note",
     )
     assert tool_schemas_for_config(HarnessConfig.stream_preset()) == TOOLS
-    assert tool_schemas_for_config(HarnessConfig.eval_preset()) == TOOLS
+    assert tool_schemas_for_config(HarnessConfig.eval_preset()) == EVAL_TOOLS
 
     assert parse_tool_arguments('{"x": 4, "y": 5}') == ({"x": 4, "y": 5}, None)
     assert parse_tool_arguments({"slot": 2}) == ({"slot": 2}, None)
@@ -391,8 +394,10 @@ def test_pokemon_runner_and_gym_agent_facade_compatibility() -> None:
     assert runner.name == "Pokemon Runner"
     assert isinstance(agent._raw_actions, RawActionController)
     assert isinstance(agent._tools, ToolRegistry)
-    assert agent._tools.schemas == TOOLS
-    assert agent._tools.system_prompt == SYSTEM_PROMPT
+    assert agent._tools.schemas == EVAL_TOOLS
+    assert agent._tools.system_prompt == EVAL_SYSTEM_PROMPT
+    assert system_prompt_for_config(HarnessConfig.eval_preset()) == EVAL_SYSTEM_PROMPT
+    assert system_prompt_for_config(HarnessConfig.stream_preset()) == SYSTEM_PROMPT
 
     with patch.object(runner, "_emit_safe"), patch.object(agent, "_emit_safe"):
         m_runner = runner._emit_run_manifest({"rom": {"filename": "pokered.gb"}})

@@ -122,6 +122,8 @@ from harness.actions.raw import (
     raw_party_count,
 )
 from harness.actions.registry import (
+    EVAL_SYSTEM_PROMPT,
+    EVAL_TOOLS,
     SYSTEM_PROMPT,
     TOOLS,
     TRUNCATION_RETRY_PROMPT,
@@ -130,6 +132,7 @@ from harness.actions.registry import (
     filter_tool_schemas,
     parse_text_tool_call,
     parse_tool_arguments,
+    system_prompt_for_config,
     tool_names,
     tool_schemas_for_config,
 )
@@ -159,6 +162,8 @@ __all__ = [
     "CONNECTION_OUT",
     "CollisionConstraints",
     "DEFAULT_WAIT_FRAMES",
+    "EVAL_SYSTEM_PROMPT",
+    "EVAL_TOOLS",
     "FACING_DIRECTIONS",
     "FRLG_OAKS_LAB_MAP_ID",
     "MAX_BATTLE_MENU_POLLS",
@@ -250,6 +255,7 @@ __all__ = [
     "solid_goto_tile",
     "source_warp_tile",
     "sprite_occupied_edges",
+    "system_prompt_for_config",
     "text_box_holds_control",
     "tool_names",
     "tool_schemas_for_config",

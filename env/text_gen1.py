@@ -12,10 +12,11 @@ story-specific knowledge.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable
 
 from env.sprites_gen1 import sprite_label
-from env.symbols import SymbolMap
+from env.symbols import SymbolMap, read_pokemon_labels
 
 ReadByte = Callable[[int], int]
 
@@ -58,6 +59,26 @@ TILE_BORDER_BR = 0x7E
 TILE_LETTER_P = 0x8F
 TILE_CURSOR = 0xED
 TILE_CURSOR_HOLLOW = 0xEC
+TILE_DOWN_ARROW = 0xEE
+LIST_MENU_PC_POKEMON = 0x00
+LIST_MENU_MOVES = 0x01
+LIST_MENU_PRICED_ITEM = 0x02
+LIST_MENU_ITEM = 0x03
+LIST_MENU_SPECIAL = 0x04
+
+_PC_MENU_MARKERS = (
+    "WITHDRAW",
+    "DEPOSIT",
+    "RELEASE",
+    "CHANGE BOX",
+    "LOG OFF",
+    "'S PC",
+    "SEE YA",
+)
+_PC_CONTEXT_MARKERS = ("PC", "WITHDRAW", "DEPOSIT", "RELEASE", "BOX")
+_BATTLE_ACTION_TOKENS = frozenset({"FIGHT", "PKMN", "ITEM", "RUN"})
+_QUANTITY_PICKER_RE = re.compile(r"^×\s*(\d+)(?:\s+¥\s*([\d,]+))?$")
+_LEVEL_SUBLINE_RE = re.compile(r"^(?::?L|LV)\s*\d+$", re.IGNORECASE)
 
 FACING_NAMES = {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}
 FACING_DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
@@ -70,6 +91,7 @@ _BORDER_TILES = frozenset({0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E})
 # tilemap already holds the result. $54 is also a map-graphics tile.
 _TILE_CHARS: dict[int, str] = {
     0x6D: ":",
+    0x6E: "Lv",
     0x70: "'",
     0x71: "'",
     0x72: '"',
@@ -238,6 +260,8 @@ def classify_control(
         or shop_menu_open(pokemon)
     ):
         return "MENU"
+    if tiles is not None and decode_menu_state(tiles, pokemon) is not None:
+        return "MENU"
     if text_box_open(pokemon):
         return "DIALOGUE"
     return "OVERWORLD"
@@ -275,13 +299,20 @@ def find_text_boxes(tiles: list[int] | bytes) -> list[tuple[int, int, int, int]]
             bottom = top + 1
             while bottom < TILEMAP_HEIGHT and _tile_at(tiles, bottom, left) == TILE_BORDER_V:
                 bottom += 1
-            if bottom >= TILEMAP_HEIGHT or _tile_at(tiles, bottom, left) != 0x7D:
+            if bottom >= TILEMAP_HEIGHT or _tile_at(tiles, bottom, left) not in {
+                TILE_BORDER_BL,
+                TILE_BORDER_H,
+            }:
                 continue
-            if _tile_at(tiles, bottom, right) != 0x7E:
+            if _tile_at(tiles, bottom, right) not in {
+                TILE_BORDER_BR,
+                TILE_BORDER_TR,
+                TILE_BORDER_H,
+            }:
                 continue
             if any(_tile_at(tiles, row, right) != TILE_BORDER_V for row in range(top + 1, bottom)):
                 continue
-            if any(_tile_at(tiles, bottom, col) != 0x7A for col in range(left + 1, right)):
+            if any(_tile_at(tiles, bottom, col) != TILE_BORDER_H for col in range(left + 1, right)):
                 continue
             boxes.append((top, left, bottom, right))
     boxes.sort()
@@ -423,6 +454,453 @@ def read_tilemap(symbols: SymbolMap, read_byte: ReadByte) -> list[int] | None:
         return None
 
 
+def _decode_row_without_cursor(
+    tiles: list[int] | bytes, row: int, left: int, right: int
+) -> tuple[str, int | None, int | None]:
+    chars: list[str] = []
+    solid_col: int | None = None
+    hollow_col: int | None = None
+    for col in range(left, right + 1):
+        tile = _tile_at(tiles, row, col)
+        if tile == TILE_CURSOR:
+            if solid_col is None:
+                solid_col = col
+            continue
+        if tile == TILE_CURSOR_HOLLOW:
+            if hollow_col is None:
+                hollow_col = col
+            continue
+        if tile == TILE_DOWN_ARROW:
+            continue
+        decoded = decode_tile(tile)
+        if decoded is None:
+            continue
+        chars.append(decoded)
+    return " ".join("".join(chars).split()), solid_col, hollow_col
+
+
+def _is_continuation_subline(text: str, *, allow_bare_number: bool = False) -> bool:
+    if not text:
+        return False
+    if text[0] in {"×", "¥"}:
+        rest = text[1:].strip()
+        return bool(rest) and all(ch.isdigit() or ch in {",", "."} for ch in rest)
+    if _LEVEL_SUBLINE_RE.match(text):
+        return True
+    if allow_bare_number and text.isdigit():
+        return True
+    return False
+
+
+def _is_scrolling_list_layout(
+    box: tuple[int, int, int, int],
+    pokemon: dict[str, Any],
+) -> bool:
+    top, left, bottom, right = box
+    top_y = _label_int(pokemon, "top_menu_y")
+    top_x = _label_int(pokemon, "top_menu_x")
+    if top_y == 4 and top_x == 5 and _box_contains_point(box, top_y, top_x):
+        return True
+    return top == 2 and left == 4 and right == 19 and bottom in {11, 12}
+
+
+def _decode_quantity_picker_box(
+    tiles: list[int] | bytes,
+    boxes: list[tuple[int, int, int, int]],
+) -> dict[str, Any] | None:
+    for box in reversed(boxes):
+        top, left, bottom, right = box
+        if bottom - top > 3:
+            continue
+        lines = _decode_box_interior(tiles, top, left, bottom, right)
+        if len(lines) != 1:
+            continue
+        match = _QUANTITY_PICKER_RE.match(lines[0])
+        if match is None:
+            continue
+        quantity = int(match.group(1))
+        result: dict[str, Any] = {
+            "kind": "quantity",
+            "cursor": 0,
+            "selected": lines[0],
+            "items": [lines[0]],
+            "quantity": quantity,
+        }
+        if match.group(2) is not None:
+            result["price"] = int(match.group(2).replace(",", ""))
+        return result
+    return None
+
+
+def _box_cursor_counts(
+    tiles: list[int] | bytes, box: tuple[int, int, int, int]
+) -> tuple[int, int]:
+    top, left, bottom, right = box
+    solid = 0
+    hollow = 0
+    for row in range(top + 1, bottom):
+        for col in range(left + 1, right):
+            tile = _tile_at(tiles, row, col)
+            if tile == TILE_CURSOR:
+                solid += 1
+            elif tile == TILE_CURSOR_HOLLOW:
+                hollow += 1
+    return solid, hollow
+
+
+def _box_contains_point(
+    box: tuple[int, int, int, int], y: int | None, x: int | None
+) -> bool:
+    if y is None or x is None:
+        return False
+    top, left, bottom, right = box
+    return top < y < bottom and left < x < right
+
+
+def _extract_box_menu(
+    tiles: list[int] | bytes,
+    box: tuple[int, int, int, int],
+    pokemon: dict[str, Any],
+) -> tuple[list[str], int, str]:
+    top, left, bottom, right = box
+    scrolling_list = _is_scrolling_list_layout(box, pokemon)
+    items: list[str] = []
+    solid_index: int | None = None
+    hollow_index: int | None = None
+    last_item_row: int | None = None
+    for row in range(top + 1, bottom):
+        text, solid_col, hollow_col = _decode_row_without_cursor(
+            tiles, row, left + 1, right - 1
+        )
+        if not text:
+            continue
+        is_detail_row = (
+            solid_col is None
+            and hollow_col is None
+            and bool(items)
+            and last_item_row is not None
+            and row == last_item_row + 1
+            and (
+                _is_continuation_subline(text, allow_bare_number=scrolling_list)
+                or (scrolling_list and (row - top) % 2 == 1)
+            )
+        )
+        if is_detail_row:
+            items[-1] = f"{items[-1]} {text}"
+            continue
+        items.append(text)
+        last_item_row = row
+        if solid_col is not None and solid_index is None:
+            solid_index = len(items) - 1
+        elif hollow_col is not None and hollow_index is None:
+            hollow_index = len(items) - 1
+    if solid_index is not None:
+        cursor = solid_index
+    elif hollow_index is not None:
+        cursor = hollow_index
+    else:
+        raw_cursor = _label_int(pokemon, "menu_state")
+        cursor = raw_cursor if raw_cursor is not None and raw_cursor >= 0 else 0
+    selected = items[cursor] if 0 <= cursor < len(items) else ""
+    return items, cursor, selected
+
+
+def _decode_battle_action_box(
+    tiles: list[int] | bytes,
+    box: tuple[int, int, int, int],
+    pokemon: dict[str, Any],
+) -> dict[str, Any] | None:
+    top, left, bottom, right = box
+    cells: list[tuple[str, bool]] = []
+    for row in range(top + 1, bottom):
+        token: list[str] = []
+        token_cursor = False
+        pending_cursor = False
+        for col in range(left + 1, right):
+            tile = _tile_at(tiles, row, col)
+            if tile == TILE_CURSOR:
+                if token:
+                    cells.append(("".join(token), token_cursor))
+                    token = []
+                    token_cursor = False
+                pending_cursor = True
+                continue
+            if tile == TILE_CURSOR_HOLLOW:
+                if token:
+                    cells.append(("".join(token), token_cursor))
+                    token = []
+                    token_cursor = False
+                continue
+            decoded = decode_tile(tile)
+            if decoded is None or decoded == " ":
+                if token:
+                    cells.append(("".join(token), token_cursor))
+                    token = []
+                    token_cursor = False
+                continue
+            if not token and pending_cursor:
+                token_cursor = True
+                pending_cursor = False
+            token.append(decoded)
+        if token:
+            cells.append(("".join(token), token_cursor))
+    tokens = [text for text, _ in cells]
+    upper_tokens = {text.upper() for text in tokens}
+    if len(tokens) < 2 or len(upper_tokens & _BATTLE_ACTION_TOKENS) < 2:
+        return None
+    cursor = next((i for i, (_, active) in enumerate(cells) if active), None)
+    if cursor is None:
+        raw = _label_int(pokemon, "menu_state")
+        cursor = raw if raw is not None and 0 <= raw < len(tokens) else 0
+    selected = tokens[cursor] if 0 <= cursor < len(tokens) else ""
+    return {
+        "kind": "battle_action",
+        "cursor": cursor,
+        "selected": selected,
+        "items": tokens,
+    }
+
+
+def _decode_party_menu(
+    tiles: list[int] | bytes, pokemon: dict[str, Any]
+) -> dict[str, Any]:
+    items: list[str] = []
+    solid_cursor: int | None = None
+    hollow_cursor: int | None = None
+    for slot in range(6):
+        name_row = slot * 2
+        cursor_row = name_row + 1
+        name, _, _ = _decode_row_without_cursor(
+            tiles, name_row, 1, TILEMAP_WIDTH - 1
+        )
+        if name:
+            items.append(name)
+        marker = _tile_at(tiles, cursor_row, PARTY_MENU_X)
+        if marker == TILE_CURSOR and solid_cursor is None:
+            solid_cursor = slot
+        elif marker == TILE_CURSOR_HOLLOW and hollow_cursor is None:
+            hollow_cursor = slot
+    if solid_cursor is not None:
+        cursor = solid_cursor
+    elif hollow_cursor is not None:
+        cursor = hollow_cursor
+    else:
+        raw = _label_int(pokemon, "menu_state")
+        cursor = raw if raw is not None and raw >= 0 else 0
+    selected = items[cursor] if 0 <= cursor < len(items) else ""
+    return {
+        "kind": "party",
+        "cursor": cursor,
+        "selected": selected,
+        "items": items,
+    }
+
+
+def _decode_battle_move_menu(
+    tiles: list[int] | bytes, pokemon: dict[str, Any]
+) -> dict[str, Any]:
+    items: list[str] = []
+    solid_cursor: int | None = None
+    hollow_cursor: int | None = None
+    for idx, row in enumerate(range(13, 17)):
+        text, _, _ = _decode_row_without_cursor(tiles, row, 6, 18)
+        marker = _tile_at(tiles, row, 5)
+        if marker == TILE_CURSOR and solid_cursor is None:
+            solid_cursor = idx
+        elif marker == TILE_CURSOR_HOLLOW and hollow_cursor is None:
+            hollow_cursor = idx
+        if text and text != "-":
+            items.append(text)
+    if solid_cursor is not None:
+        cursor = solid_cursor
+    elif hollow_cursor is not None:
+        cursor = hollow_cursor
+    else:
+        move_idx = _label_int(pokemon, "player_move_list_index")
+        if move_idx is not None and move_idx >= 0:
+            cursor = move_idx
+        else:
+            raw = _label_int(pokemon, "menu_state")
+            cursor = raw - 1 if raw is not None and raw >= 1 else 0
+    selected = items[cursor] if 0 <= cursor < len(items) else ""
+    return {
+        "kind": "battle_move",
+        "cursor": cursor,
+        "selected": selected,
+        "items": items,
+    }
+
+
+def _classify_framed_menu_kind(
+    items: list[str],
+    pokemon: dict[str, Any],
+    *,
+    tiles: list[int] | bytes,
+    box: tuple[int, int, int, int],
+    other_text: str,
+    scrolling_list: bool,
+) -> str:
+    upper_items = [item.upper() for item in items]
+    upper_set = set(upper_items)
+    upper_other = other_text.upper()
+    list_menu_id = _label_int(pokemon, "list_menu_id")
+    if (start_menu_open(pokemon) and box[0] == 0 and box[1] == START_MENU_BOX_LEFT) or (
+        {"ITEM", "SAVE"} <= upper_set
+    ):
+        return "start"
+    if (len(upper_items) == 2 and upper_set == {"YES", "NO"}) or (
+        two_option_menu_ready(pokemon) and not scrolling_list
+    ):
+        return "yes_no"
+    if any(
+        marker in item
+        for item in upper_items
+        for marker in _PC_MENU_MARKERS
+    ):
+        return "pc"
+    if (
+        party_menu_cursor_drawn(tiles)
+        or ({"STATS", "SWITCH"} <= upper_set)
+        or ({"SUMMARY", "SWITCH"} <= upper_set)
+        or ({"SWITCH", "CANCEL"} <= upper_set)
+    ):
+        return "party"
+    if (
+        not scrolling_list
+        and upper_set
+        and upper_set <= {"USE", "TOSS", "CANCEL", "GIVE"}
+        and bool(upper_set & {"USE", "TOSS"})
+    ):
+        return "bag"
+    if ({"BUY", "SELL"} <= upper_set) or any("¥" in item for item in items):
+        return "mart"
+    if shop_menu_open(pokemon) and not scrolling_list:
+        return "mart"
+    if scrolling_list:
+        if list_menu_id == LIST_MENU_PRICED_ITEM:
+            return "mart"
+        if list_menu_id == LIST_MENU_MOVES:
+            return "move_list"
+        if list_menu_id == LIST_MENU_ITEM:
+            if any(marker in upper_other for marker in _PC_CONTEXT_MARKERS):
+                return "pc"
+            return "bag"
+        if list_menu_id == LIST_MENU_PC_POKEMON:
+            if any(marker in upper_other for marker in _PC_CONTEXT_MARKERS) or any(
+                "LV" in item or ":L" in item for item in upper_items
+            ):
+                return "pc"
+    return "menu"
+
+
+def decode_menu_state(
+    tiles: list[int] | bytes | None,
+    pokemon: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if not tiles or len(tiles) < TILEMAP_SIZE or not pokemon:
+        return None
+    in_battle = bool(pokemon.get("in_battle"))
+    if not text_box_open(pokemon) and not in_battle:
+        return None
+
+    boxes = find_text_boxes(tiles)
+    top_y = _label_int(pokemon, "top_menu_y")
+    top_x = _label_int(pokemon, "top_menu_x")
+
+    solid_boxes = [box for box in boxes if _box_cursor_counts(tiles, box)[0] > 0]
+
+    if fight_move_menu_open(tiles, pokemon) and not solid_boxes:
+        return _decode_battle_move_menu(tiles, pokemon)
+
+    if party_selection_menu_open(tiles, pokemon) and not solid_boxes:
+        return _decode_party_menu(tiles, pokemon)
+
+    if not solid_boxes:
+        quantity_picker = _decode_quantity_picker_box(tiles, boxes)
+        if quantity_picker is not None:
+            return quantity_picker
+
+    active_box: tuple[int, int, int, int] | None = None
+    if solid_boxes:
+        matching = [box for box in solid_boxes if _box_contains_point(box, top_y, top_x)]
+        active_box = matching[-1] if matching else solid_boxes[-1]
+    elif start_menu_open(pokemon, tiles):
+        active_box = next(
+            (box for box in boxes if box[0] == 0 and box[1] == START_MENU_BOX_LEFT),
+            None,
+        )
+    elif two_option_menu_ready(pokemon) or shop_menu_open(pokemon):
+        matching = [box for box in boxes if _box_contains_point(box, top_y, top_x)]
+        if matching:
+            active_box = matching[-1]
+        elif boxes:
+            active_box = min(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+
+    if active_box is None:
+        if two_option_menu_ready(pokemon):
+            raw_cursor = _label_int(pokemon, "menu_state")
+            cursor = raw_cursor if raw_cursor in {0, 1} else 0
+            return {
+                "kind": "yes_no",
+                "cursor": cursor,
+                "selected": "",
+                "items": [],
+            }
+        return None
+
+    if in_battle:
+        battle_action = _decode_battle_action_box(tiles, active_box, pokemon)
+        if battle_action is not None:
+            return battle_action
+
+    scrolling_list = _is_scrolling_list_layout(active_box, pokemon)
+    items, cursor, selected = _extract_box_menu(tiles, active_box, pokemon)
+    other_lines: list[str] = []
+    for box in boxes:
+        if box != active_box:
+            other_lines.extend(_decode_box_interior(tiles, *box))
+    kind = _classify_framed_menu_kind(
+        items,
+        pokemon,
+        tiles=tiles,
+        box=active_box,
+        other_text=" / ".join(other_lines),
+        scrolling_list=scrolling_list,
+    )
+    menu: dict[str, Any] = {
+        "kind": kind,
+        "cursor": cursor,
+        "selected": selected,
+        "items": items,
+    }
+    scroll_offset = _label_int(pokemon, "list_scroll_offset")
+    if (
+        scrolling_list
+        and scroll_offset is not None
+        and kind in {"bag", "mart", "pc", "move_list"}
+    ):
+        menu["scroll_offset"] = scroll_offset
+    return menu
+
+
+def read_menu_state(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    pokemon: dict[str, Any] | None = None,
+    *,
+    tiles: list[int] | None = None,
+) -> dict[str, Any] | None:
+    labels = pokemon if pokemon is not None else read_pokemon_labels(symbols, read_byte)
+    if not labels:
+        return None
+    if not text_box_open(labels) and not labels.get("in_battle"):
+        return None
+    live_tiles = tiles if tiles is not None else read_tilemap(symbols, read_byte)
+    if live_tiles is None:
+        return None
+    return decode_menu_state(live_tiles, labels)
+
+
 def read_screen_text(
     symbols: SymbolMap,
     read_byte: ReadByte,
@@ -482,8 +960,10 @@ def attach_gen1_perception(
     symbols: SymbolMap,
     read_byte: ReadByte,
 ) -> None:
-    """Add control / facing / screen_text / in_front onto a Gen 1 status dict."""
+    """Add control / facing / screen_text / in_front / menu onto a Gen 1 status dict."""
     tiles = read_tilemap(symbols, read_byte)
+    menu = decode_menu_state(tiles, pokemon) if tiles is not None else None
+    status["menu"] = menu
     control = classify_control(pokemon, status, tiles)
     if control:
         status["control"] = control
@@ -499,6 +979,9 @@ def attach_gen1_perception(
         )
         if front:
             status["in_front"] = front
-    screen_text = read_screen_text(symbols, read_byte, pokemon)
+    if tiles is not None and (text_box_open(pokemon) or pokemon.get("in_battle")):
+        screen_text = decode_tilemap(tiles, pokemon) or None
+    else:
+        screen_text = None
     if screen_text:
         status["screen_text"] = screen_text

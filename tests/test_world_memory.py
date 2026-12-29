@@ -405,6 +405,7 @@ def test_serialize_restore_parity_and_gym_agent_property_sync() -> None:
         "object_blockers": {},
         "world": {},
         "warps": {},
+        "crossed_connections": {},
         "tiles": {},
         "failed_gotos": [],
         "pending_goto": None,

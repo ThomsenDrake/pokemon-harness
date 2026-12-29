@@ -11,6 +11,7 @@ from env.text_gen1 import (
     facing_name,
     in_front_target,
     text_box_open,
+    two_option_menu_ready,
 )
 from harness.actions.navigation import (
     script_holds_movement,
@@ -117,6 +118,32 @@ def sprite_observation_label(obj: Mapping[str, Any]) -> str:
     if isinstance(sprite_id, int):
         return sprite_label(sprite_id)
     return "object"
+
+
+def format_active_menu_line(menu: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(menu, Mapping):
+        return None
+    kind = str(menu.get("kind") or "menu").strip() or "menu"
+    raw_cursor = menu.get("cursor")
+    cursor = raw_cursor if isinstance(raw_cursor, int) else 0
+    selected = str(menu.get("selected") or "").strip()
+    raw_items = menu.get("items")
+    items = (
+        [str(item).strip() for item in raw_items if isinstance(item, str) and item.strip()]
+        if isinstance(raw_items, list)
+        else []
+    )
+    scroll = menu.get("scroll_offset")
+    cursor_part = f'cursor={cursor} ("{selected}")' if selected else f"cursor={cursor}"
+    parts = [cursor_part]
+    if isinstance(scroll, int):
+        parts.append(f"scroll={scroll}")
+    if items:
+        shown = ", ".join(items[:8])
+        if len(items) > 8:
+            shown += ", ..."
+        parts.append(f"items: {shown}")
+    return f"ACTIVE MENU ({kind}): " + " | ".join(parts)
 
 
 def format_visible_objects(
@@ -288,6 +315,9 @@ def build_perception_log_fields(
     screen_text = live.get("screen_text")
     if isinstance(screen_text, str) and screen_text:
         fields["screen_text"] = screen_text
+    menu = live.get("menu")
+    if isinstance(menu, Mapping) and menu:
+        fields["menu"] = dict(menu)
     if last_input_line:
         fields["last_input"] = last_input_line
     return fields
@@ -414,6 +444,9 @@ class ObserverEnv:
     is_looping: Callable[[Any, Any, Any], bool] = lambda _map_id, _x, _y: False
     increment_loop_streak: Callable[[], None] = lambda: None
     reset_loop_streak: Callable[[], None] = lambda: None
+    format_stall_telemetry: Callable[[dict[str, Any], Any, Any], str] = (
+        lambda _status, _x, _y: ""
+    )
     format_circuit_breaker: Callable[[dict[str, Any], Any, Any], str] = (
         lambda _status, _x, _y: ""
     )
@@ -473,6 +506,15 @@ class ObservationBuilder:
         screen_text = status.get("screen_text")
         if isinstance(screen_text, str) and screen_text.strip():
             lines.append(f'ON-SCREEN TEXT: "{screen_text.strip()}"')
+        menu = status.get("menu")
+        if isinstance(menu, Mapping) and (
+            control in {"MENU", "BATTLE"}
+            or menu.get("kind") == "yes_no"
+            or two_option_menu_ready(dict(pokemon))
+        ):
+            menu_line = format_active_menu_line(menu)
+            if menu_line:
+                lines.append(menu_line)
         last_input = self._env.last_input_line()
         if last_input:
             lines.append(last_input)
@@ -551,12 +593,19 @@ class ObservationBuilder:
         bag_line = format_bag_line(status)
         if bag_line:
             lines.append(bag_line)
-        lines.extend(self._env.observation_save_hints(state))
+        guidance_mode = self._env.guidance_mode()
+        if guidance_mode != "none":
+            lines.extend(self._env.observation_save_hints(state))
         if self._env.input_locked():
-            lines.append(
-                "!! CUTSCENE / SCRIPTED SCENE ACTIVE: movement is locked by the game. "
-                'Use press(["A","A","A"]) to advance — do NOT try to move.'
-            )
+            if guidance_mode == "none":
+                lines.append(
+                    "INPUT LOCKED: game script currently holds movement control."
+                )
+            else:
+                lines.append(
+                    "!! CUTSCENE / SCRIPTED SCENE ACTIVE: movement is locked by the game. "
+                    'Use press(["A","A","A"]) to advance — do NOT try to move.'
+                )
         battle = status.get("battle")
         if battle:
             enemy = (
@@ -609,11 +658,21 @@ class ObservationBuilder:
         if not self._env.loop_count_paused(status):
             if self._env.is_looping(map_id, x, y):
                 self._env.increment_loop_streak()
-                lines.append(
-                    "!! LOOP DETECTED: you have hovered around this spot for many turns. "
-                    "Stop oscillating. Pick a direction toward the current objective, "
-                    "commit to 4+ steps, and do not re-enter a door you just left."
-                )
+                if guidance_mode == "none":
+                    stall_line = self._env.format_stall_telemetry(status, x, y)
+                    if not stall_line:
+                        place = status.get("map_name") or f"map {map_id}"
+                        stall_line = (
+                            f"STALL TELEMETRY: {place} (map {map_id}) at ({x},{y}) | "
+                            "position remained within 2 tiles over recent turns"
+                        )
+                    lines.append(stall_line)
+                else:
+                    lines.append(
+                        "!! LOOP DETECTED: you have hovered around this spot for many turns. "
+                        "Stop oscillating. Pick a direction toward the current objective, "
+                        "commit to 4+ steps, and do not re-enter a door you just left."
+                    )
             else:
                 self._env.reset_loop_streak()
         breaker_line = self._env.format_circuit_breaker(status, x, y)
@@ -652,6 +711,7 @@ __all__ = [
     "ObserverEnv",
     "build_perception_log_fields",
     "build_perception_snapshot",
+    "format_active_menu_line",
     "format_bag_line",
     "format_history_action_summary",
     "format_moves",

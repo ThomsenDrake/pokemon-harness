@@ -53,6 +53,46 @@ direction or press A.
 - Use note() to record discoveries worth remembering (exits found, NPC hints, plans).
 """
 
+EVAL_SYSTEM_PROMPT = """\
+You are playing Pokemon through an emulator. Base every action on the screenshot \
+and structured observation provided each turn.
+
+World and observation format:
+- The overworld is a tile grid with coordinates (x,y); y increases DOWNWARD (UP decreases y).
+- LOCATION reports the current map and player tile (x,y).
+- CONTROL is OVERWORLD, DIALOGUE, MENU, or BATTLE.
+- FACING and IN FRONT identify the player's direction and adjacent tile or object.
+- ON-SCREEN TEXT shows decoded text currently drawn in an open box.
+- ACTIVE MENU shows the active menu kind, 0-based cursor index, selected item, and visible entries.
+- LAST INPUT reports the measured state change from the previous tool call.
+- EXITS lists warp tiles on the current map and their known destinations (`unknown` until traversed).
+- CONNECTIONS lists outdoor map edges and their known neighbors (`unknown` until crossed).
+- VISIBLE OBJECTS lists nearby sprites and interactable fixtures on the current map.
+- KNOWN WALLS lists directions from nearby tiles that previously did not move.
+- NOTES is your persistent scratchpad across turns.
+
+Tools and turn contract:
+- Call exactly one tool per turn; plain text alone takes no action.
+- move(direction, steps): walk 1-8 tiles in one direction.
+- goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
+- press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
+- battle_move(slot): select move slot 1-4 during battle.
+- run_away(): attempt to flee a wild battle.
+- note(text, op, index): add, replace, or delete entries in your NOTES scratchpad.
+"""
+
+
+def _use_eval_surface(config: HarnessConfig | None) -> bool:
+    if config is None:
+        return False
+    return (not config.strategy_prompt) or (config.guidance_mode == "none")
+
+
+def system_prompt_for_config(config: HarnessConfig | None = None) -> str:
+    if _use_eval_surface(config):
+        return EVAL_SYSTEM_PROMPT
+    return SYSTEM_PROMPT
+
 TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -136,6 +176,94 @@ TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "note",
             "description": "Save a short note to your persistent scratchpad (shown every turn, survives checkpoints). Use for discoveries, plans, and reminders. Notes are stamped with the current turn and objective. Notes are yours; replace or delete ones that are wrong or outdated. Indexes refer to the active NOTES list.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "maxLength": 300},
+                    "op": {"type": "string", "enum": ["add", "replace", "delete"]},
+                    "index": {"type": "integer", "minimum": 1},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+EVAL_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "move",
+            "description": "Walk 1-8 tiles in one direction. Returns the new position and whether movement succeeded.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "enum": ["UP", "DOWN", "LEFT", "RIGHT"]},
+                    "steps": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+                "required": ["direction", "steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "goto",
+            "description": "Pathfind to tile (x,y) on the current map using known walls and collision; stops on arrival, map change, interruption, or when blocked. If (x,y) is solid, stops on a reachable adjacent tile facing it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "y": {"type": "integer", "minimum": 0, "maximum": 255},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "press",
+            "description": "Send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "buttons": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["A", "B", "UP", "DOWN", "LEFT", "RIGHT", "START", "SELECT"]},
+                        "minItems": 1,
+                        "maxItems": 6,
+                    }
+                },
+                "required": ["buttons"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "battle_move",
+            "description": "In battle, select move slot 1-4 (matching the observation) and report the resulting move and HP.",
+            "parameters": {
+                "type": "object",
+                "properties": {"slot": {"type": "integer", "minimum": 1, "maximum": 4}},
+                "required": ["slot"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_away",
+            "description": "In a wild battle, attempt to flee.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "note",
+            "description": "Add, replace, or delete an entry in your persistent NOTES scratchpad (shown each turn). Indexes refer to the 1-based active NOTES list.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -299,8 +427,8 @@ def filter_tool_schemas(
 
 
 def tool_schemas_for_config(config: HarnessConfig | None = None) -> list[dict[str, Any]]:
-    _ = config
-    return [dict(schema) for schema in TOOLS]
+    source = EVAL_TOOLS if _use_eval_surface(config) else TOOLS
+    return [dict(schema) for schema in source]
 
 
 def parse_tool_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -356,6 +484,7 @@ class ToolRegistry:
         self._schemas: list[dict[str, Any]] = (
             [dict(schema) for schema in schemas] if schemas is not None else list(TOOLS)
         )
+        self._allowed_names: frozenset[str] = frozenset(tool_names(self._schemas))
         self._system_prompt = system_prompt
 
     @property
@@ -367,11 +496,16 @@ class ToolRegistry:
         return self._system_prompt
 
     def parse_text_call(self, content: str | None) -> tuple[str, dict[str, Any]] | None:
-        return parse_text_tool_call(content)
+        parsed = parse_text_tool_call(content)
+        if parsed is not None and parsed[0] not in self._allowed_names:
+            return None
+        return parsed
 
     def dispatch_tool(self, name: str, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):
             return {"error": "invalid tool arguments: expected JSON object"}
+        if name not in self._allowed_names:
+            return {"error": f"unknown tool: {name}"}
         if name == "move":
             return self._env.tool_move(
                 args.get("direction", "UP"),
