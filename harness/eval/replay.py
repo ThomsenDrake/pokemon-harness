@@ -1,25 +1,25 @@
-"""Offline Gym Agent replay and stuck-loop eval CLI.
+"""Offline PokemonRunner replay and stuck-loop eval CLI.
 
-    python -m harness.eval.replay --state <path.state> --rom <rom> --turns N --model <id> --out <dir>
+    python -m harness.eval replay --state <path.state> --rom <rom> --turns N --model <id> --out <dir>
     python -m harness.eval.replay --compare a.json b.json
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
 
 from env.emulator import PyBoyEmulator
-from env.paths import PROJECT_ROOT, resolve_sym_path
+from env.paths import PROJECT_ROOT
 from env.symbols import parse_sym_file
-from harness.config import HarnessConfig
-from harness.eval.local_env import LocalEnvClient
 from env.text_gen1 import classify_control
+from harness.durable_memory import load_memory_file
+from harness.eval.isolate import LIVE_PATH_ENV, build_eval_config
+from harness.eval.local_env import LocalEnvClient
 from harness.eval.metrics import (
     compute_metrics,
     facing_name,
@@ -27,27 +27,12 @@ from harness.eval.metrics import (
     interaction_target,
     text_box_holds_control,
 )
-from harness.durable_memory import load_memory_file, memory_mismatch_reason
-from harness.examples.gym_agent import GymAgent
+from harness.eval.runner import REQUIRED_EVAL_LABELS as REQUIRED_LABELS
+from harness.eval.runner import resolve_eval_sym
+from harness.runtime.loop import PokemonRunner
 
 DEFAULT_TURNS = 150
 HARD_MAX_TURNS = 500
-LIVE_PATH_ENV = (
-    "POKEMON_SAV_PATH",
-    "POKEMON_SAV_WRITEBACK_PATH",
-    "POKEMON_AGENT_MEMORY_PATH",
-    "POKEMON_AGENT_MEMORY_DIR",
-    "POKEMON_STREAM_STATUS_PATH",
-    "POKEMON_FRAME_SINK",
-)
-REQUIRED_LABELS = (
-    "wCurMap",
-    "wXCoord",
-    "wYCoord",
-    "wFontLoaded",
-    "hWY",
-    "wSpritePlayerStateData1FacingDirection",
-)
 PUBLISH_NAMES = (
     "harness.jsonl",
     "env.jsonl",
@@ -58,162 +43,46 @@ PUBLISH_NAMES = (
 )
 
 
-class EvalGymAgent(GymAgent):
-    """Gym Agent that records per-turn snapshots and can stop on an eval target."""
+class ReplayRecorder:
+    def __init__(
+        self,
+        *,
+        until_map: int | None = None,
+        until_objective: str | None = None,
+    ) -> None:
+        self.until_map = until_map
+        self.until_objective = until_objective
+        self.turns: list[dict[str, Any]] = []
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.target_hit = False
+        self._runner: PokemonRunner | None = None
+        self._obs: dict[str, Any] | None = None
+        self._actions: list[dict[str, Any]] = []
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.eval_turns: list[dict[str, Any]] = []
-        self.eval_prompt_tokens = 0
-        self.eval_completion_tokens = 0
-        self._eval_obs: dict[str, Any] | None = None
-        self._eval_actions: list[dict[str, Any]] = []
-        self._until_map: int | None = None
-        self._until_objective: str | None = None
-        self._target_hit = False
-        self.force_memory_seed = False
-        self.eval_notes_active_start: int | None = None
-        self.eval_notes_archived_start: int | None = None
-        self._eval_memory_play_time_bypass: str | None = None
-        self._eval_memory_seed_logged = False
-        self.eval_memory_seed_applied = False
-        self.eval_memory_seed_rejected_reason: str | None = None
+    def attach(self, runner: PokemonRunner) -> None:
+        self._runner = runner
 
-    def _durable_memory_mismatch_reason(
-        self, stored: dict[str, Any], current: dict[str, Any]
-    ) -> str | None:
-        reason = memory_mismatch_reason(stored, current)
-        # Savestate snapshots are often a minute behind the last memory write.
-        # An explicit --memory seed is the scratchpad under test, so replay
-        # loads it anyway. Live Continue still uses the play_time guard.
-        if (
-            self.force_memory_seed
-            and isinstance(reason, str)
-            and "ahead of save" in reason
-        ):
-            self._eval_memory_play_time_bypass = reason
-            return None
-        if self.force_memory_seed and reason:
-            self.eval_memory_seed_rejected_reason = reason
-        return reason
-
-    def _maybe_restore_durable_memory(self, state: dict[str, Any] | None = None) -> None:
-        was_applied = self._durable_memory_applied
-        pending_before = self._durable_memory_pending
-        super()._maybe_restore_durable_memory(state)
-        if was_applied or not self._durable_memory_applied:
-            return
-        if pending_before is None or self.eval_memory_seed_rejected_reason:
-            return
-        self.eval_memory_seed_applied = True
-        if self.eval_notes_active_start is None:
-            self.eval_notes_active_start = len(self._active_note_records())
-            self.eval_notes_archived_start = self._archived_note_count()
-        if self.force_memory_seed and not self._eval_memory_seed_logged:
-            self._log_forced_memory_seed()
-
-    def _log_forced_memory_seed(self) -> None:
-        active = self.eval_notes_active_start or 0
-        archived = self.eval_notes_archived_start or 0
-        bypass = self._eval_memory_play_time_bypass
-        detail = f" ({bypass}; live play_time guard bypassed)" if bypass else ""
-        message = (
-            f"FORCE-LOADED replay memory seed: {active} active notes, "
-            f"{archived} archived notes{detail}"
-        )
-        print(message, flush=True)
-        self._emit_safe(
-            "lifecycle",
-            {
-                "status": "eval_memory_seed_force_loaded",
-                "notes_active": active,
-                "notes_archived": archived,
-                "play_time_bypass": bypass,
-                "message": message,
-            },
-        )
-        self._eval_memory_seed_logged = True
-
-    def screenshot_bytes(self) -> bytes:
-        getter = getattr(self._client, "get_screenshot_bytes", None)
-        if callable(getter):
-            png = getter()
-            if isinstance(png, bytes):
-                return png
-        return super().screenshot_bytes()
-
-    def emit(self, event_type: str, payload: dict[str, Any], **kwargs: Any) -> None:
-        super().emit(event_type, payload, **kwargs)
-        if event_type == "observation":
-            # Capture the state the model actually saw, after cutscene autoplay
-            # and the overworld settle wait.
-            self._eval_obs = self._eval_snapshot()
-        elif event_type == "actions":
-            calls = payload.get("tool_calls") or []
-            recorded: list[dict[str, Any]] = []
-            for call in calls:
-                if not isinstance(call, dict):
-                    continue
-                args = call.get("args")
-                recorded.append({
-                    "tool": call.get("tool"),
-                    "args": args if isinstance(args, dict) else {},
-                })
-            self._eval_actions = recorded
-        elif event_type == "llm_call":
-            usage = payload.get("usage") or {}
-            prompt = usage.get("prompt_tokens")
-            completion = usage.get("completion_tokens")
-            if isinstance(prompt, int):
-                self.eval_prompt_tokens += prompt
-            if isinstance(completion, int):
-                self.eval_completion_tokens += completion
-
-    def _play_one_turn(self) -> bool:
-        self._eval_obs = None
-        self._eval_actions = []
-        counted = super()._play_one_turn()
-        after = self._eval_snapshot()
-        record = dict(self._eval_obs or after)
-        record["turn"] = self._turn_counter
-        record["actions"] = list(self._eval_actions)
-        if self._eval_actions:
-            last = self._eval_actions[-1]
-            record["action_tool"] = last.get("tool")
-            record["action_args"] = last.get("args")
-        else:
-            record["action_tool"] = None
-            record["action_args"] = None
-        record["after_map_id"] = after.get("map_id")
-        record["after_x"] = after.get("x")
-        record["after_y"] = after.get("y")
-        record["after_objective"] = after.get("objective")
-        self.eval_turns.append(record)
-        if self._eval_target_reached(after):
-            self._target_hit = True
-            self._stop_event.set()
-        return counted
-
-    def _eval_snapshot(self) -> dict[str, Any]:
-        state = self.state()
+    def snapshot(self, runner: PokemonRunner | None = None) -> dict[str, Any]:
+        active = runner or self._runner
+        assert active is not None
+        state = active.state()
         status = state.get("status") or {}
         pokemon = state.get("pokemon") or {}
         facing = facing_name(pokemon)
         x, y = pokemon.get("x"), pokemon.get("y")
         objective = None
         try:
-            selector = getattr(self._meta, "select_objective", self._meta.objective)
-            current = selector(status, set(self._world))
-            objective = current.key if current is not None else self._meta.guidance.key
+            selector = getattr(active._meta, "select_objective", active._meta.objective)
+            current = selector(status, set(active._world))
+            objective = current.key if current is not None else active._meta.guidance.key
         except Exception:
-            objective = self._meta.guidance.key
+            objective = active._meta.guidance.key
         control = status.get("control") if isinstance(status.get("control"), str) else None
         if not control:
             control = classify_control(pokemon, status)
-        in_dialogue = (
-            control == "DIALOGUE" if control else text_box_holds_control(pokemon)
-        )
-        snapshot = {
+        in_dialogue = control == "DIALOGUE" if control else text_box_holds_control(pokemon)
+        snap: dict[str, Any] = {
             "map_id": status.get("map_id"),
             "x": x,
             "y": y,
@@ -230,35 +99,101 @@ class EvalGymAgent(GymAgent):
             "exits": status.get("exits") if isinstance(status.get("exits"), list) else [],
         }
         if control:
-            snapshot["control"] = control
+            snap["control"] = control
         screen_text = status.get("screen_text")
         if isinstance(screen_text, str) and screen_text:
-            snapshot["screen_text"] = screen_text
-        return snapshot
+            snap["screen_text"] = screen_text
+        return snap
 
-    def _eval_target_reached(self, snapshot: dict[str, Any]) -> bool:
-        if self._until_map is not None and snapshot.get("map_id") == self._until_map:
+    def target_reached(self, snap: dict[str, Any]) -> bool:
+        if self.until_map is not None and snap.get("map_id") == self.until_map:
             return True
-        if self._until_objective is not None and snapshot.get("objective") == self._until_objective:
+        if self.until_objective is not None and snap.get("objective") == self.until_objective:
             return True
         return False
+
+    def on_emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "observation":
+            self._obs = self.snapshot()
+        elif event_type == "actions":
+            calls = payload.get("tool_calls") or []
+            recorded: list[dict[str, Any]] = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                args = call.get("args")
+                recorded.append(
+                    {
+                        "tool": call.get("tool"),
+                        "args": args if isinstance(args, dict) else {},
+                    }
+                )
+            self._actions = recorded
+        elif event_type == "llm_call":
+            usage = payload.get("usage") or {}
+            prompt = usage.get("prompt_tokens")
+            completion = usage.get("completion_tokens")
+            if isinstance(prompt, int):
+                self.prompt_tokens += prompt
+            if isinstance(completion, int):
+                self.completion_tokens += completion
+
+    def on_turn_start(self) -> None:
+        self._obs = None
+        self._actions = []
+
+    def on_turn_end(self, turn_no: int, _counted: bool) -> None:
+        assert self._runner is not None
+        after = self.snapshot()
+        record = dict(self._obs or after)
+        record["turn"] = turn_no
+        record["actions"] = list(self._actions)
+        if self._actions:
+            last = self._actions[-1]
+            record["action_tool"] = last.get("tool")
+            record["action_args"] = last.get("args")
+        else:
+            record["action_tool"] = None
+            record["action_args"] = None
+        record["after_map_id"] = after.get("map_id")
+        record["after_x"] = after.get("x")
+        record["after_y"] = after.get("y")
+        record["after_objective"] = after.get("objective")
+        self.turns.append(record)
+        if self.target_reached(after):
+            self.target_hit = True
+            self._runner._stop_event.set()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Replay the Gym Agent offline from a save-state and write stuck-loop metrics.",
+        description="Replay PokemonRunner offline from a save-state and write stuck-loop metrics.",
     )
-    parser.add_argument("--compare", nargs=2, metavar=("A", "B"), help="Print a metrics table for two metrics.json files")
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("A", "B"),
+        help="Print a metrics table for two metrics.json files",
+    )
     parser.add_argument("--state", type=Path, help="PyBoy save-state to load")
     parser.add_argument("--rom", type=Path, help="Game Boy ROM path")
     parser.add_argument("--sym", type=Path, help="Optional .sym labels file")
-    parser.add_argument("--turns", type=int, default=DEFAULT_TURNS, help=f"Turn cap (default {DEFAULT_TURNS}, max {HARD_MAX_TURNS})")
+    parser.add_argument(
+        "--turns",
+        type=int,
+        default=DEFAULT_TURNS,
+        help=f"Turn cap (default {DEFAULT_TURNS}, max {HARD_MAX_TURNS})",
+    )
     parser.add_argument("--model", help="Model id; defaults to POKEMON_AGENT_MODEL / provider default")
     parser.add_argument("--out", type=Path, help="Output directory for jsonl, memory copy, and metrics.json")
     parser.add_argument("--seed", type=int, help="Optional RNG seed")
     parser.add_argument("--memory", type=Path, help="Optional notes/memory json to seed the replay")
     parser.add_argument("--until-map", type=int, dest="until_map", help="Stop when this map id is reached")
-    parser.add_argument("--until-objective", dest="until_objective", help="Stop when this objective key is reached")
+    parser.add_argument(
+        "--until-objective",
+        dest="until_objective",
+        help="Stop when this objective key is reached",
+    )
     return parser
 
 
@@ -287,33 +222,6 @@ def compare_metrics(left_path: Path, right_path: Path) -> str:
     return format_compare_table(left, right)
 
 
-def build_eval_config(
-    *,
-    memory_path: Path,
-    model: str | None,
-    turns: int,
-    environ: Mapping[str, str] | None = None,
-) -> HarnessConfig:
-    source = os.environ if environ is None else environ
-    filtered = {
-        key: value
-        for key, value in source.items()
-        if key not in LIVE_PATH_ENV and key != "POKEMON_STALL_TURNS"
-    }
-    overrides: dict[str, Any] = {
-        "memory_path": str(memory_path),
-        "memory_dir": None,
-        "sav_path": None,
-        "sav_writeback_path": None,
-        "stream_status_path": None,
-        "max_turns": turns,
-        "stall_turns": None,
-    }
-    if model:
-        overrides["model"] = model
-    return HarnessConfig.from_env(filtered, **overrides)
-
-
 def _refuse_live_out_dir(out_dir: Path) -> None:
     resolved = out_dir.resolve()
     live_roots = [
@@ -325,29 +233,7 @@ def _refuse_live_out_dir(out_dir: Path) -> None:
             raise SystemExit(f"--out must not be inside {root}")
 
 
-def resolve_eval_sym(rom_path: Path, sym_path: Path | None) -> Path:
-    if sym_path is not None:
-        if not sym_path.is_file():
-            raise SystemExit(f"symbol file not found: {sym_path}")
-        resolved = sym_path
-    else:
-        resolved = resolve_sym_path(rom_path)
-        if resolved is None or not resolved.is_file():
-            raise SystemExit(
-                f"no .sym labels file found for {rom_path.name}; pass --sym or set POKEMON_SYM_PATH"
-            )
-    symbols = parse_sym_file(resolved)
-    missing = [label for label in REQUIRED_LABELS if symbols.address(label) is None]
-    if missing:
-        raise SystemExit(
-            f"symbol file {resolved} is missing RAM labels required for replay metrics: "
-            + ", ".join(missing)
-        )
-    return resolved
-
-
 def note_counts_from_memory(payload: dict[str, Any] | None) -> tuple[int, int]:
-    """Count active and archived notes in a durable-memory seed."""
     payload = payload or {}
     records = payload.get("note_records")
     active = 0
@@ -377,24 +263,23 @@ def note_counts_from_memory(payload: dict[str, Any] | None) -> tuple[int, int]:
 
 
 def require_eval_memory_seed(
-    agent: EvalGymAgent,
+    runner: PokemonRunner,
     *,
     memory_path: Path | None,
     eval_memory: Path,
     allow_deferred: bool,
 ) -> None:
-    """Abort when an explicit --memory seed was rejected or never applied."""
     if memory_path is None:
         return
-    if agent.eval_memory_seed_rejected_reason:
+    if runner.memory_seed_rejected_reason:
         raise SystemExit(
-            f"--memory seed was rejected: {agent.eval_memory_seed_rejected_reason}"
+            f"--memory seed was rejected: {runner.memory_seed_rejected_reason}"
         )
-    if agent.eval_memory_seed_applied:
+    if runner.memory_seed_applied:
         seed_payload = load_memory_file(eval_memory) or {}
         seed_active, seed_archived = note_counts_from_memory(seed_payload)
-        loaded = int(agent.eval_notes_active_start or 0) + int(
-            agent.eval_notes_archived_start or 0
+        loaded = int(runner.memory_seed_notes_active_start or 0) + int(
+            runner.memory_seed_notes_archived_start or 0
         )
         if seed_active + seed_archived > 0 and loaded == 0:
             raise SystemExit(
@@ -403,7 +288,7 @@ def require_eval_memory_seed(
                 "loaded 0 active+archived notes"
             )
         return
-    if allow_deferred and not agent._durable_memory_applied:
+    if allow_deferred and not runner._durable_memory_applied:
         return
     raise SystemExit("--memory seed was not applied")
 
@@ -498,30 +383,36 @@ def run_replay(
             assert client is not None
             return client
 
+        recorder = ReplayRecorder(
+            until_map=until_map,
+            until_objective=until_objective,
+        )
         try:
-            agent = EvalGymAgent(
+            runner = PokemonRunner(
                 base_url="local://eval",
                 load_state=None,
                 client_factory=client_factory,
                 config=eval_config,
+                llm=llm,
+                on_emit=recorder.on_emit,
+                on_turn_start=recorder.on_turn_start,
+                on_turn_end=recorder.on_turn_end,
             )
         except KeyError as exc:
             raise SystemExit(f"missing API key env var: {exc}") from None
-        agent._until_map = until_map
-        agent._until_objective = until_objective
-        agent.force_memory_seed = memory_path is not None
-        if llm is not None:
-            agent._llm = llm
-        agent._prepare_durable_memory()
-        agent._maybe_restore_durable_memory()
+
+        recorder.attach(runner)
+        runner.force_memory_seed = memory_path is not None
+        runner._prepare_durable_memory()
+        runner._maybe_restore_durable_memory()
         require_eval_memory_seed(
-            agent,
+            runner,
             memory_path=memory_path,
             eval_memory=eval_memory,
             allow_deferred=True,
         )
-        start = agent._eval_snapshot()
-        if agent._eval_target_reached(start):
+        start = recorder.snapshot(runner)
+        if recorder.target_reached(start):
             metrics = compute_metrics(
                 [],
                 until_map=until_map,
@@ -533,31 +424,29 @@ def run_replay(
                 metrics["target"]["reached"] = True
                 metrics["target"]["turn"] = 0
         else:
-            agent.run()
+            runner.run()
             metrics = compute_metrics(
-                agent.eval_turns,
+                recorder.turns,
                 until_map=until_map,
                 until_objective=until_objective,
-                prompt_tokens=agent.eval_prompt_tokens,
-                completion_tokens=agent.eval_completion_tokens,
+                prompt_tokens=recorder.prompt_tokens,
+                completion_tokens=recorder.completion_tokens,
             )
         require_eval_memory_seed(
-            agent,
+            runner,
             memory_path=memory_path,
             eval_memory=eval_memory,
             allow_deferred=False,
         )
-        notes_active = int(agent.eval_notes_active_start or 0)
-        notes_archived = int(agent.eval_notes_archived_start or 0)
-        metrics["notes_active"] = notes_active
-        metrics["notes_archived"] = notes_archived
+        metrics["notes_active"] = int(runner.memory_seed_notes_active_start or 0)
+        metrics["notes_archived"] = int(runner.memory_seed_notes_archived_start or 0)
         metrics["model"] = chosen_model
         metrics["turns_requested"] = turns
         (staging / "metrics.json").write_text(
             json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         (staging / "turns.json").write_text(
-            json.dumps(agent.eval_turns, indent=2) + "\n",
+            json.dumps(recorder.turns, indent=2) + "\n",
             encoding="utf-8",
         )
         _publish_staging(staging, out_dir)
@@ -600,6 +489,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"metrics: {Path(args.out) / 'metrics.json'}")
     return 0
+
+
+__all__ = [
+    "DEFAULT_TURNS",
+    "HARD_MAX_TURNS",
+    "LIVE_PATH_ENV",
+    "REQUIRED_LABELS",
+    "ReplayRecorder",
+    "build_eval_config",
+    "build_parser",
+    "compare_metrics",
+    "main",
+    "note_counts_from_memory",
+    "parse_args",
+    "require_eval_memory_seed",
+    "resolve_eval_sym",
+    "run_replay",
+]
 
 
 if __name__ == "__main__":

@@ -11,7 +11,6 @@ import pytest
 
 import harness.examples.gym_agent as gym_agent_module
 from harness.agent import PokemonAgent
-from harness.bench.isolate import build_bench_config
 from harness.config import (
     MANIFEST_SCHEMA_VERSION,
     HarnessConfig,
@@ -19,7 +18,7 @@ from harness.config import (
     file_sha256,
 )
 from harness.durable_memory import memory_path_for_config, memory_path_from_env
-from harness.eval.replay import build_eval_config
+from harness.eval.isolate import build_eval_config, build_trial_config
 from harness.examples.gym_agent import GymAgent, SYSTEM_PROMPT, TOOLS
 from harness.llm import (
     LLMClient,
@@ -433,12 +432,12 @@ def test_bench_and_eval_config_builders_do_not_mutate_os_environ(
     monkeypatch.setenv("POKEMON_STOP_AFTER_BADGE", "1")
     before = dict(os.environ)
 
-    bench_cfg = build_bench_config(
+    bench_cfg = build_trial_config(
         memory_path=tmp_path / "trial" / "memory.json",
         sav_path=tmp_path / "trial" / "pokeblue.sav",
         sav_writeback=tmp_path / "trial" / "pokeblue.sav.live",
         model="mistral-5-flash",
-        turns=25,
+        max_turns=25,
     )
     eval_cfg = build_eval_config(
         memory_path=tmp_path / "eval" / "memory.json",
@@ -678,12 +677,12 @@ def test_host_memory_dir_does_not_leak_into_isolated_bench_or_eval_configs(
     monkeypatch.setenv("POKEMON_AGENT_MEMORY_DIR", str(tmp_path / "host-memory-dir"))
     before = dict(os.environ)
 
-    bench_cfg = build_bench_config(
+    bench_cfg = build_trial_config(
         memory_path=tmp_path / "trial" / "memory.json",
         sav_path=None,
         sav_writeback=None,
         model="openai/gpt-5-nano",
-        turns=10,
+        max_turns=10,
     )
     eval_cfg = build_eval_config(
         memory_path=tmp_path / "eval" / "memory.json",

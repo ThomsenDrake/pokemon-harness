@@ -4,7 +4,8 @@ from typing import Any
 from unittest.mock import patch
 
 from harness.config import HarnessConfig
-from harness.eval.replay import EvalGymAgent
+from harness.eval.replay import ReplayRecorder
+from harness.runtime.loop import PokemonRunner
 from harness.examples.gym_agent import GymAgent
 from harness.meta import (
     DEFAULT_EVAL_GOAL,
@@ -351,10 +352,17 @@ def _event_bits_hex(*flags: int) -> str:
 
 def test_eval_preset_replay_until_objective_matches_start_and_in_run_without_guidance() -> None:
     cfg = HarnessConfig.eval_preset(model="openai/gpt-5-nano")
-    with patch("harness.examples.gym_agent.LLMClient"), patch(
-        "harness.examples.gym_agent.provider_from_env"
+    recorder = ReplayRecorder(until_objective="bill")
+    with patch("harness.runtime.loop.LLMClient"), patch(
+        "harness.runtime.loop.provider_from_env"
     ):
-        agent = EvalGymAgent(config=cfg)
+        runner = PokemonRunner(
+            config=cfg,
+            on_emit=recorder.on_emit,
+            on_turn_start=recorder.on_turn_start,
+            on_turn_end=recorder.on_turn_end,
+        )
+    recorder.attach(runner)
 
     bill_status = {
         **_overworld(36, party=_healthy(level=18), badges=["Boulder", "Cascade"]),
@@ -366,38 +374,37 @@ def test_eval_preset_replay_until_objective_matches_start_and_in_run_without_gui
     }
     live: dict[str, Any] = {"status": bill_status, "pokemon": {"x": 10, "y": 5}}
 
-    agent._until_objective = "bill"
-    with patch.object(agent, "state", side_effect=lambda: live), patch.object(agent, "emit"):
-        start_match = agent._eval_snapshot()
+    with patch.object(runner, "state", side_effect=lambda: live), patch.object(runner, "emit"):
+        start_match = recorder.snapshot(runner)
         assert start_match["objective"] == "bill"
-        assert agent._eval_target_reached(start_match) is True
-        obs_text = agent._observation_text(bill_status)
+        assert recorder.target_reached(start_match) is True
+        obs_text = runner._observation_text(bill_status)
 
     assert f"GOAL: {DEFAULT_EVAL_GOAL}" in obs_text
     assert "CURRENT OBJECTIVE:" not in obs_text
     assert "CHAPTER:" not in obs_text
     assert "HINT:" not in obs_text
     assert "Sea Cottage" not in obs_text
-    assert agent._meta.guidance.objective_turns == 0
+    assert runner._meta.guidance.objective_turns == 0
 
-    agent._until_objective = "house"
-    agent._target_hit = False
+    recorder.until_objective = "house"
+    recorder.target_hit = False
 
     def _advance_turn(_self: Any) -> bool:
         live["status"] = house_status
         return True
 
-    with patch.object(agent, "state", side_effect=lambda: live), patch.object(
-        GymAgent, "_play_one_turn", _advance_turn
+    with patch.object(runner, "state", side_effect=lambda: live), patch.object(
+        PokemonRunner, "_play_one_turn_body", _advance_turn
     ):
-        before = agent._eval_snapshot()
+        before = recorder.snapshot(runner)
         assert before["objective"] == "bill"
-        assert agent._eval_target_reached(before) is False
-        assert agent._play_one_turn() is True
+        assert recorder.target_reached(before) is False
+        assert runner._play_one_turn() is True
 
-    assert agent._target_hit is True
-    assert agent.should_stop() is True
-    assert agent.eval_turns[-1]["after_objective"] == "house"
+    assert recorder.target_hit is True
+    assert runner.should_stop() is True
+    assert recorder.turns[-1]["after_objective"] == "house"
 
 
 def test_eval_preset_preserves_seeded_substep_notes_without_leaking_objective_keys() -> None:

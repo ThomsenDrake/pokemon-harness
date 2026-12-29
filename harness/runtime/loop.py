@@ -5,7 +5,7 @@ import base64
 import json
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from harness import PokemonAgent
 from harness.actions.battle import (
@@ -220,11 +220,25 @@ class PokemonRunner(PokemonAgent):
             cancel_fn=self.should_stop,
         )
 
-    def __init__(self, *, config: HarnessConfig | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        config: HarnessConfig | None = None,
+        llm: Any | None = None,
+        on_emit: Callable[[str, dict[str, Any]], None] | None = None,
+        on_run_start: Callable[[], None] | None = None,
+        on_turn_start: Callable[[], None] | None = None,
+        on_turn_end: Callable[[int, bool], None] | None = None,
+        **kwargs: Any,
+    ) -> None:
         resolved_config = config if config is not None else HarnessConfig.from_env()
         super().__init__(config=resolved_config, **kwargs)
         self._config: HarnessConfig = resolved_config
-        self._llm = self._build_llm_client(resolved_config)
+        self._llm = llm if llm is not None else self._build_llm_client(resolved_config)
+        self._on_emit = on_emit
+        self._on_run_start = on_run_start
+        self._on_turn_start = on_turn_start
+        self._on_turn_end = on_turn_end
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._working_memory = WorkingMemory(
@@ -561,6 +575,34 @@ class PokemonRunner(PokemonAgent):
         self._durable_live_play_minutes: int | None = None
         # Resume/load_state sidecars already restored checkpoint memory.
         self._checkpoint_sidecar_applied = False
+        self.force_memory_seed = False
+        self.memory_seed_applied = False
+        self.memory_seed_rejected_reason: str | None = None
+        self.memory_play_time_bypass: str | None = None
+        self.memory_seed_notes_active_start: int | None = None
+        self.memory_seed_notes_archived_start: int | None = None
+        self._memory_seed_logged = False
+        self.stop_reason: str | None = None
+        self.last_run_manifest: dict[str, Any] | None = None
+
+    def screenshot_bytes(self) -> bytes:
+        getter = getattr(self._client, "get_screenshot_bytes", None)
+        if callable(getter):
+            png = getter()
+            if isinstance(png, bytes):
+                return png
+        return super().screenshot_bytes()
+
+    def emit(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        turn_id: str | None = None,
+    ) -> None:
+        super().emit(event_type, payload, turn_id=turn_id)
+        if self._on_emit is not None:
+            self._on_emit(event_type, payload)
 
     def _mark_durable_dirty(self) -> None:
         self._durable_memory_dirty = True
@@ -1083,6 +1125,8 @@ class PokemonRunner(PokemonAgent):
 
     def _prepare_durable_memory(self) -> None:
         """Read the save-keyed file at Play. Apply later, once identity is known."""
+        if self._durable_memory_applied and self.force_memory_seed:
+            return
         self._durable_memory_pending = None
         self._durable_memory_applied = False
         self._durable_memory_dirty = False
@@ -1123,8 +1167,39 @@ class PokemonRunner(PokemonAgent):
     def _durable_memory_mismatch_reason(
         self, stored: dict[str, Any], current: dict[str, Any]
     ) -> str | None:
-        """Live Continue/restart guard. Replay may override the play_time check."""
-        return memory_mismatch_reason(stored, current)
+        reason = memory_mismatch_reason(stored, current)
+        if (
+            self.force_memory_seed
+            and isinstance(reason, str)
+            and "ahead of save" in reason
+        ):
+            self.memory_play_time_bypass = reason
+            return None
+        if self.force_memory_seed and reason:
+            self.memory_seed_rejected_reason = reason
+        return reason
+
+    def _log_forced_memory_seed(self) -> None:
+        active = self.memory_seed_notes_active_start or 0
+        archived = self.memory_seed_notes_archived_start or 0
+        bypass = self.memory_play_time_bypass
+        detail = f" ({bypass}; live play_time guard bypassed)" if bypass else ""
+        message = (
+            f"FORCE-LOADED replay memory seed: {active} active notes, "
+            f"{archived} archived notes{detail}"
+        )
+        print(message, flush=True)
+        self._emit_safe(
+            "lifecycle",
+            {
+                "status": "eval_memory_seed_force_loaded",
+                "notes_active": active,
+                "notes_archived": archived,
+                "play_time_bypass": bypass,
+                "message": message,
+            },
+        )
+        self._memory_seed_logged = True
 
     def _maybe_restore_durable_memory(self, state: dict[str, Any] | None = None) -> None:
         if self._durable_memory_applied:
@@ -1186,6 +1261,12 @@ class PokemonRunner(PokemonAgent):
             "lifecycle",
             {"status": "durable_memory_restored", "path": str(path)},
         )
+        self.memory_seed_applied = True
+        if self.memory_seed_notes_active_start is None:
+            self.memory_seed_notes_active_start = len(self._active_note_records())
+            self.memory_seed_notes_archived_start = self._archived_note_count()
+        if self.force_memory_seed and not self._memory_seed_logged:
+            self._log_forced_memory_seed()
 
     def _merge_live_learned_warps(
         self,
@@ -2320,7 +2401,7 @@ class PokemonRunner(PokemonAgent):
                     rom_filename if isinstance(rom_filename, str) else None
                 )
             )
-            if self._config.durable_memory
+            if (self._config.durable_memory or self.force_memory_seed)
             else None
         )
         tools_reg = getattr(self, "_tools", None)
@@ -2338,6 +2419,7 @@ class PokemonRunner(PokemonAgent):
             start_state_sha256=file_sha256(start_state_path),
             memory_seed_sha256=memory_seed_sha256,
         )
+        self.last_run_manifest = manifest
         self._emit_safe("run_manifest", manifest)
         return manifest
 
@@ -2348,6 +2430,7 @@ class PokemonRunner(PokemonAgent):
                     gym_system_message(self._tools.system_prompt, config=self._config)
                 ]
         self._run_cost = 0.0
+        self.stop_reason = None
         self._autoplay.reset_for_run()
         self._prepare_durable_memory()
 
@@ -2363,6 +2446,9 @@ class PokemonRunner(PokemonAgent):
 
         self._emit_run_manifest(initial_state)
 
+        if self._on_run_start is not None:
+            self._on_run_start()
+
         try:
             self._run_loop()
         finally:
@@ -2373,6 +2459,7 @@ class PokemonRunner(PokemonAgent):
         while not self.should_stop():
             if self._max_turns and self._turn_counter >= self._max_turns:
                 self._flush_ingame_save_before_exit()
+                self.stop_reason = "max_turns_reached"
                 self.emit("lifecycle", {"status": "max_turns_reached", "turns": self._turn_counter})
                 return
             self._maybe_restore_durable_memory()
@@ -2390,18 +2477,18 @@ class PokemonRunner(PokemonAgent):
                 )
             if stop_reached:
                 self._flush_ingame_save_before_exit()
+                self.stop_reason = "all_milestones_complete"
                 self.emit("lifecycle", {"status": "all_milestones_complete"})
                 return
             milestone = self._meta.current_milestone(status_now)
             goal_label = milestone.label if milestone is not None else "Champion"
-            # Stall abort: reset the clock whenever a new milestone lands; bail if it's
-            # been silent too long (stuck looping past the rollback budget).
             reached = len(self._meta.state.reached)
             if reached > self._last_ms_count:
                 self._last_ms_count = reached
                 self._stall_base_turn = self._turn_counter
             elif self._stall_turns and (self._turn_counter - self._stall_base_turn) >= self._stall_turns:
                 self._flush_ingame_save_before_exit()
+                self.stop_reason = "stalled"
                 self.emit("lifecycle", {
                     "status": "stalled",
                     "turns_since_milestone": self._turn_counter - self._stall_base_turn,
@@ -2417,10 +2504,7 @@ class PokemonRunner(PokemonAgent):
 
                 try:
                     counted_turn = self._play_one_turn()
-                    # Catch a badge or Pokécenter entered during this turn.
-                    # Start-of-turn save cannot see progress the model just made.
                     self._autoplay_ingame_save()
-                    # Meta supervision: milestones, rollback, budget.
                     if counted_turn:
                         verdict = self._meta.observe(self._status(), self._run_cost)
                     else:
@@ -2434,6 +2518,7 @@ class PokemonRunner(PokemonAgent):
 
                 if verdict["over_budget"]:
                     self._flush_ingame_save_before_exit()
+                    self.stop_reason = "budget_exceeded"
                     self.emit("budget_exceeded", {
                         "run_cost_usd": self._run_cost,
                         "limit_usd": self._meta.config.budget_usd,
@@ -2441,8 +2526,10 @@ class PokemonRunner(PokemonAgent):
                     return
                 if verdict["rolled_back"]:
                     self._persist_durable_memory(force=True)
-                    continue  # state (and our history/notes) were restored
+                    continue
                 self._persist_durable_memory()
+        if self.stop_reason is None:
+            self.stop_reason = "stopped"
 
     @property
     def _continue_boot_done(self) -> bool:
@@ -2817,6 +2904,14 @@ class PokemonRunner(PokemonAgent):
         return memory_call is not None, game_call is not None
 
     def _play_one_turn(self) -> bool:
+        if self._on_turn_start is not None:
+            self._on_turn_start()
+        counted = self._play_one_turn_body()
+        if self._on_turn_end is not None:
+            self._on_turn_end(int(self._turn_counter or 0), counted)
+        return counted
+
+    def _play_one_turn_body(self) -> bool:
         """Run one agent turn. False when an LLM failure skipped the decision (not gameplay)."""
         if self._recover_lab_softlock():
             return True

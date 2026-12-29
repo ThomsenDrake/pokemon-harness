@@ -1,4 +1,4 @@
-"""Generic metric matchers over a trial harness.jsonl and RAM snapshots."""
+"""Generic scenario success and metric matchers over trial JSONL events."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from harness.bench.scenario import FIRST_TURN_KINDS, MetricDef, Scenario, SuccessDef
+from harness.eval.scenario import FIRST_TURN_KINDS, MetricDef, Scenario, SuccessDef
 from harness.llm import estimate_cost_usd
 
 
@@ -53,12 +53,6 @@ def _payload(event: dict[str, Any]) -> dict[str, Any]:
 
 def _compile(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern)
-
-
-def _screen_text(event: dict[str, Any]) -> str:
-    payload = _payload(event)
-    text = payload.get("screen_text")
-    return text if isinstance(text, str) else ""
 
 
 def _party_moves(snapshot: dict[str, Any]) -> list[str]:
@@ -149,7 +143,6 @@ def _event_screen_text(event: dict[str, Any]) -> str:
 
 
 def _screen_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep observation and RAM screens as separate phases, in log order."""
     rows: list[dict[str, Any]] = []
     last_turn = 0
     for event in events:
@@ -170,11 +163,9 @@ def _screen_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build per-turn RAM views. Post-action snapshots win over observations."""
     by_turn: dict[int, dict[str, Any]] = {}
     order: list[int] = []
     last_turn = 0
-    saw_ram = False
     for event in events:
         kind = event.get("type")
         if kind not in {"observation", "ram_snapshot", "actions"}:
@@ -193,16 +184,18 @@ def _snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if isinstance(calls, list):
                 row["actions"] = [call for call in calls if isinstance(call, dict)]
             continue
-        if kind == "ram_snapshot":
-            saw_ram = True
         ram_keys = (
             "bag",
             "party",
             "party_count",
             "box_count",
             "map_id",
+            "map_name",
             "x",
             "y",
+            "badges",
+            "event_bits",
+            "milestones_reached",
         )
         view_keys = ("screen_text", "control", "in_front", "facing")
         for key in ram_keys:
@@ -218,10 +211,21 @@ def _snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             text = _event_screen_text(event)
             if text:
                 row["screen_text"] = text
-    rows = [by_turn[turn] for turn in order]
-    if saw_ram:
-        return rows
-    return rows
+    return [by_turn[turn] for turn in order]
+
+
+def _has_event_flag(snapshot: dict[str, Any], flag: int) -> bool:
+    raw = snapshot.get("event_bits")
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        data = bytes.fromhex(raw)
+    except ValueError:
+        return False
+    byte_index = flag >> 3
+    if byte_index < 0 or byte_index >= len(data):
+        return False
+    return bool(data[byte_index] & (1 << (flag & 7)))
 
 
 def success_reached(snapshot: dict[str, Any], success: SuccessDef) -> bool:
@@ -241,6 +245,27 @@ def success_reached(snapshot: dict[str, Any], success: SuccessDef) -> bool:
         pattern = _compile(str(spec.get("regex") or ""))
         text = snapshot.get("screen_text")
         return isinstance(text, str) and bool(pattern.search(text))
+    if kind == "map_id":
+        return snapshot.get("map_id") == spec.get("map_id")
+    if kind == "badge_count_gte":
+        badges = snapshot.get("badges")
+        n = spec.get("n")
+        return isinstance(badges, list) and isinstance(n, int) and len(badges) >= n
+    if kind == "badge":
+        badges = snapshot.get("badges")
+        wanted = str(spec.get("badge") or "").strip().lower()
+        return isinstance(badges, list) and any(
+            isinstance(item, str) and item.strip().lower() == wanted for item in badges
+        )
+    if kind == "milestone":
+        milestones = snapshot.get("milestones_reached")
+        wanted = str(spec.get("milestone") or "").strip().lower()
+        return isinstance(milestones, list) and any(
+            isinstance(item, str) and item.strip().lower() == wanted for item in milestones
+        )
+    if kind == "event_flag":
+        flag = spec.get("flag")
+        return isinstance(flag, int) and _has_event_flag(snapshot, flag)
     return False
 
 

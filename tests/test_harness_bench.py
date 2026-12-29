@@ -8,13 +8,12 @@ from typing import Any
 import pytest
 
 from env.emulator import FakeEmulator
-from harness.bench.isolate import live_paths_from_env, refuse_live_writes
-from harness.bench.metrics import evaluate_metric, read_jsonl, score_trial
-from harness.bench.report import aggregate_trials, render_markdown
 from env.paths import PROJECT_ROOT
-from harness.bench.isolate import refuse_live_out_dir
-from harness.bench.runner import run_scenario
-from harness.bench.scenario import load_scenario
+from harness.eval.isolate import live_paths_from_env, refuse_live_out_dir, refuse_live_writes
+from harness.eval.metrics import evaluate_metric, read_jsonl, score_trial
+from harness.eval.report import aggregate_trials, load_trial_results, render_markdown
+from harness.eval.runner import run_scenario
+from harness.eval.scenario import MetricDef, load_scenario
 from harness.llm import LLMResponse
 
 FIXTURES = Path(__file__).parent / "fixtures" / "bench"
@@ -81,8 +80,6 @@ def test_metric_matchers_against_fixture_jsonl() -> None:
     assert evaluate_metric(_metric("cost_usd"), events) == pytest.approx(0.00020085)
     bag_metric = _metric("party_grew_turn")
     assert bag_metric.kind == "first_party_count_gt"
-
-    from harness.bench.scenario import MetricDef
 
     bag = MetricDef(id="got_balls", kind="first_bag_item", spec={"regex": "(?i)pok.?\\s*ball"})
     assert evaluate_metric(bag, events) == 7
@@ -340,10 +337,10 @@ def test_smoke_two_turns_stubbed_llm_does_not_touch_live_files(
     llm = _FakeLLM()
     result = run_scenario(
         scenario_path=scenario_path,
-        variant_name="A",
         trials=1,
         max_turns=2,
         out_dir=out_dir,
+        preset="stream",
         rom_path=rom,
         model="openai/gpt-5-nano",
         emulator_factory=lambda _rom, _sym: BenchFakeEmulator(_rom),
@@ -355,18 +352,22 @@ def test_smoke_two_turns_stubbed_llm_does_not_touch_live_files(
     trial = result["trials"][0]
     assert trial["turns"] == 2
     assert trial["success"] is False
+    assert trial["passed"] is False
     assert trial["metrics"]["knows_cut_turn"] == 2
-    assert (out_dir / "variant-A" / "trial-001" / "harness.jsonl").is_file()
+    trial_dir = out_dir / "tiny" / "trial_001"
+    assert (trial_dir / "harness.jsonl").is_file()
+    assert (trial_dir / "manifest.json").is_file()
+    assert (trial_dir / "metrics.json").is_file()
     assert (out_dir / "report.md").is_file()
+    assert (out_dir / "metrics.json").is_file()
     assert live_sav.read_bytes() == b"sav-bytes"
     assert live_memory.read_text(encoding="utf-8") == '{"notes":"live-notes"}'
     assert Path(str(live_sav) + ".live").read_bytes() == b"sav-live"
     assert Path(str(live_memory) + ".live").read_text(encoding="utf-8") == '{"notes":"live-live"}'
-    harness_text = (out_dir / "variant-A" / "trial-001" / "harness.jsonl").read_text(encoding="utf-8")
+    harness_text = (trial_dir / "harness.jsonl").read_text(encoding="utf-8")
     assert "test-not-a-real-key" not in harness_text
-    copied = out_dir / "variant-A" / "trial-001" / "live-copies"
+    copied = trial_dir / "live-copies"
     assert (copied / "pokeblue.sav").read_bytes() == b"sav-bytes"
-    trial_dir = out_dir / "variant-A" / "trial-001"
     assert (trial_dir / "pokeblue.sav").is_file()
     restored = False
     for line in harness_text.splitlines():
@@ -374,7 +375,7 @@ def test_smoke_two_turns_stubbed_llm_does_not_touch_live_files(
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         if payload.get("status") == "durable_memory_restored":
             restored = True
-            assert str(trial_dir) in str(payload.get("path") or "") or ".trial-001.staging" in str(
+            assert str(trial_dir) in str(payload.get("path") or "") or ".trial_001.staging" in str(
                 payload.get("path") or ""
             )
     assert restored
@@ -405,7 +406,6 @@ def test_run_refuses_out_dir_equal_to_live_memory(
     with pytest.raises(SystemExit, match="live save/memory"):
         run_scenario(
             scenario_path=scenario_path,
-            variant_name="A",
             trials=1,
             max_turns=1,
             out_dir=live_memory,
@@ -442,9 +442,8 @@ def test_failed_rerun_keeps_previous_trial(
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-real-key")
     monkeypatch.setenv("POKEMON_LLM_PROVIDER", "openrouter")
     out_dir = tmp_path / "bench-out"
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         scenario_path=scenario_path,
-        variant_name="A",
         trials=1,
         max_turns=1,
         out_dir=out_dir,
@@ -454,11 +453,11 @@ def test_failed_rerun_keeps_previous_trial(
         sym_path=tmp_path / "pokeblue.sym",
     )
     run_scenario(**kwargs)
-    previous = (out_dir / "variant-A" / "trial-001" / "trial.json").read_text(encoding="utf-8")
+    previous = (out_dir / "tiny" / "trial_001" / "metrics.json").read_text(encoding="utf-8")
     memory_path.unlink()
     with pytest.raises(SystemExit, match="memory snapshot not found"):
         run_scenario(**kwargs)
-    assert (out_dir / "variant-A" / "trial-001" / "trial.json").read_text(encoding="utf-8") == previous
+    assert (out_dir / "tiny" / "trial_001" / "metrics.json").read_text(encoding="utf-8") == previous
 
 
 def test_report_ignores_leftover_trials_from_a_larger_batch(tmp_path: Path) -> None:
@@ -481,7 +480,6 @@ def test_report_ignores_leftover_trials_from_a_larger_batch(tmp_path: Path) -> N
         json.dumps({"variant": "A", "scenario": "vermilion-cut", "trials": [1]}),
         encoding="utf-8",
     )
-    from harness.bench.report import load_trial_results
 
     rows = load_trial_results(tmp_path)
     assert len(rows) == 1
