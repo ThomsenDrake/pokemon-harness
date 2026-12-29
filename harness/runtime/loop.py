@@ -18,6 +18,7 @@ from harness.actions.battle import (
     real_party,
     two_option_menu_ready,
 )
+from harness.actions.menus import MenuActionController, MenuActionEnv
 from harness.actions.navigation import (
     TURN_FRAMES,
     NavigationController,
@@ -409,6 +410,19 @@ class PokemonRunner(PokemonAgent):
                 two_option_menu_ready=lambda pokemon: self._two_option_menu_ready(pokemon),
             )
         )
+        self._menus = MenuActionController(
+            MenuActionEnv(
+                state=lambda: self.state(),
+                status=lambda: self._status(),
+                press=lambda button: self.press(button),
+                sequence=lambda steps: self.sequence(steps),
+                should_stop=lambda: self.should_stop(),
+                two_option_menu_ready=lambda pokemon: self._two_option_menu_ready(pokemon),
+                on_screen_observed=lambda status, pokemon: self._observe_factual_journal(
+                    status, pokemon
+                ),
+            )
+        )
         self._raw_actions = RawActionController(
             RawActionEnv(
                 state=lambda: self.state(),
@@ -456,6 +470,18 @@ class PokemonRunner(PokemonAgent):
                 tool_battle_switch=lambda party_slot: self._tool_battle_switch(party_slot),
                 tool_battle_use_item=lambda item_name, target_slot: self._tool_battle_use_item(
                     item_name, target_slot
+                ),
+                tool_use_item=lambda item_name, target_slot: self._tool_use_item(
+                    item_name, target_slot
+                ),
+                tool_party_action=lambda action, slot, second_slot, move_name, fly_destination: self._tool_party_action(
+                    action, slot, second_slot, move_name, fly_destination
+                ),
+                tool_shop=lambda action, item_name, quantity: self._tool_shop(
+                    action, item_name, quantity
+                ),
+                tool_pc_pokemon=lambda action, slot, box: self._tool_pc_pokemon(
+                    action, slot, box
                 ),
                 dispatch_tool=lambda name, args: self._dispatch_tool(name, args),
                 perception_snapshot=lambda: self._perception_snapshot(),
@@ -2013,6 +2039,40 @@ class PokemonRunner(PokemonAgent):
         self, item_name: str, target_slot: int | None = None
     ) -> dict[str, Any]:
         return self._battle.battle_use_item(item_name, target_slot=target_slot)
+
+    def _tool_use_item(
+        self, item_name: str, target_slot: int | None = None
+    ) -> dict[str, Any]:
+        return self._menus.tool_use_item(item_name, target_slot=target_slot)
+
+    def _tool_party_action(
+        self,
+        action: str,
+        slot: int,
+        second_slot: int | None = None,
+        move_name: str | None = None,
+        fly_destination: str | None = None,
+    ) -> dict[str, Any]:
+        return self._menus.tool_party_action(
+            action,
+            slot,
+            second_slot=second_slot,
+            move_name=move_name,
+            fly_destination=fly_destination,
+        )
+
+    def _tool_shop(
+        self, action: str, item_name: str | None = None, quantity: int = 1
+    ) -> dict[str, Any]:
+        return self._menus.tool_shop(action, item_name=item_name, quantity=quantity)
+
+    def _tool_pc_pokemon(
+        self, action: str, slot: int | None = None, box: int | None = None
+    ) -> dict[str, Any]:
+        result = self._menus.tool_pc_pokemon(action, slot=slot, box=box)
+        if result.get("ok") and str(action).strip().lower() == "change_box":
+            self._commit_durable_memory()
+        return result
 
     def _tool_run_away(self) -> dict[str, Any]:
         return self._battle.run_away()

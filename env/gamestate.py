@@ -330,6 +330,15 @@ def read_pc_item_count(symbols: SymbolMap, read_byte: ReadByte) -> int | None:
     return min(read_byte(count_addr), PC_ITEM_CAPACITY)
 
 
+def read_pc_box_num(symbols: SymbolMap, read_byte: ReadByte) -> int | None:
+    """Active 1-based Pokemon Storage System box from wCurrentBoxNum (& 0x7F + 1)."""
+    box_addr = symbols.address("wCurrentBoxNum")
+    if box_addr is None:
+        return None
+    box_num = (read_byte(box_addr) & 0x7F) + 1
+    return box_num if 1 <= box_num <= 12 else None
+
+
 def rom_file_offset(bank: int, address: int) -> int:
     """Map a banked Game Boy CPU address to a ROM file offset."""
     if address < 0x4000:
@@ -526,6 +535,9 @@ def read_game_status(
     pc_count = read_pc_item_count(symbols, read_byte)
     if pc_count is not None:
         out["pc_item_count"] = pc_count
+    pc_box = read_pc_box_num(symbols, read_byte)
+    if pc_box is not None:
+        out["pc_box"] = pc_box
 
     out["party"] = _read_party(symbols, read_byte, move_base_pp)
     out["battle"] = _read_battle(symbols, read_byte, move_base_pp)
@@ -565,6 +577,7 @@ def read_game_status(
         out["bg_objects"] = []
         out["menu"] = None
         out.pop("pc_item_count", None)
+        out.pop("pc_box", None)
     return out
 
 
