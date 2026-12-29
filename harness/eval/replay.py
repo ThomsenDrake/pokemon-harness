@@ -502,16 +502,6 @@ def run_replay(
             agent.force_memory_seed = memory_path is not None
             if llm is not None:
                 agent._llm = llm
-            agent._surface_manifest_context = {
-                "start_state_path": state_path,
-                "rom_path": rom_path,
-                "memory_path": eval_memory,
-                "emulator": {
-                    "implementation": type(emulator).__name__,
-                    "seed": seed,
-                },
-                "sampling": {"model": chosen_model},
-            }
             # Restore before the turn-zero target check so --until-objective
             # sees the seeded world, and reject a bad seed before any model call.
             agent._prepare_durable_memory()
@@ -543,7 +533,6 @@ def run_replay(
                     prompt_tokens=agent.eval_prompt_tokens,
                     completion_tokens=agent.eval_completion_tokens,
                 )
-            model_surface = agent._emit_model_surface()
             require_eval_memory_seed(
                 agent,
                 memory_path=memory_path,
@@ -555,7 +544,6 @@ def run_replay(
             metrics["notes_active"] = notes_active
             metrics["notes_archived"] = notes_archived
             metrics["model"] = chosen_model
-            metrics["model_surface"] = model_surface
             metrics["turns_requested"] = turns
             (staging / "metrics.json").write_text(
                 json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"

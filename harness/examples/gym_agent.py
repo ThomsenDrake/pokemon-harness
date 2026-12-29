@@ -85,7 +85,6 @@ from harness.llm import (
     gym_completion_kwargs,
     gym_history_assistant_message,
     gym_system_message,
-    llm_provider_name_from_env,
     max_completion_tokens_from_env,
     provider_from_env,
     resolve_agent_model,
@@ -99,7 +98,6 @@ from harness.meta import (
     default_escalation_model,
 )
 from harness.objectives import STEPS
-from harness.surface.manifest import build_manifest
 
 load_dotenv()
 
@@ -950,8 +948,6 @@ class GymAgent(PokemonAgent):
         self._durable_live_play_minutes: int | None = None
         # Resume/load_state sidecars already restored checkpoint memory.
         self._checkpoint_sidecar_applied = False
-        self._surface_manifest_context: dict[str, Any] = {}
-        self._model_surface_manifest: dict[str, Any] | None = None
 
     # ── checkpoint round-trip (includes meta progress + notes + walls) ──
 
@@ -6544,71 +6540,7 @@ class GymAgent(PokemonAgent):
 
     # ── main loop ──────────────────────────────────────────────────────
 
-    def _surface_system_prompt(self) -> str | None:
-        if not self._history:
-            return None
-        content = self._history[0].get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
-                    return item["text"]
-        return None
-
-    def _emit_model_surface(self) -> dict[str, Any]:
-        if self._model_surface_manifest is not None:
-            return self._model_surface_manifest
-        context = self._surface_manifest_context
-        try:
-            state = self.state()
-        except Exception:
-            state = {}
-        rom_metadata = state.get("rom") if isinstance(state.get("rom"), dict) else None
-        rom_filename = rom_metadata.get("filename") if rom_metadata else None
-        memory_path = context.get("memory_path")
-        if memory_path is None:
-            memory_path = self._committed_memory_path(
-                rom_filename if isinstance(rom_filename, str) else None
-            )
-        model = resolve_agent_model()
-        completion = gym_completion_kwargs(model)
-        reasoning_effort = completion.get("reasoning_effort")
-        extra_body = completion.get("extra_body")
-        if reasoning_effort is None and isinstance(extra_body, dict):
-            reasoning = extra_body.get("reasoning")
-            if isinstance(reasoning, dict):
-                reasoning_effort = reasoning.get("effort")
-        sampling = {
-            "model": model,
-            "provider": llm_provider_name_from_env(),
-            "temperature": completion.get("temperature"),
-            "top_p": completion.get("top_p"),
-            "seed": completion.get("seed"),
-            "max_completion_tokens": completion.get("max_tokens"),
-            "reasoning_effort": reasoning_effort,
-        }
-        sampling.update(context.get("sampling") or {})
-        manifest = build_manifest(
-            scenario_id=context.get("scenario_id"),
-            start_state_path=context.get("start_state_path"),
-            start_state_sha256=context.get("start_state_sha256"),
-            harness_commit=context.get("harness_commit"),
-            rom_path=context.get("rom_path"),
-            rom_metadata=rom_metadata,
-            memory_path=memory_path,
-            emulator=context.get("emulator"),
-            sampling=sampling,
-            assistance=context.get("assistance"),
-            tool_schemas=TOOLS,
-            system_prompt=self._surface_system_prompt(),
-        )
-        self._model_surface_manifest = manifest
-        self._emit_safe("model_surface", manifest)
-        return manifest
-
     def run(self) -> None:
-        self._model_surface_manifest = None
         with self._lock:
             if not self._history:
                 self._history = [_cached(SYSTEM_PROMPT)]
@@ -6625,7 +6557,6 @@ class GymAgent(PokemonAgent):
         except Exception:
             pass
 
-        self._emit_model_surface()
         try:
             self._run_loop()
         finally:
