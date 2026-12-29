@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -18,6 +17,15 @@ from harness.actions.navigation import (
     text_box_holds_control,
     warp_in_progress,
 )
+from harness.actions.registry import (
+    _BUTTON_RE,
+    _NOTE_CALL_RE,
+    _NOTE_KW_RE,
+    _TEXT_TOOL_RE,
+    _paren_args_at,
+    _parse_note_text_args,
+    parse_text_tool_call,
+)
 from harness.perception.events import (
     bag_counts,
     goto_history_outcome,
@@ -25,122 +33,6 @@ from harness.perception.events import (
     overworld_control,
     target_identity,
 )
-
-_TEXT_TOOL_RE = re.compile(
-    r"\b(move|goto|press|battle_move|run_away|note|take_starter)\s*\(([^)]*)\)",
-    re.IGNORECASE,
-)
-_NOTE_CALL_RE = re.compile(r"\bnote\s*\(", re.IGNORECASE)
-_NOTE_KW_RE = re.compile(
-    r"""(?P<key>op|index|text)\s*[:=]\s*(?:"""
-    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
-    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
-    r"""(?P<bare>-?\d+|add|append|replace|delete))""",
-    re.IGNORECASE,
-)
-_BUTTON_RE = re.compile(r"START|SELECT|UP|DOWN|LEFT|RIGHT|A|B", re.IGNORECASE)
-
-
-def _paren_args_at(content: str, open_idx: int) -> str | None:
-    depth = 0
-    quote: str | None = None
-    escape = False
-    for i in range(open_idx, len(content)):
-        ch = content[i]
-        if quote is not None:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in "\"'":
-            quote = ch
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return content[open_idx + 1 : i]
-    return None
-
-
-def _parse_note_text_args(raw: str) -> dict[str, Any]:
-    raw = raw.strip()
-    try:
-        obj = json.loads("{" + raw + "}")
-        if isinstance(obj, dict) and obj:
-            return obj
-    except (json.JSONDecodeError, ValueError):
-        pass
-    parsed: dict[str, Any] = {}
-    for match in _NOTE_KW_RE.finditer(raw):
-        key = match.group("key").lower()
-        if match.group("dq") is not None:
-            value: Any = match.group("dq")
-        elif match.group("sq") is not None:
-            value = match.group("sq")
-        else:
-            value = match.group("bare")
-        if key == "index" and isinstance(value, str) and re.fullmatch(r"-?\d+", value):
-            value = int(value)
-        parsed[key] = value
-    if parsed:
-        return parsed
-    if re.search(r"\bop\b", raw, re.IGNORECASE):
-        return {"op": "invalid"}
-    return {"text": raw.strip("\"'")}
-
-
-def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | None:
-    if not content:
-        return None
-    matches = _TEXT_TOOL_RE.findall(content)
-    if not matches:
-        return None
-    name, raw = matches[-1]
-    name = name.lower()
-    raw = raw.strip()
-    if name == "note":
-        last_note = None
-        for match in _NOTE_CALL_RE.finditer(content):
-            last_note = match
-        if last_note is not None:
-            extracted = _paren_args_at(content, last_note.end() - 1)
-            if extracted is not None:
-                raw = extracted.strip()
-        return name, _parse_note_text_args(raw)
-    if name in ("run_away", "take_starter"):
-        return name, {}
-    try:
-        obj = json.loads("{" + raw + "}")
-        if isinstance(obj, dict) and obj:
-            return name, obj
-    except (json.JSONDecodeError, ValueError):
-        pass
-    if name == "goto":
-        nums = re.findall(r"-?\d+", raw)
-        if len(nums) >= 2:
-            return name, {"x": int(nums[0]), "y": int(nums[1])}
-    elif name == "battle_move":
-        nums = re.findall(r"-?\d+", raw)
-        if nums:
-            return name, {"slot": int(nums[0])}
-    elif name == "move":
-        direction = re.search(r"UP|DOWN|LEFT|RIGHT", raw, re.IGNORECASE)
-        steps = re.search(r"\d+", raw)
-        if direction:
-            return name, {
-                "direction": direction.group().upper(),
-                "steps": int(steps.group()) if steps else 1,
-            }
-    elif name == "press":
-        buttons = [b.upper() for b in _BUTTON_RE.findall(raw)]
-        if buttons:
-            return name, {"buttons": buttons}
-    return None
 
 
 def strip_image_urls(value: Any) -> Any:

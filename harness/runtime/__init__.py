@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from harness.runtime.autoplay import (
     AUTO_SAVE_HINT,
     BIT_DISABLE_JOYPAD,
@@ -82,6 +84,32 @@ from harness.runtime.legacy_skips import (
     LegacySkipsEnv,
 )
 
+if TYPE_CHECKING:
+    from harness.runtime.loop import (
+        MAX_HISTORY_TURNS,
+        MAX_TOOL_CALLS_PER_TURN,
+        PokemonRunner,
+        replay_assistant_content,
+    )
+
+_LOOP_EXPORTS = frozenset(
+    {
+        "MAX_HISTORY_TURNS",
+        "MAX_TOOL_CALLS_PER_TURN",
+        "PokemonRunner",
+        "replay_assistant_content",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LOOP_EXPORTS:
+        from harness.runtime import loop
+
+        return getattr(loop, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AUTO_SAVE_HINT",
     "AutoplayController",
@@ -128,6 +156,7 @@ __all__ = [
     "LegacySkipsEnv",
     "MAX_CONTINUE_MENU_PRESSES",
     "MAX_CONTINUE_TITLE_PRESSES",
+    "MAX_HISTORY_TURNS",
     "MAX_INGAME_SAVE_BACKOUT_PRESSES",
     "MAX_INGAME_SAVE_FAILURES",
     "MAX_INGAME_SAVE_FLUSH_ROUNDS",
@@ -135,6 +164,8 @@ __all__ = [
     "MAX_INGAME_SAVE_POLLS",
     "MAX_INGAME_SAVE_READY_POLLS",
     "MAX_INGAME_SAVE_START_PRESSES",
+    "MAX_TOOL_CALLS_PER_TURN",
+    "PokemonRunner",
     "SAVE_MENU_HINT",
     "START_MENU_MAX_DEX",
     "START_MENU_MAX_NO_DEX",
@@ -153,6 +184,7 @@ __all__ = [
     "is_input_locked",
     "label_int",
     "menu_ram_snapshot",
+    "replay_assistant_content",
     "safe_to_ingame_save",
     "save_restored_to_wram",
     "screen_hash",

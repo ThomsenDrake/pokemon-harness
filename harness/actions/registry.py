@@ -1,0 +1,435 @@
+"""Tool schemas, system prompt, text-tool-call recovery, and tool dispatch."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from harness.config import HarnessConfig
+
+TRUNCATION_RETRY_PROMPT = "The previous reply hit the length cap. Call exactly one tool now."
+
+SYSTEM_PROMPT = """\
+You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
+Red/Blue or Pokemon Fire Red; trust the LOCATION, EXITS, CONNECTIONS, battle state, \
+and CURRENT OBJECTIVE (or GOAL) in each observation. Prefer it over outdated NOTES. \
+NOTES show the turn and objective they were written for; archived notes are omitted.
+
+How the world works:
+- The overworld is a tile grid; (x,y) has y increasing DOWNWARD (UP decreases y).
+- EXITS lists this map's door/stair/mat tiles and where they lead — walk ONTO an exit \
+tile to use it. Use goto(x,y) to reach any exact tile: exits, pokeballs, NPCs, doors.
+- An EXIT or CONNECTION is `reachable` when it can be walked from here, `reachable via` \
+a warp chain when the walk goes through a door or another map, or `not reachable from here` \
+with the known reason.
+- VISIBLE OBJECTS lists sprites (with appearance) and background interactables on this map and their tiles.
+- CONNECTIONS lists neighbouring outdoor maps — walk past the map edge in that \
+direction to cross (goto a tile on that edge, then move once more in that direction).
+- Buildings are entered through their door at the bottom-front.
+- goto() is precise; use move() only for short freestyle exploration.
+- When text/dialogue is on screen, advance it with press(["A"]). Choose YES/NO with \
+the cursor (UP/DOWN) then A. B cancels/backs out of menus.
+- CONTROL is OVERWORLD, DIALOGUE, MENU, or BATTLE. LAST INPUT is what the previous \
+action changed.
+- KNOWN WALLS lists terrain directions that failed before from nearby tiles — do not retry them. Object-occupied tiles are listed under VISIBLE OBJECTS.
+- To pick up a pokeball on a table (e.g. your starter in Oak's lab), goto the tile next \
+to it, move INTO it to face it, then call take_starter() — it handles the "Do you want \
+X?" and nickname prompts for you. Do not mash A through that dialogue.
+- If a HUMAN STEER line is present, a person is actively watching: do exactly what it \
+says THIS turn, even if it differs from the GOAL.
+- A HUMAN HINT is earlier steering with its age. Weigh it against the current \
+objective; it expires when the objective changes or after a bounded number of turns.
+- In battle, use battle_move(slot). Pick the strongest damaging move (Bubble/Water Gun \
+vs Rock; Tackle/Scratch otherwise). Status moves like Tail Whip/Growl are usually a \
+waste. After "X fainted!" keep pressing A through the messages.
+
+Rules:
+- ALWAYS call exactly one tool per response. Plain text does nothing.
+- Movement that doesn't change (x,y) means a wall or closed dialog — try another \
+direction or press A.
+- If the same approach failed twice, do something different.
+- Use note() to record discoveries worth remembering (exits found, NPC hints, plans).
+"""
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "move",
+            "description": "Walk up to 8 tiles in one direction. Returns new position and whether you actually moved (false = wall/obstacle).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "enum": ["UP", "DOWN", "LEFT", "RIGHT"]},
+                    "steps": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+                "required": ["direction", "steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "goto",
+            "description": "Walk toward an exact tile (x,y) on the CURRENT map. Handles obstacles using known walls; stops on arrival, on a map change, or if truly blocked. Use this to reach exits, pokeballs, NPCs, and doors precisely. If (x,y) is a solid object, stops on a reachable neighbouring tile facing it; press A to interact.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "y": {"type": "integer", "minimum": 0, "maximum": 255},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "press",
+            "description": "Press a short sequence of buttons (for dialogue, menus, signs). A=confirm/advance text, B=cancel/back, START=main menu, arrows=cursor.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "buttons": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["A", "B", "UP", "DOWN", "LEFT", "RIGHT", "START", "SELECT"]},
+                        "minItems": 1,
+                        "maxItems": 6,
+                    }
+                },
+                "required": ["buttons"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "battle_move",
+            "description": "In battle: use the move in the given slot (1-4, matching the observation). Handles the FIGHT menu automatically and reports the move that was actually used plus HP on both sides.",
+            "parameters": {
+                "type": "object",
+                "properties": {"slot": {"type": "integer", "minimum": 1, "maximum": 4}},
+                "required": ["slot"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "take_starter",
+            "description": "In Oak's lab, when standing next to a pokeball and FACING it (goto the tile below/beside it and move into it first): pick it up. Confirms the 'Do you want X?' prompt with YES and declines the nickname prompt automatically, without overshooting into the naming screen. Use this instead of pressing A through the pickup.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_away",
+            "description": "In a WILD battle: try to flee. Does not work against trainers.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "note",
+            "description": "Save a short note to your persistent scratchpad (shown every turn, survives checkpoints). Use for discoveries, plans, and reminders. Notes are stamped with the current turn and objective. Notes are yours; replace or delete ones that are wrong or outdated. Indexes refer to the active NOTES list.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "maxLength": 300},
+                    "op": {"type": "string", "enum": ["add", "replace", "delete"]},
+                    "index": {"type": "integer", "minimum": 1},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+_TEXT_TOOL_RE = re.compile(
+    r"\b(move|goto|press|battle_move|run_away|note|take_starter)\s*\(([^)]*)\)",
+    re.IGNORECASE,
+)
+_NOTE_CALL_RE = re.compile(r"\bnote\s*\(", re.IGNORECASE)
+_NOTE_KW_RE = re.compile(
+    r"""(?P<key>op|index|text)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>-?\d+|add|append|replace|delete))""",
+    re.IGNORECASE,
+)
+_BUTTON_RE = re.compile(r"START|SELECT|UP|DOWN|LEFT|RIGHT|A|B", re.IGNORECASE)
+
+
+def _paren_args_at(content: str, open_idx: int) -> str | None:
+    depth = 0
+    quote: str | None = None
+    escape = False
+    for i in range(open_idx, len(content)):
+        ch = content[i]
+        if quote is not None:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return content[open_idx + 1 : i]
+    return None
+
+
+def _parse_note_text_args(raw: str) -> dict[str, Any]:
+    raw = raw.strip()
+    try:
+        obj = json.loads("{" + raw + "}")
+        if isinstance(obj, dict) and obj:
+            return obj
+    except (json.JSONDecodeError, ValueError):
+        pass
+    parsed: dict[str, Any] = {}
+    for match in _NOTE_KW_RE.finditer(raw):
+        key = match.group("key").lower()
+        if match.group("dq") is not None:
+            value: Any = match.group("dq")
+        elif match.group("sq") is not None:
+            value = match.group("sq")
+        else:
+            value = match.group("bare")
+        if key == "index" and isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+            value = int(value)
+        parsed[key] = value
+    if parsed:
+        return parsed
+    if re.search(r"\bop\b", raw, re.IGNORECASE):
+        return {"op": "invalid"}
+    return {"text": raw.strip("\"'")}
+
+
+def parse_text_tool_call(content: str | None) -> tuple[str, dict[str, Any]] | None:
+    if not content:
+        return None
+    matches = _TEXT_TOOL_RE.findall(content)
+    if not matches:
+        return None
+    name, raw = matches[-1]
+    name = name.lower()
+    raw = raw.strip()
+    if name == "note":
+        last_note = None
+        for match in _NOTE_CALL_RE.finditer(content):
+            last_note = match
+        if last_note is not None:
+            extracted = _paren_args_at(content, last_note.end() - 1)
+            if extracted is not None:
+                raw = extracted.strip()
+        return name, _parse_note_text_args(raw)
+    if name in ("run_away", "take_starter"):
+        return name, {}
+    try:
+        obj = json.loads("{" + raw + "}")
+        if isinstance(obj, dict) and obj:
+            return name, obj
+    except (json.JSONDecodeError, ValueError):
+        pass
+    if name == "goto":
+        nums = re.findall(r"-?\d+", raw)
+        if len(nums) >= 2:
+            return name, {"x": int(nums[0]), "y": int(nums[1])}
+    elif name == "battle_move":
+        nums = re.findall(r"-?\d+", raw)
+        if nums:
+            return name, {"slot": int(nums[0])}
+    elif name == "move":
+        direction = re.search(r"UP|DOWN|LEFT|RIGHT", raw, re.IGNORECASE)
+        steps = re.search(r"\d+", raw)
+        if direction:
+            return name, {
+                "direction": direction.group().upper(),
+                "steps": int(steps.group()) if steps else 1,
+            }
+    elif name == "press":
+        buttons = [b.upper() for b in _BUTTON_RE.findall(raw)]
+        if buttons:
+            return name, {"buttons": buttons}
+    return None
+
+
+def _schema_name(schema: Mapping[str, Any]) -> str:
+    fn = schema.get("function")
+    if isinstance(fn, Mapping):
+        name = fn.get("name")
+        if isinstance(name, str):
+            return name
+    return ""
+
+
+def tool_names(schemas: Sequence[Mapping[str, Any]] = TOOLS) -> tuple[str, ...]:
+    return tuple(name for schema in schemas if (name := _schema_name(schema)))
+
+
+def filter_tool_schemas(
+    schemas: Sequence[Mapping[str, Any]] = TOOLS,
+    *,
+    include: Collection[str] | None = None,
+    exclude: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
+    include_set = set(include) if include is not None else None
+    exclude_set = set(exclude) if exclude is not None else set()
+    out: list[dict[str, Any]] = []
+    for schema in schemas:
+        name = _schema_name(schema)
+        if include_set is not None and name not in include_set:
+            continue
+        if name in exclude_set:
+            continue
+        out.append(dict(schema))
+    return out
+
+
+def tool_schemas_for_config(config: HarnessConfig | None = None) -> list[dict[str, Any]]:
+    _ = config
+    return [dict(schema) for schema in TOOLS]
+
+
+def parse_tool_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if raw is None:
+        return {}, None
+    if isinstance(raw, dict):
+        return dict(raw), None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}, None
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            return None, f"invalid tool arguments: malformed JSON ({exc.msg})"
+        if not isinstance(parsed, dict):
+            return None, "invalid tool arguments: expected JSON object"
+        return parsed, None
+    return None, "invalid tool arguments: expected JSON object"
+
+
+@dataclass(frozen=True)
+class ToolRegistryEnv:
+    tool_move: Callable[[str, int], dict[str, Any]]
+    tool_goto: Callable[[int, int], dict[str, Any]]
+    tool_press: Callable[[list[str]], dict[str, Any]]
+    tool_battle_move: Callable[[int], dict[str, Any]]
+    tool_take_starter: Callable[[], dict[str, Any]]
+    tool_run_away: Callable[[], dict[str, Any]]
+    tool_note: Callable[[dict[str, Any] | str], dict[str, Any]]
+    perception_snapshot: Callable[[], dict[str, Any]]
+    record_last_input: Callable[
+        [str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None],
+        None,
+    ]
+    update_interaction: Callable[[str, dict[str, Any], dict[str, Any], dict[str, Any]], None]
+    history_action_summary: Callable[[list[dict[str, Any]]], str]
+    set_last_tool: Callable[[dict[str, Any]], None]
+    append_recent_action: Callable[[str], None]
+    sync_breaker_after_action: Callable[[dict[str, Any]], None]
+    dispatch_tool: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
+
+
+class ToolRegistry:
+    def __init__(
+        self,
+        env: ToolRegistryEnv,
+        *,
+        schemas: Sequence[Mapping[str, Any]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+    ) -> None:
+        self._env = env
+        self._schemas: list[dict[str, Any]] = (
+            [dict(schema) for schema in schemas] if schemas is not None else list(TOOLS)
+        )
+        self._system_prompt = system_prompt
+
+    @property
+    def schemas(self) -> list[dict[str, Any]]:
+        return self._schemas
+
+    @property
+    def system_prompt(self) -> str:
+        return self._system_prompt
+
+    def parse_text_call(self, content: str | None) -> tuple[str, dict[str, Any]] | None:
+        return parse_text_tool_call(content)
+
+    def dispatch_tool(self, name: str, args: Any) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {"error": "invalid tool arguments: expected JSON object"}
+        if name == "move":
+            return self._env.tool_move(
+                args.get("direction", "UP"),
+                args.get("steps", 1),
+            )
+        if name == "goto":
+            return self._env.tool_goto(
+                int(args.get("x", 0)),
+                int(args.get("y", 0)),
+            )
+        if name == "press":
+            return self._env.tool_press(list(args.get("buttons") or ["A"]))
+        if name == "battle_move":
+            return self._env.tool_battle_move(args.get("slot", 1))
+        if name == "take_starter":
+            return self._env.tool_take_starter()
+        if name == "run_away":
+            return self._env.tool_run_away()
+        if name == "note":
+            return self._env.tool_note(args)
+        return {"error": f"unknown tool: {name}"}
+
+    def execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        before = None
+        if name != "note":
+            try:
+                before = self._env.perception_snapshot()
+            except Exception:
+                before = None
+        dispatcher = self._env.dispatch_tool or self.dispatch_tool
+        result = dispatcher(name, args)
+        if name != "note":
+            safe_args = dict(args) if isinstance(args, dict) else {}
+            self._env.set_last_tool(
+                {
+                    "name": name,
+                    "args": safe_args,
+                    "result": result,
+                }
+            )
+            if before is not None:
+                try:
+                    after = self._env.perception_snapshot()
+                    self._env.record_last_input(
+                        name,
+                        safe_args,
+                        before,
+                        after,
+                        result if isinstance(result, dict) else None,
+                    )
+                    if name != "press":
+                        self._env.update_interaction(name, safe_args, before, after)
+                except Exception:
+                    pass
+            summary = self._env.history_action_summary(
+                [{"tool": name, "args": safe_args, "result": result}]
+            )
+            if summary:
+                self._env.append_recent_action(summary)
+        self._env.sync_breaker_after_action(result)
+        return result

@@ -1,0 +1,235 @@
+"""Raw button press, wait, and starter-pickup action controller."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+from harness.memory.world import DELTA
+
+VALID_BUTTONS: frozenset[str] = frozenset(
+    {"A", "B", "UP", "DOWN", "LEFT", "RIGHT", "START", "SELECT"}
+)
+MAX_PRESS_BUTTONS = 6
+PRESS_SETTLE_FRAMES = 30
+DEFAULT_WAIT_FRAMES = 30
+MAX_WAIT_FRAMES = 600
+FRLG_OAKS_LAB_MAP_ID = 1027
+STARTER_ATTEMPTS_GEN1 = 16
+STARTER_ATTEMPTS_FRLG = 40
+STARTER_WAIT_FRAMES_GEN1 = 50
+STARTER_WAIT_FRAMES_FRLG = 300
+STARTER_TRAILING_A_PRESSES = 2
+
+
+def raw_party_count(state: Mapping[str, Any] | None) -> int:
+    pokemon = (state or {}).get("pokemon")
+    if not isinstance(pokemon, Mapping):
+        return 0
+    value = pokemon.get("party_count")
+    return value if isinstance(value, int) else 0
+
+
+def normalize_press_buttons(
+    buttons: Any,
+    *,
+    max_buttons: int = MAX_PRESS_BUTTONS,
+) -> list[str]:
+    if not isinstance(buttons, (list, tuple)):
+        return []
+    return [str(button) for button in buttons[:max_buttons]]
+
+
+def clamp_wait_frames(frames: Any, *, default: int = DEFAULT_WAIT_FRAMES) -> int:
+    if isinstance(frames, bool) or not isinstance(frames, int):
+        try:
+            frames = int(frames)
+        except (TypeError, ValueError):
+            return default
+    if frames < 1:
+        return 1
+    if frames > MAX_WAIT_FRAMES:
+        return MAX_WAIT_FRAMES
+    return frames
+
+
+def interaction_target_for_press(
+    status_before: Mapping[str, Any],
+    x: int,
+    y: int,
+    facing: str,
+) -> Any:
+    dx, dy = DELTA[facing]
+    return next(
+        (
+            obj["slot"]
+            for obj in status_before.get("objects") or []
+            if isinstance(obj, Mapping)
+            and "slot" in obj
+            and (obj.get("x"), obj.get("y")) == (x + dx, y + dy)
+        ),
+        (x + dx, y + dy),
+    )
+
+
+@dataclass(frozen=True)
+class RawActionEnv:
+    state: Callable[[], dict[str, Any]]
+    status: Callable[[], dict[str, Any]]
+    snapshot_status: Callable[[], dict[str, Any]]
+    position: Callable[[dict[str, Any]], tuple[int | None, int | None]]
+    press: Callable[[str], Any]
+    sequence: Callable[[list[dict[str, Any]]], Any]
+    facing_direction: Callable[[], str | None]
+    overworld_movement_attempt: Callable[[], bool]
+    text_box_holds_control: Callable[[], bool]
+    forget_wall: Callable[[Any, Any, Any, str], None]
+    record_wall: Callable[[Any, Any, Any, str, dict[str, Any] | None], None]
+    record_taken_warp: Callable[[dict[str, Any], tuple[Any, Any], str | None], None]
+    record_tile_visit: Callable[[dict[str, Any] | None], None]
+    perception_snapshot: Callable[[], dict[str, Any]]
+    update_interaction: Callable[[str, dict[str, Any], dict[str, Any], dict[str, Any]], None]
+    on_guidance_interaction: Callable[[tuple[Any, Any]], None]
+    party_count: Callable[[], int] | None = None
+
+
+class RawActionController:
+    def __init__(self, env: RawActionEnv) -> None:
+        self._env = env
+
+    def party_count(self) -> int:
+        if self._env.party_count is not None:
+            return self._env.party_count()
+        return raw_party_count(self._env.state())
+
+    def tool_press(self, buttons: list[str]) -> dict[str, Any]:
+        start_map = self._env.status().get("map_id")
+        capped = buttons[:MAX_PRESS_BUTTONS]
+        for button in capped:
+            before_snap = None
+            try:
+                before_snap = self._env.perception_snapshot()
+            except Exception:
+                before_snap = None
+            try:
+                status_before = self._env.snapshot_status()
+                before_map = status_before.get("map_id")
+                before_xy = self._env.position(status_before)
+                facing_before = self._env.facing_direction()
+                learn_wall = button in DELTA and self._env.overworld_movement_attempt()
+                talking = button == "A" and self._env.overworld_movement_attempt()
+                self._env.press(button)
+                self._env.sequence([{"type": "wait", "frames": PRESS_SETTLE_FRAMES}])
+                after_status = self._env.status()
+                after_map = after_status.get("map_id")
+                x, y = before_xy
+                if (
+                    talking
+                    and before_map == after_map
+                    and facing_before in DELTA
+                    and x is not None
+                    and y is not None
+                    and self._env.text_box_holds_control()
+                ):
+                    target = interaction_target_for_press(status_before, x, y, facing_before)
+                    self._env.on_guidance_interaction((before_map, target))
+                direction = button if button in DELTA else None
+                if after_map != before_map:
+                    if learn_wall:
+                        self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
+                    self._env.record_taken_warp(status_before, before_xy, direction)
+                    continue
+                self._env.record_taken_warp(status_before, before_xy, direction)
+                if self._env.status().get("map_id") != before_map:
+                    if learn_wall:
+                        self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
+                    continue
+                if not learn_wall:
+                    continue
+                after_xy = self._env.position(after_status)
+                if after_xy != before_xy:
+                    self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
+                    continue
+                if facing_before == button:
+                    self._env.record_wall(
+                        before_map,
+                        before_xy[0],
+                        before_xy[1],
+                        button,
+                        status_before,
+                    )
+            finally:
+                self._env.record_tile_visit(None)
+                if before_snap is not None:
+                    try:
+                        self._env.update_interaction(
+                            "press",
+                            {"buttons": [button]},
+                            before_snap,
+                            self._env.perception_snapshot(),
+                        )
+                    except Exception:
+                        pass
+        after = self._env.status()
+        self._env.record_tile_visit(after)
+        x, y = self._env.position(after)
+        return {
+            "pressed": capped,
+            "position": {
+                "x": x,
+                "y": y,
+                "map": after.get("map_id"),
+                "map_name": after.get("map_name"),
+            },
+            "entered_new_map": after.get("map_id") != start_map,
+            "in_battle": bool(after.get("battle")),
+        }
+
+    def tool_wait(self, frames: int = DEFAULT_WAIT_FRAMES) -> dict[str, Any]:
+        start_map = self._env.status().get("map_id")
+        clamped = clamp_wait_frames(frames)
+        self._env.sequence([{"type": "wait", "frames": clamped}])
+        after = self._env.status()
+        self._env.record_tile_visit(after)
+        x, y = self._env.position(after)
+        return {
+            "waited_frames": clamped,
+            "position": {
+                "x": x,
+                "y": y,
+                "map": after.get("map_id"),
+                "map_name": after.get("map_name"),
+            },
+            "entered_new_map": after.get("map_id") != start_map,
+            "in_battle": bool(after.get("battle")),
+        }
+
+    def tool_take_starter(self) -> dict[str, Any]:
+        if self._env.status().get("battle"):
+            return {"error": "in battle — finish the fight before picking up a ball"}
+        is_frlg = self._env.status().get("map_id") == FRLG_OAKS_LAB_MAP_ID
+        attempts = STARTER_ATTEMPTS_FRLG if is_frlg else STARTER_ATTEMPTS_GEN1
+        wait_frames = STARTER_WAIT_FRAMES_FRLG if is_frlg else STARTER_WAIT_FRAMES_GEN1
+        start_count = self.party_count()
+
+        acquired = False
+        for _ in range(attempts):
+            if self.party_count() > start_count:
+                acquired = True
+                break
+            self._env.press("A")
+            self._env.sequence([{"type": "wait", "frames": wait_frames}])
+
+        if acquired:
+            for _ in range(STARTER_TRAILING_A_PRESSES):
+                self._env.press("A")
+                self._env.sequence([{"type": "wait", "frames": wait_frames}])
+
+        status = self._env.status()
+        party = status.get("party") or []
+        real = [m for m in party if (m.get("level") or 0) >= 1]
+        return {
+            "acquired": bool(real),
+            "party": [f"{m['nickname']} Lv{m['level']}" for m in real],
+            "phantom_slot": len(party) > len(real),
+            "in_battle": bool(status.get("battle")),
+        }
