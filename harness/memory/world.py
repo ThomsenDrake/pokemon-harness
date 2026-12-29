@@ -1,7 +1,9 @@
 """Spatial and world memory for visited maps, warps, tiles, walls, blockers, and gotos."""
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
+import re
 from typing import Any, Callable, Mapping
 
 from harness.durable_memory import (
@@ -33,6 +35,13 @@ OPPOSITE_CARDINAL: dict[str, str] = {
 MAX_WALLS_PER_MAP = 200
 MAX_FAILED_GOTOS = 32
 MAX_FAILED_GOTO_LINES = 6
+MAX_CONNECTION_TILES = 8
+_MAP_QUERY_PUNCT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def normalize_map_name(name: str) -> str:
+    cleaned = name.replace("é", "e").replace("É", "e").lower().strip()
+    return _MAP_QUERY_PUNCT_RE.sub(" ", cleaned).strip()
 
 
 def step_destination(x: int, y: int, direction: str) -> tuple[int, int] | None:
@@ -164,10 +173,35 @@ def encode_warps(warps: Mapping[str, dict[str, Any]]) -> dict[str, dict[str, Any
     return {k: dict(v) for k, v in sorted(warps.items())}
 
 
+def _parse_connection_tiles(raw: Any) -> list[list[int]]:
+    if not isinstance(raw, list):
+        return []
+    tiles: list[list[int]] = []
+    seen: set[tuple[int, int]] = set()
+    for item in raw:
+        coord = parse_tile_coord(item)
+        if coord is None or coord in seen:
+            continue
+        seen.add(coord)
+        tiles.append([coord[0], coord[1]])
+        if len(tiles) >= MAX_CONNECTION_TILES:
+            break
+    return tiles
+
+
 def encode_crossed_connections(
     connections: Mapping[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    return {k: dict(v) for k, v in sorted(connections.items())}
+    encoded: dict[str, dict[str, Any]] = {}
+    for k, v in sorted(connections.items()):
+        row = dict(v)
+        tiles = _parse_connection_tiles(row.get("tiles"))
+        if tiles:
+            row["tiles"] = tiles
+        else:
+            row.pop("tiles", None)
+        encoded[k] = row
+    return encoded
 
 
 def parse_crossed_connections(raw: Any) -> dict[str, dict[str, Any]]:
@@ -191,10 +225,14 @@ def parse_crossed_connections(raw: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(dst_map, int):
             continue
         name = value.get("name")
-        parsed[f"{int(parts[0])},{direction}"] = {
+        row: dict[str, Any] = {
             "map_id": dst_map,
             "name": name if isinstance(name, str) and name else f"map {dst_map}",
         }
+        tiles = _parse_connection_tiles(value.get("tiles"))
+        if tiles:
+            row["tiles"] = tiles
+        parsed[f"{int(parts[0])},{direction}"] = row
     return parsed
 
 
@@ -429,6 +467,24 @@ class WorldMemory:
     def visited_map_ids(self) -> set[int]:
         return set(self.world)
 
+    def _merge_connection_tile(
+        self,
+        existing: Mapping[str, Any] | None,
+        tile: tuple[int, int] | None,
+    ) -> list[list[int]]:
+        tiles = _parse_connection_tiles(
+            existing.get("tiles") if isinstance(existing, Mapping) else None
+        )
+        if tile is None:
+            return tiles
+        coord = parse_tile_coord(tile)
+        if coord is None:
+            return tiles
+        pair = [coord[0], coord[1]]
+        tiles = [item for item in tiles if item != pair]
+        tiles.insert(0, pair)
+        return tiles[:MAX_CONNECTION_TILES]
+
     def record_connection(
         self,
         src_map: int,
@@ -437,18 +493,29 @@ class WorldMemory:
         dst_name: str,
         *,
         src_name: str | None = None,
+        src_tile: tuple[int, int] | None = None,
+        dst_tile: tuple[int, int] | None = None,
         on_discovery: Callable[[], None] | None = None,
     ) -> bool:
         cardinal = STEP_TO_CARDINAL.get(direction.upper(), direction.lower())
         if cardinal not in OPPOSITE_CARDINAL or src_map == dst_map:
             return False
         key = f"{src_map},{cardinal}"
-        is_new = key not in self.crossed_connections
-        resolved_dst = dst_name.strip() if isinstance(dst_name, str) and dst_name.strip() else f"map {dst_map}"
-        self.crossed_connections[key] = {
+        existing = self.crossed_connections.get(key)
+        is_new = existing is None
+        resolved_dst = (
+            dst_name.strip()
+            if isinstance(dst_name, str) and dst_name.strip()
+            else f"map {dst_map}"
+        )
+        forward_row: dict[str, Any] = {
             "map_id": dst_map,
             "name": resolved_dst,
         }
+        forward_tiles = self._merge_connection_tile(existing, src_tile)
+        if forward_tiles:
+            forward_row["tiles"] = forward_tiles
+        self.crossed_connections[key] = forward_row
         reverse_dir = OPPOSITE_CARDINAL[cardinal]
         reverse_key = f"{dst_map},{reverse_dir}"
         resolved_src = (
@@ -456,15 +523,320 @@ class WorldMemory:
             if isinstance(src_name, str) and src_name.strip()
             else f"map {src_map}"
         )
-        if reverse_key not in self.crossed_connections:
-            self.crossed_connections[reverse_key] = {
+        existing_rev = self.crossed_connections.get(reverse_key)
+        if existing_rev is None:
+            rev_row: dict[str, Any] = {
                 "map_id": src_map,
                 "name": resolved_src,
             }
+            rev_tiles = self._merge_connection_tile(None, dst_tile)
+            if rev_tiles:
+                rev_row["tiles"] = rev_tiles
+            self.crossed_connections[reverse_key] = rev_row
+        elif dst_tile is not None:
+            rev_tiles = self._merge_connection_tile(existing_rev, dst_tile)
+            if rev_tiles:
+                updated_rev = dict(existing_rev)
+                updated_rev["tiles"] = rev_tiles
+                self.crossed_connections[reverse_key] = updated_rev
         if is_new and on_discovery is not None:
             on_discovery()
         self._mark_dirty()
         return is_new
+
+    def discovered_map_names(self) -> dict[int, str]:
+        names: dict[int, str] = {}
+
+        def _remember(map_id: int, raw_name: Any) -> None:
+            fallback = f"map {map_id}"
+            candidate = (
+                raw_name.strip()
+                if isinstance(raw_name, str) and raw_name.strip()
+                else fallback
+            )
+            current = names.get(map_id)
+            if current is None or (current == fallback and candidate != fallback):
+                names[map_id] = candidate
+
+        for key, dest in self.warps.items():
+            parts = key.split(",")
+            if len(parts) == 3:
+                try:
+                    _remember(int(parts[0]), None)
+                except ValueError:
+                    pass
+            dst_map = dest.get("map_id")
+            if isinstance(dst_map, int):
+                _remember(dst_map, dest.get("name"))
+
+        for key, rec in self.crossed_connections.items():
+            parts = key.split(",")
+            if len(parts) == 2:
+                try:
+                    _remember(int(parts[0]), None)
+                except ValueError:
+                    pass
+            dst_map = rec.get("map_id")
+            if isinstance(dst_map, int):
+                _remember(dst_map, rec.get("name"))
+
+        for map_id, entry in self.world.items():
+            raw = entry.get("name") if isinstance(entry, dict) else None
+            if isinstance(raw, str) and raw.strip():
+                names[map_id] = raw.strip()
+            else:
+                _remember(map_id, None)
+        return names
+
+    def resolve_discovered_map(self, query: str) -> tuple[int, str] | None:
+        if not isinstance(query, str):
+            return None
+        norm = normalize_map_name(query)
+        if not norm:
+            return None
+        discovered = self.discovered_map_names()
+        if not discovered:
+            return None
+        ordered = sorted(discovered.items())
+        for map_id, name in ordered:
+            if normalize_map_name(name) == norm:
+                return map_id, name
+        for map_id, name in ordered:
+            if norm == f"map {map_id}":
+                return map_id, name
+        prefix_matches = [
+            (map_id, name)
+            for map_id, name in ordered
+            if normalize_map_name(name).startswith(norm)
+        ]
+        if len(prefix_matches) == 1:
+            return prefix_matches[0]
+        substring_matches = [
+            (map_id, name)
+            for map_id, name in ordered
+            if norm in normalize_map_name(name)
+        ]
+        if len(substring_matches) == 1:
+            return substring_matches[0]
+        return None
+
+    def _discovered_adjacency(self) -> dict[int, list[dict[str, Any]]]:
+        names = self.discovered_map_names()
+        adjacency: dict[int, list[dict[str, Any]]] = {}
+
+        warp_rows: list[tuple[int, int, int, int, dict[str, Any]]] = []
+        for key, dest in self.warps.items():
+            parts = key.split(",")
+            if len(parts) != 3:
+                continue
+            try:
+                src_map, sx, sy = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            dst_map = dest.get("map_id")
+            dst_x = dest.get("x")
+            dst_y = dest.get("y")
+            if not (
+                isinstance(dst_map, int)
+                and isinstance(dst_x, int)
+                and isinstance(dst_y, int)
+                and dst_map != src_map
+            ):
+                continue
+            dst_label = names.get(
+                dst_map,
+                str(dest.get("name") or f"map {dst_map}"),
+            )
+            warp_rows.append(
+                (
+                    src_map,
+                    sx,
+                    sy,
+                    dst_map,
+                    {
+                        "kind": "warp",
+                        "from_map": src_map,
+                        "from_name": names.get(src_map, f"map {src_map}"),
+                        "x": sx,
+                        "y": sy,
+                        "to_map": dst_map,
+                        "to_name": dst_label,
+                        "land_x": dst_x,
+                        "land_y": dst_y,
+                    },
+                )
+            )
+        for src_map, _sx, _sy, _dst_map, edge in sorted(
+            warp_rows, key=lambda row: (row[0], row[1], row[2], row[3])
+        ):
+            adjacency.setdefault(src_map, []).append(edge)
+
+        conn_rows: list[tuple[int, str, int, dict[str, Any]]] = []
+        for key, rec in self.crossed_connections.items():
+            parts = key.split(",")
+            if len(parts) != 2:
+                continue
+            try:
+                src_map = int(parts[0])
+            except ValueError:
+                continue
+            cardinal = parts[1].strip().lower()
+            dst_map = rec.get("map_id")
+            if (
+                cardinal not in OPPOSITE_CARDINAL
+                or not isinstance(dst_map, int)
+                or dst_map == src_map
+            ):
+                continue
+            tiles = [
+                (coord[0], coord[1])
+                for coord in _parse_connection_tiles(rec.get("tiles"))
+            ]
+            rev_rec = self.crossed_connections.get(
+                f"{dst_map},{OPPOSITE_CARDINAL[cardinal]}"
+            )
+            rev_tiles = (
+                _parse_connection_tiles(rev_rec.get("tiles"))
+                if isinstance(rev_rec, Mapping) and rev_rec.get("map_id") == src_map
+                else []
+            )
+            land_tile: tuple[int, int] | None = (
+                (rev_tiles[0][0], rev_tiles[0][1]) if rev_tiles else None
+            )
+            conn_rows.append(
+                (
+                    src_map,
+                    cardinal,
+                    dst_map,
+                    {
+                        "kind": "connection",
+                        "from_map": src_map,
+                        "from_name": names.get(src_map, f"map {src_map}"),
+                        "direction": cardinal,
+                        "to_map": dst_map,
+                        "to_name": names.get(
+                            dst_map,
+                            str(rec.get("name") or f"map {dst_map}"),
+                        ),
+                        "tiles": tiles,
+                        "land_tile": land_tile,
+                    },
+                )
+            )
+        for src_map, _cardinal, _dst_map, edge in sorted(
+            conn_rows, key=lambda row: (row[0], row[1], row[2])
+        ):
+            adjacency.setdefault(src_map, []).append(edge)
+
+        return adjacency
+
+    def find_discovered_route(
+        self,
+        src_map: int,
+        dst_map: int,
+        *,
+        start_pos: tuple[int, int] | None = None,
+        can_reach_exit: Callable[
+            [int, tuple[int, int] | None, dict[str, Any]], bool
+        ]
+        | None = None,
+    ) -> list[dict[str, Any]] | None:
+        if not (isinstance(src_map, int) and isinstance(dst_map, int)):
+            return None
+        if src_map == dst_map:
+            return []
+        adjacency = self._discovered_adjacency()
+        start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
+        seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
+        parent: dict[
+            tuple[int, tuple[int, int] | None],
+            tuple[tuple[int, tuple[int, int] | None], dict[str, Any]],
+        ] = {}
+        queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
+        while queue:
+            cur_map, cur_pos = queue.popleft()
+            for edge in adjacency.get(cur_map, ()):
+                if can_reach_exit is not None and not can_reach_exit(
+                    cur_map, cur_pos, edge
+                ):
+                    continue
+                nxt_map = int(edge["to_map"])
+                if edge["kind"] == "warp":
+                    nxt_pos: tuple[int, int] | None = (
+                        int(edge["land_x"]),
+                        int(edge["land_y"]),
+                    )
+                else:
+                    raw_land = edge.get("land_tile")
+                    nxt_pos = (
+                        (int(raw_land[0]), int(raw_land[1]))
+                        if isinstance(raw_land, tuple) and len(raw_land) == 2
+                        else None
+                    )
+                nxt_state = (nxt_map, nxt_pos)
+                if nxt_state in seen:
+                    continue
+                seen.add(nxt_state)
+                parent[nxt_state] = ((cur_map, cur_pos), edge)
+                if nxt_map == dst_map:
+                    path: list[dict[str, Any]] = []
+                    node: tuple[int, tuple[int, int] | None] = nxt_state
+                    while node in parent:
+                        prev, step_edge = parent[node]
+                        path.append(dict(step_edge))
+                        node = prev
+                    path.reverse()
+                    return path
+                queue.append(nxt_state)
+        return None
+
+    def reachable_discovered_maps(
+        self,
+        src_map: int,
+        *,
+        start_pos: tuple[int, int] | None = None,
+        can_reach_exit: Callable[
+            [int, tuple[int, int] | None, dict[str, Any]], bool
+        ]
+        | None = None,
+    ) -> list[tuple[int, str]]:
+        if not isinstance(src_map, int):
+            return []
+        names = self.discovered_map_names()
+        adjacency = self._discovered_adjacency()
+        start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
+        seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
+        seen_maps: set[int] = {src_map}
+        queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
+        while queue:
+            cur_map, cur_pos = queue.popleft()
+            for edge in adjacency.get(cur_map, ()):
+                if can_reach_exit is not None and not can_reach_exit(
+                    cur_map, cur_pos, edge
+                ):
+                    continue
+                nxt_map = int(edge["to_map"])
+                if edge["kind"] == "warp":
+                    nxt_pos: tuple[int, int] | None = (
+                        int(edge["land_x"]),
+                        int(edge["land_y"]),
+                    )
+                else:
+                    raw_land = edge.get("land_tile")
+                    nxt_pos = (
+                        (int(raw_land[0]), int(raw_land[1]))
+                        if isinstance(raw_land, tuple) and len(raw_land) == 2
+                        else None
+                    )
+                nxt_state = (nxt_map, nxt_pos)
+                if nxt_state in seen:
+                    continue
+                seen.add(nxt_state)
+                seen_maps.add(nxt_map)
+                queue.append(nxt_state)
+        out = [(mid, names[mid]) for mid in seen_maps if mid in names]
+        out.sort(key=lambda item: (item[1].lower(), item[0]))
+        return out
 
     def discovered_connection_name(self, map_id: Any, direction: str) -> str | None:
         if not isinstance(map_id, int) or not isinstance(direction, str):
@@ -727,7 +1099,9 @@ class WorldMemory:
                 self.warps, added = merge_learned_warps(self.warps, live_parsed)
                 self.crossed_connections, connections_added = (
                     merge_learned_connections(
-                        self.crossed_connections, live_connections_parsed
+                        self.crossed_connections,
+                        live_connections_parsed,
+                        max_tiles=MAX_CONNECTION_TILES,
                     )
                 )
             else:

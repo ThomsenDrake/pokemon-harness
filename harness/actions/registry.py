@@ -14,6 +14,7 @@ MEMORY_TOOL_NAMES = frozenset({"note", "update_memory"})
 SEMANTIC_TOOL_NAMES = frozenset(
     {
         "interact",
+        "travel_to",
         "battle_switch",
         "battle_use_item",
         "use_item",
@@ -117,7 +118,7 @@ World and observation format:
 Tools and turn contract:
 - Call one game tool per turn; plain text alone takes no action. You may call update_memory in the same turn alongside one game tool without spending a turn.
 - move(direction, steps): walk 1-8 tiles in one direction.
-- goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
+- goto(x, y) / travel_to(destination): pathfind to tile (x,y) on the current map (or adjacent facing it if solid), or travel across previously traversed warps and connections to a discovered map.
 - interact(x?, y?): optionally walk adjacent and face (x,y), then press A once in overworld or dialogue.
 - press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
 - battle_move(slot) / run_away(): select move slot 1-4 or attempt to flee a wild battle.
@@ -350,6 +351,24 @@ SEMANTIC_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "travel_to",
+            "description": "Navigate across previously traversed warps and outdoor connections to a discovered map name. Stops immediately on battle, dialogue, menu, or blocked path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "destination": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                    },
+                },
+                "required": ["destination"],
+            },
+        },
+    },
 ]
 
 EVAL_SEMANTIC_TOOLS: list[dict[str, Any]] = SEMANTIC_TOOLS
@@ -386,6 +405,7 @@ EVAL_TOOLS: list[dict[str, Any]] = [
         },
     },
     SEMANTIC_TOOLS[0],
+    SEMANTIC_TOOLS[7],
     {
         "type": "function",
         "function": {
@@ -480,11 +500,18 @@ EVAL_TOOLS: list[dict[str, Any]] = [
 ]
 
 _TEXT_TOOL_RE = re.compile(
-    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|use_item|party_action|shop|pc_pokemon|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
+    r"\b(move|goto|travel_to|interact|press|battle_move|battle_switch|battle_use_item|use_item|party_action|shop|pc_pokemon|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
     re.IGNORECASE,
 )
 _TEXT_TOOL_HEAD_RE = re.compile(
-    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|use_item|party_action|shop|pc_pokemon|run_away|note|update_memory|take_starter)\s*\(",
+    r"\b(move|goto|travel_to|interact|press|battle_move|battle_switch|battle_use_item|use_item|party_action|shop|pc_pokemon|run_away|note|update_memory|take_starter)\s*\(",
+    re.IGNORECASE,
+)
+_TRAVEL_TO_KW_RE = re.compile(
+    r"""(?P<key>destination)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>[A-Za-z0-9 .'\-éÉ]+))""",
     re.IGNORECASE,
 )
 _BATTLE_USE_ITEM_KW_RE = re.compile(
@@ -767,12 +794,45 @@ def _parse_pc_pokemon_text_args(raw: str) -> dict[str, Any] | None:
     return parsed
 
 
+def _parse_travel_to_text_args(raw: str) -> dict[str, Any] | None:
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and isinstance(obj.get("destination"), str) and obj["destination"].strip():
+                return {"destination": obj["destination"].strip()}
+        except (json.JSONDecodeError, ValueError):
+            pass
+    try:
+        obj = json.loads("{" + raw + "}")
+        if isinstance(obj, dict) and isinstance(obj.get("destination"), str) and obj["destination"].strip():
+            return {"destination": obj["destination"].strip()}
+    except (json.JSONDecodeError, ValueError):
+        pass
+    match = _TRAVEL_TO_KW_RE.search(raw)
+    if match is not None:
+        if match.group("dq") is not None:
+            dest = match.group("dq").strip()
+        elif match.group("sq") is not None:
+            dest = match.group("sq").strip()
+        else:
+            dest = match.group("bare").strip()
+        if dest:
+            return {"destination": dest}
+    stripped = raw.strip("\"'").strip()
+    return {"destination": stripped} if stripped else None
+
+
 def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
     raw = raw.strip()
     if name == "note":
         return _parse_note_text_args(raw)
     if name == "update_memory":
         return _parse_update_memory_text_args(raw)
+    if name == "travel_to":
+        return _parse_travel_to_text_args(raw)
     if name in ("battle_use_item", "use_item"):
         return _parse_battle_use_item_text_args(raw)
     if name == "party_action":
@@ -945,6 +1005,7 @@ class ToolRegistryEnv:
     sync_breaker_after_action: Callable[[dict[str, Any]], None]
     tool_update_memory: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     tool_interact: Callable[[int | None, int | None], dict[str, Any]] | None = None
+    tool_travel_to: Callable[[str], dict[str, Any]] | None = None
     tool_battle_switch: Callable[[int], dict[str, Any]] | None = None
     tool_battle_use_item: Callable[[str, int | None], dict[str, Any]] | None = None
     tool_use_item: Callable[[str, int | None], dict[str, Any]] | None = None
@@ -1009,6 +1070,13 @@ class ToolRegistry:
             if self._env.tool_interact is None:
                 return {"error": "unknown tool: interact"}
             return self._env.tool_interact(args.get("x"), args.get("y"))
+        if name == "travel_to":
+            if self._env.tool_travel_to is None:
+                return {"error": "unknown tool: travel_to"}
+            dest = args.get("destination")
+            if not isinstance(dest, str):
+                return {"ok": False, "arrived": False, "error": "destination must be a string"}
+            return self._env.tool_travel_to(dest)
         if name == "press":
             return self._env.tool_press(list(args.get("buttons") or ["A"]))
         if name == "battle_move":

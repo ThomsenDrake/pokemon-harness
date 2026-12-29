@@ -140,7 +140,9 @@ from harness.perception import (
     event_mentions_map,
     event_place,
     event_snapshot,
+    extract_puzzle_state,
     format_interaction_record,
+    format_puzzle_state,
     format_visible_objects,
     goto_history_outcome as _goto_history_outcome_impl,
     heal_event_text,
@@ -317,6 +319,9 @@ class PokemonRunner(PokemonAgent):
                 format_visible_objects=lambda st, x, y: self._format_visible_objects(
                     st, x, y
                 ),
+                format_puzzle_state=lambda state, st: self._format_puzzle_state(
+                    state, st
+                ),
                 format_failed_gotos=lambda st, x, y: self._format_failed_gotos(st, x, y),
                 format_pending_goto=lambda st, x, y: self._format_pending_goto(st, x, y),
                 format_visited_maps=lambda st: self._format_visited_maps(st),
@@ -467,6 +472,7 @@ class PokemonRunner(PokemonAgent):
                 tool_note=lambda args: self._tool_note(args),
                 tool_update_memory=lambda args: self._tool_update_memory(args),
                 tool_interact=lambda x, y: self._tool_interact(x, y),
+                tool_travel_to=lambda destination: self._tool_travel_to(destination),
                 tool_battle_switch=lambda party_slot: self._tool_battle_switch(party_slot),
                 tool_battle_use_item=lambda item_name, target_slot: self._tool_battle_use_item(
                     item_name, target_slot
@@ -1382,6 +1388,13 @@ class PokemonRunner(PokemonAgent):
     ) -> list[str]:
         return format_visible_objects(status, x, y)
 
+    def _format_puzzle_state(
+        self, state: dict[str, Any], status: dict[str, Any]
+    ) -> str | None:
+        if not self._config.puzzle_state:
+            return None
+        return format_puzzle_state(extract_puzzle_state(state, status))
+
     def _event_mentions_map(self, line: str, status: dict[str, Any]) -> bool:
         return event_mentions_map(line, status)
 
@@ -1794,6 +1807,9 @@ class PokemonRunner(PokemonAgent):
 
     def _tool_goto(self, tx: int, ty: int) -> dict[str, Any]:
         return self._nav.tool_goto(tx, ty)
+
+    def _tool_travel_to(self, destination: str) -> dict[str, Any]:
+        return self._nav.tool_travel_to(destination)
 
     @staticmethod
     def _bg_pc_tile(status: dict[str, Any], tx: int, ty: int) -> bool:

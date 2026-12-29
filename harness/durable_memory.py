@@ -250,16 +250,76 @@ def merge_learned_warps(
     return merged, added
 
 
+def _dedupe_connection_tiles(raw: Any, max_tiles: int) -> list[list[int]]:
+    if not isinstance(raw, list):
+        return []
+    tiles: list[list[int]] = []
+    seen: set[tuple[int, int]] = set()
+    for item in raw:
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) >= 2
+            and isinstance(item[0], int)
+            and isinstance(item[1], int)
+            and not isinstance(item[0], bool)
+            and not isinstance(item[1], bool)
+            and item[0] >= 0
+            and item[1] >= 0
+        ):
+            coord = (item[0], item[1])
+            if coord not in seen:
+                seen.add(coord)
+                tiles.append([coord[0], coord[1]])
+                if len(tiles) >= max_tiles:
+                    break
+    return tiles
+
+
 def merge_learned_connections(
     committed: dict[str, Any],
     live: dict[str, Any],
+    *,
+    max_tiles: int = 8,
 ) -> tuple[dict[str, Any], int]:
-    """Keep committed crossed connections and add keys that exist only in live."""
-    merged = dict(committed)
+    """Keep committed crossed connections, add live-only keys, and merge new live tiles."""
+    merged = {key: dict(val) if isinstance(val, dict) else val for key, val in committed.items()}
     added = 0
     for key, value in live.items():
         if key not in merged:
-            merged[key] = value
+            if isinstance(value, dict):
+                row = dict(value)
+                live_tiles = _dedupe_connection_tiles(row.get("tiles"), max_tiles)
+                if live_tiles:
+                    row["tiles"] = live_tiles
+                else:
+                    row.pop("tiles", None)
+                merged[key] = row
+            else:
+                merged[key] = value
+            added += 1
+            continue
+        committed_entry = merged[key]
+        if not (isinstance(committed_entry, dict) and isinstance(value, dict)):
+            continue
+        if committed_entry.get("map_id") != value.get("map_id"):
+            continue
+        existing_tiles = _dedupe_connection_tiles(committed_entry.get("tiles"), max_tiles)
+        live_tiles = _dedupe_connection_tiles(value.get("tiles"), max_tiles)
+        if not live_tiles:
+            continue
+        seen = {(t[0], t[1]) for t in existing_tiles}
+        combined = list(existing_tiles)
+        for tile in live_tiles:
+            if len(combined) >= max_tiles:
+                break
+            coord = (tile[0], tile[1])
+            if coord not in seen:
+                seen.add(coord)
+                combined.append(tile)
+        if len(combined) > len(existing_tiles):
+            updated = dict(committed_entry)
+            updated["tiles"] = combined
+            merged[key] = updated
             added += 1
     return merged, added
 
