@@ -26,7 +26,7 @@ from harness.bench.metrics import (
     success_reached,
 )
 from harness.bench.report import _cell, aggregate_trials, render_markdown
-from harness.bench.scenario import MetricDef, Scenario, SuccessDef
+from harness.bench.scenario import MetricDef, Scenario, SuccessDef, load_scenario
 
 
 # ---------------------------------------------------------------------------
@@ -380,26 +380,36 @@ def test_evaluate_metric_count_turns_after() -> None:
 # forbid attributing "It" from the second.
 # ---------------------------------------------------------------------------
 
+VERMILION_SCENARIO_PATH = (
+    Path(__file__).resolve().parents[1] / "bench" / "scenarios" / "vermilion-cut.json"
+)
+
 HM_AFTER_REGEX = (
-    r"(?i)([A-Za-z0-9♀♂.'-]+)\s+is not\s*/\s*compatible with"
-    r"|can.?t learn|not compatible|isn.?t compatible"
+    r"(?:^|[^A-Za-z0-9♀♂.'-])"
+    r"(?=[A-Z0-9♀♂.' -]{1,10}\s+(?i:is not\s*/\s*compatible with))"
+    r"([A-Z0-9♀♂.'-]+(?: [A-Z0-9♀♂.'-]+)?)\s+(?i:is not\s*/\s*compatible with)"
 )
 
 
+def _vermilion_metric(metric_id: str) -> MetricDef:
+    scenario = load_scenario(VERMILION_SCENARIO_PATH)
+    for metric in scenario.metrics:
+        if metric.id == metric_id:
+            return metric
+    raise AssertionError(f"metric {metric_id} missing from {VERMILION_SCENARIO_PATH}")
+
+
 def _hm_retry_metric() -> MetricDef:
-    return MetricDef(
-        id="hm01_same_member_retries",
-        kind="count_turns_after",
-        spec={
-            "after": {"screen_text": HM_AFTER_REGEX},
-            "regex": r"(?i)is not\s*/\s*compatible with|HM01|\bCUT\b|learn",
-            "same_party_member": True,
-        },
-    )
+    return _vermilion_metric("hm01_same_member_retries")
 
 
 def _screen_event(turn: int, text: str) -> dict[str, Any]:
     return {"type": "observation", "payload": {"turn": turn, "screen_text": text}}
+
+
+def test_vermilion_scenario_hm_after_regex_matches_pin() -> None:
+    metric = _hm_retry_metric()
+    assert metric.spec["after"]["screen_text"] == HM_AFTER_REGEX
 
 
 def test_capture_party_member_reads_name_from_compatible_with_box() -> None:
@@ -469,6 +479,53 @@ def test_count_turns_after_same_member_matches_without_cant_learn_box() -> None:
         _screen_event(6, "compatible with / CUT."),
     ]
     assert evaluate_metric(_hm_retry_metric(), events) == 1
+
+
+def test_count_turns_after_same_member_not_masked_by_earlier_anonymous_turn() -> None:
+    events = [
+        _screen_event(1, ""),
+        _screen_event(2, "It can't learn / CUT."),
+        _screen_event(3, "BLASTOISE is not / compatible with / CUT."),
+        _screen_event(4, "It can't learn / CUT."),
+        _screen_event(5, "BLASTOISE is not / compatible with / CUT."),
+    ]
+    assert evaluate_metric(_vermilion_metric("cant_learn_turn"), events) == 2
+    assert evaluate_metric(_hm_retry_metric(), events) == 1
+
+
+def test_capture_and_count_spaced_pokemon_name_mr_mime() -> None:
+    pattern = re.compile(HM_AFTER_REGEX)
+    assert _capture_party_member("MR. MIME is not / compatible with / CUT.", pattern) == "MR. MIME"
+    events = [
+        _screen_event(1, ""),
+        _screen_event(2, "MR. MIME is not / compatible with / CUT."),
+        _screen_event(3, "It can't learn / CUT."),
+        _screen_event(4, ""),
+        _screen_event(5, "MR. MIME is not / compatible with / CUT."),
+        _screen_event(6, ""),
+        _screen_event(7, "MR. MIME is not / compatible with / CUT."),
+    ]
+    assert evaluate_metric(_hm_retry_metric(), events) == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("> BLASTOISE L47 / HP 165/165 / BLASTOISE is not / compatible with", "BLASTOISE"),
+        ("CHOOSE A POKEMON / MR. MIME is not / compatible with / CUT.", "MR. MIME"),
+        ("CHOOSE A POKEMON\nBLASTOISE is not / compatible with", "BLASTOISE"),
+        ("Your party BLASTOISE is not / compatible with", "BLASTOISE"),
+        ("Your party MR. MIME is not / compatible with / CUT.", "MR. MIME"),
+        ("Notice: BLASTOISE is not / compatible with", "BLASTOISE"),
+        ("Used HM01. BLASTOISE is not / compatible with", "BLASTOISE"),
+        ("CHOOSE POKEMON MR. MIME is not / compatible with", "MR. MIME"),
+        ("Oh no MEW is not / compatible with", "MEW"),
+        ("  MR. MIME  is not / compatible with", "MR. MIME"),
+    ],
+)
+def test_capture_party_member_ignores_multiword_preceding_text(text: str, expected: str) -> None:
+    pattern = re.compile(HM_AFTER_REGEX)
+    assert _capture_party_member(text, pattern) == expected
 
 
 def test_evaluate_metric_unknown_kind_raises() -> None:
