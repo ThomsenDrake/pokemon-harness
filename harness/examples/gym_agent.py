@@ -29,13 +29,6 @@ from typing import Any, Mapping
 
 from dotenv import load_dotenv
 
-from env.nav_graph import (
-    describe_outside_warp,
-    door_for_tile,
-    format_label,
-    format_outside_warp,
-    query_reachability,
-)
 from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction, sprite_label
 from env.text_gen1 import (
     classify_control,
@@ -44,6 +37,38 @@ from env.text_gen1 import (
     text_box_open,
 )
 from harness import PokemonAgent
+from harness.actions.navigation import (
+    BIT_TRAINER_BATTLE,
+    MAX_WARP_SETTLE_POLLS,
+    MOVE_SETTLE_FRAMES,
+    TURN_FRAMES,
+    WARP_SETTLE_POLL_FRAMES,
+    WARP_SETTLE_STABLE_READS,
+    WARP_SETTLE_STABLE_READS_NO_FLAGS,
+    NavigationController,
+    NavigationEnv,
+)
+from harness.actions.pathfinding import (
+    CONNECTION_OUT as _CONNECTION_OUT,
+    MAX_UNEXPLORED_EDGES,
+    astar,
+    bg_pc_tile,
+    blocked_by_object,
+    collision_constraints,
+    connection_edge_tiles,
+    is_exit_near,
+    listed_exit_tiles,
+    live_objects,
+    object_on_tile,
+    occupied_object_tiles,
+    reachable_tiles,
+    search_box as _search_box,
+    solid_goto_tile,
+    source_warp_tile,
+    unexplored_edges,
+    walk_steps as _walk_steps,
+    warp_tiles,
+)
 from harness.actions.battle import (
     BATTLE_ACTION_MENU_RIGHT_X,
     BATTLE_ACTION_MENU_Y,
@@ -203,17 +228,10 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# A Gen 1 step takes ~16 frames AFTER the input registers, and pressing a
-# direction you are not facing spends ~8 frames just turning. Read position
-# only after the step animation has fully committed.
-MOVE_SETTLE_FRAMES = 24
-# Turn in place without the 16-frame walk hold, which can hop a ledge after the turn.
-TURN_FRAMES = 8
 MAX_NOTES_CHARS = 1200
 DEFAULT_STEER_MAX_TURNS = 20
 MAX_RECENT_ACTIONS = 20
 HUMAN_NOTE_PREFIX = "[HUMAN]"
-MAX_UNEXPLORED_EDGES = 8
 MAX_RECENT_EVENTS = 8
 MAX_RECENT_EVENT_CHARS = 160
 RECENT_EVENT_RECENT_COUNT = 3
@@ -303,16 +321,6 @@ ROUTE_LOOP_IDLE_TURNS = 24
 _LEGACY_BREAKER_AT = re.compile(
     r"at \((\d+),(\d+)\)(?: on (.+?) for many turns)?"
 )
-# After a map-id change, fade/walk-out can still hold the pre-warp tile.
-WARP_SETTLE_POLL_FRAMES = 8
-MAX_WARP_SETTLE_POLLS = 24
-WARP_SETTLE_STABLE_READS = 2
-# Fire Red exposes no warp/door flags. Door exits hold the landing tile for
-# ~25 frames before the forced walk-out, so require a longer stable window.
-WARP_SETTLE_STABLE_READS_NO_FLAGS = 10
-# pret constants/ram_constants.asm wStatusFlags7. CheckFightingMapTrainers sets
-# this when a trainer spots the player, before DisplayTextID and wIsInBattle.
-BIT_TRAINER_BATTLE = 1 << 3
 
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
@@ -451,182 +459,6 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
-
-
-_CONNECTION_OUT = {"north": "UP", "south": "DOWN", "west": "LEFT", "east": "RIGHT"}
-
-
-def _search_box(
-    start: tuple[int, int],
-    targets: tuple[tuple[int, int], ...] | list[tuple[int, int]],
-    bounds: tuple[int, int] | None,
-    pad: int,
-) -> tuple[int, int, int, int]:
-    """Inclusive `(lo_x, hi_x, lo_y, hi_y)` used by A* and reachability BFS."""
-    if bounds is not None:
-        return 0, bounds[0] - 1, 0, bounds[1] - 1
-    xs = [start[0], *(t[0] for t in targets)]
-    ys = [start[1], *(t[1] for t in targets)]
-    return min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad
-
-
-def _walk_steps(
-    x: int,
-    y: int,
-    walls: set[str],
-    hops: dict[tuple[int, int, str], tuple[int, int]],
-    box: tuple[int, int, int, int],
-) -> list[tuple[str, int, int]]:
-    """Legal steps from `(x, y)` under the same walls, hops, and bounds goto uses."""
-    lo_x, hi_x, lo_y, hi_y = box
-    steps: list[tuple[str, int, int]] = []
-    for direction, (dx, dy) in _DELTA.items():
-        if f"{x},{y},{direction}" in walls:
-            continue
-        hop_land = hops.get((x, y, direction))
-        if hop_land is not None:
-            nx, ny = hop_land
-        else:
-            nx, ny = x + dx, y + dy
-        if not (lo_x <= nx <= hi_x and lo_y <= ny <= hi_y) or nx < 0 or ny < 0:
-            continue
-        steps.append((direction, nx, ny))
-    return steps
-
-
-def reachable_tiles(
-    start: tuple[int, int],
-    walls: set[str],
-    avoid: frozenset[tuple[int, int]] = frozenset(),
-    pad: int = 8,
-    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
-    bounds: tuple[int, int] | None = None,
-    extra_points: tuple[tuple[int, int], ...] | list[tuple[int, int]] = (),
-) -> set[tuple[int, int]]:
-    """Tiles reachable from `start` in one BFS over goto's walk grid.
-
-    Warp tiles in `avoid` can be stepped onto but not walked through, matching
-    A*'s rule that a path may only *end* on a warp. The start tile is always
-    included, even when the player is standing on a warp.
-    """
-    from collections import deque
-
-    hop_map = hops or {}
-    box = _search_box(start, extra_points, bounds, pad)
-    seen: set[tuple[int, int]] = {start}
-    queue: deque[tuple[int, int]] = deque([start])
-    while queue:
-        x, y = queue.popleft()
-        if (x, y) != start and (x, y) in avoid:
-            continue
-        for _direction, nx, ny in _walk_steps(x, y, walls, hop_map, box):
-            if (nx, ny) in seen:
-                continue
-            seen.add((nx, ny))
-            queue.append((nx, ny))
-    return seen
-
-
-def unexplored_edges(
-    reachable: set[tuple[int, int]],
-    visited: set[tuple[int, int]],
-    start: tuple[int, int],
-    walls: set[str],
-    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
-    bounds: tuple[int, int] | None = None,
-    pad: int = 8,
-    cap: int = MAX_UNEXPLORED_EDGES,
-    avoid: frozenset[tuple[int, int]] = frozenset(),
-) -> list[tuple[int, int]]:
-    """Reachable unvisited tiles one walk-step from a visited reachable tile.
-
-    Neighbours use the same walk grid as `reachable_tiles` (walls, hops, bounds).
-    Warp tiles in `avoid` can be destinations, but they are not expanded unless
-    the player is standing on one — matching the flood fill. Results are nearest
-    to `start` first, then capped. Tiles outside `reachable` are omitted, so a
-    disconnected pocket is not listed.
-    """
-    hop_map = hops or {}
-    box = _search_box(start, (), bounds, pad)
-    found: set[tuple[int, int]] = set()
-    for vx, vy in visited:
-        if (vx, vy) not in reachable:
-            continue
-        if (vx, vy) != start and (vx, vy) in avoid:
-            continue
-        for _direction, nx, ny in _walk_steps(vx, vy, walls, hop_map, box):
-            if (nx, ny) in reachable and (nx, ny) not in visited:
-                found.add((nx, ny))
-    ordered = sorted(
-        found,
-        key=lambda tile: (
-            abs(tile[0] - start[0]) + abs(tile[1] - start[1]),
-            tile[1],
-            tile[0],
-        ),
-    )
-    if cap < 0:
-        return ordered
-    return ordered[:cap]
-
-
-def astar(
-    start: tuple[int, int],
-    target: tuple[int, int],
-    walls: set[str],
-    avoid: frozenset[tuple[int, int]] = frozenset(),
-    pad: int = 8,
-    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
-    bounds: tuple[int, int] | None = None,
-) -> list[str] | None:
-    """Shortest path of directions from start to target, routing around known walls.
-
-    `walls` holds directed blockers "x,y,DIR" (from a tile you can't step DIR). `avoid` is
-    a set of tiles the path must not pass *through* — used for warp tiles (doors/stairs),
-    which teleport you, so A* must only ever *end* on one (the target), never route across
-    it. Unknown edges are treated as walkable (optimistic); the caller re-plans when a step
-    reveals a new wall. Bounded to a box around start/target so it stays cheap. Replaces
-    the old greedy stepper that gave up the moment its first two choices were blocked.
-    `hops` maps a ledge takeoff `(x, y, DIR)` to the landing tile two steps away.
-    `bounds` is the current map's `(width, height)` when collision data is known.
-    """
-    import heapq
-
-    tx, ty = target
-    hop_map = hops or {}
-    box = _search_box(start, (target,), bounds, pad)
-
-    def h(x: int, y: int) -> int:
-        dist = abs(x - tx) + abs(y - ty)
-        # A ledge hop costs one press but covers two tiles, so Manhattan
-        # overestimates remaining presses and can make A* return a longer route.
-        if hop_map:
-            return (dist + 1) // 2
-        return dist
-
-    open_heap: list[tuple[int, int, tuple[int, int]]] = [(h(start[0], start[1]), 0, start)]
-    came: dict[tuple[int, int], tuple[tuple[int, int], str]] = {}
-    g: dict[tuple[int, int], int] = {start: 0}
-    while open_heap:
-        _, cost, (x, y) = heapq.heappop(open_heap)
-        if (x, y) == (tx, ty):
-            path: list[str] = []
-            cur = (x, y)
-            while cur in came:
-                cur, d = came[cur]
-                path.append(d)
-            return list(reversed(path))
-        if cost > g.get((x, y), 1 << 30):
-            continue
-        for direction, nx, ny in _walk_steps(x, y, walls, hop_map, box):
-            if (nx, ny) in avoid and (nx, ny) != (tx, ty):
-                continue  # warp tile — only ever step onto it if it's the destination
-            ng = cost + 1
-            if ng < g.get((nx, ny), 1 << 30):
-                g[(nx, ny)] = ng
-                came[(nx, ny)] = ((x, y), direction)
-                heapq.heappush(open_heap, (ng + h(nx, ny), ng, (nx, ny)))
-    return None
 
 
 def _cached(text: str) -> dict[str, Any]:
@@ -803,9 +635,6 @@ class GymAgent(PokemonAgent):
         self._recent_events: list[str] = []
         self._wild_battles: dict[str, int] = {"won": 0, "fled": 0}
         self._event_prev: dict[str, Any] | None = None
-        # Cached multi-map reachability for the current observation/goto.
-        self._nav_cache_key: tuple[Any, ...] | None = None
-        self._nav_cache: dict[str, Any] | None = None
         # Rolling (map,x,y) of recent turn-starts for micro-loop detection.
         self._recent_positions: list[tuple[Any, Any, Any]] = []
         self._loop_streak = 0
@@ -822,6 +651,49 @@ class GymAgent(PokemonAgent):
         self._stall_turns = resolved_config.stall_turns
         self._last_ms_count = 0
         self._stall_base_turn = 0
+        self._nav = NavigationController(
+            self._world_memory,
+            NavigationEnv(
+                state=lambda: self.state(),
+                status=lambda: self._status(),
+                position=lambda st: self._position(st),
+                press=lambda button: self.press(button),
+                sequence=lambda steps: self.sequence(steps),
+                should_stop=lambda: self.should_stop(),
+                turn_toward=lambda direction: self._turn_toward(direction),
+                emit_safe=lambda event_type, payload: self._emit_safe(event_type, payload),
+                input_locked=lambda pokemon=None: self._input_locked(pokemon),
+                failed_goto_clock=lambda: self._failed_goto_clock(),
+                on_discovery=lambda: self._mark_route_discovery(),
+                on_warp_recorded=self._on_warp_recorded,
+                on_tile_visited=self._on_tile_visited,
+                map_transitions=lambda: self._map_transitions,
+                objective_targets_current_map=lambda st: self._objective_targets_current_map(st),
+                suppress_interact_nudge=lambda after, map_id, tx, ty: self._last_empty_interaction_matches(
+                    map_id, tx, ty, self._identity_at_tile(after, tx, ty)
+                ),
+                collision_constraints=lambda st: self._collision_constraints(st),
+                migrate_object_walls=lambda st, map_id, objs: self._migrate_object_walls(
+                    st, map_id, objs
+                ),
+                single_step=lambda direction, before_map: self._single_step(
+                    direction, before_map
+                ),
+                snapshot_status=lambda: self._snapshot_status(),
+                source_warp_tile=lambda st, x, y, direction: self._source_warp_tile(
+                    st, x, y, direction
+                ),
+                wait_warp_settle=lambda src_map: self._wait_warp_settle(src_map),
+                record_taken_warp=lambda st, xy, direction: self._record_taken_warp(
+                    st, xy, direction
+                ),
+                record_tile_visit=lambda st=None: self._record_tile_visit(st),
+                facing_direction=lambda: self._facing_direction(),
+                text_box_holds_control=lambda pokemon=None: self._text_box_holds_control(
+                    pokemon
+                ),
+            ),
+        )
         self._battle = BattleController(
             BattleEnv(
                 state=lambda: self.state(),
@@ -947,6 +819,39 @@ class GymAgent(PokemonAgent):
     @_pending_goto.setter
     def _pending_goto(self, value: dict[str, Any] | None) -> None:
         self._world_memory.pending_goto = value
+
+    @property
+    def _nav_cache_key(self) -> tuple[Any, ...] | None:
+        return self._nav.nav_cache_key
+
+    @_nav_cache_key.setter
+    def _nav_cache_key(self, value: tuple[Any, ...] | None) -> None:
+        self._nav.nav_cache_key = value
+
+    @property
+    def _nav_cache(self) -> dict[str, Any] | None:
+        return self._nav.nav_cache
+
+    @_nav_cache.setter
+    def _nav_cache(self, value: dict[str, Any] | None) -> None:
+        self._nav.nav_cache = value
+
+    def _on_warp_recorded(
+        self,
+        src_map: int,
+        src_x: int,
+        src_y: int,
+        dst_map: int,
+        dst_x: int,
+        dst_y: int,
+    ) -> None:
+        self._append_map_transition(src_map, src_x, src_y, dst_map, dst_x, dst_y)
+        self._last_settled_pose = (dst_map, dst_x, dst_y)
+        self._pending_warp_transition = None
+
+    def _on_tile_visited(self, status: dict[str, Any], x: int, y: int) -> None:
+        if self._circuit_breaker_note is not None:
+            self._sync_circuit_breaker(status, x, y, count_idle=False)
 
     # ── checkpoint round-trip (includes meta progress + notes + walls) ──
 
@@ -2847,21 +2752,7 @@ class GymAgent(PokemonAgent):
     def _nearby_walls(
         self, status: dict[str, Any], map_id: Any, x: Any, y: Any
     ) -> list[str]:
-        if not isinstance(map_id, int) or not isinstance(x, int) or not isinstance(y, int):
-            return []
-        occupied = self._occupied_object_tiles(status)
-        out = []
-        for entry in sorted(self._walls.get(map_id, ())):
-            try:
-                ex, ey, direction = entry.split(",")
-                dest = self._move_destination(status, int(ex), int(ey), direction)
-                if occupied is not None and dest is not None and dest in occupied:
-                    continue
-                if abs(int(ex) - x) + abs(int(ey) - y) <= 5:
-                    out.append(f"({ex},{ey})->{direction}")
-            except ValueError:
-                continue
-        return out[:12]
+        return self._nav.nearby_walls(status, map_id, x, y)
 
     def _update_world(self, status: dict[str, Any]) -> None:
         self._world_memory.update_world(
@@ -2897,14 +2788,7 @@ class GymAgent(PokemonAgent):
     def _reachable_from(
         self, status: dict[str, Any], x: int, y: int
     ) -> set[tuple[int, int]]:
-        walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
-        return reachable_tiles(
-            (x, y),
-            walls,
-            avoid=self._warp_tiles(status),
-            hops=hops,
-            bounds=bounds,
-        )
+        return self._nav.reachable_from(status, x, y)
 
     def _same_pocket(
         self,
@@ -2914,12 +2798,7 @@ class GymAgent(PokemonAgent):
         seed_x: int,
         seed_y: int,
     ) -> bool:
-        """True when both tiles can walk to each other on goto's directed grid."""
-        if (x, y) == (seed_x, seed_y):
-            return True
-        if (seed_x, seed_y) not in self._reachable_from(status, x, y):
-            return False
-        return (x, y) in self._reachable_from(status, seed_x, seed_y)
+        return self._nav.same_pocket(status, x, y, seed_x, seed_y)
 
     def _goto_planner_succeeds(
         self,
@@ -2929,26 +2808,7 @@ class GymAgent(PokemonAgent):
         tx: int,
         ty: int,
     ) -> bool:
-        """True when goto can stand on the target or face it from a neighbour."""
-        warp_tiles = self._warp_tiles(status)
-        map_id = status.get("map_id")
-        path_tx, path_ty = tx, ty
-        if self._solid_goto_tile(status, tx, ty):
-            approach = self._goto_approach_tile(
-                status, map_id, x, y, tx, ty, warp_tiles
-            )
-            if approach is None:
-                return False
-            path_tx, path_ty = approach
-        walls, hops, bounds = self._pathing_walls(status, map_id)
-        return (path_tx, path_ty) in reachable_tiles(
-            (x, y),
-            walls,
-            avoid=warp_tiles,
-            hops=hops,
-            bounds=bounds,
-            extra_points=((path_tx, path_ty),),
-        )
+        return self._nav.goto_planner_succeeds(status, x, y, tx, ty)
 
     def _cap_failed_gotos(self) -> None:
         self._world_memory.cap_failed_gotos()
@@ -2971,15 +2831,7 @@ class GymAgent(PokemonAgent):
         ty: int,
         status: dict[str, Any],
     ) -> None:
-        self._world_memory.record_failed_goto(
-            map_id,
-            x,
-            y,
-            tx,
-            ty,
-            turn=self._failed_goto_clock(),
-            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
-        )
+        self._nav.record_failed_goto(map_id, x, y, tx, ty, status)
 
     def _forget_failed_goto(
         self,
@@ -2990,56 +2842,22 @@ class GymAgent(PokemonAgent):
         ty: int,
         status: dict[str, Any],
     ) -> None:
-        self._world_memory.forget_failed_goto(
-            map_id,
-            x,
-            y,
-            tx,
-            ty,
-            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
-        )
+        self._nav.forget_failed_goto(map_id, x, y, tx, ty, status)
 
     def _area_failed_gotos(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> list[dict[str, int]]:
-        return self._world_memory.area_failed_gotos(
-            status.get("map_id"),
-            x,
-            y,
-            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
-            planner_succeeds=lambda ax, ay, tx, ty: self._goto_planner_succeeds(
-                status, ax, ay, tx, ty
-            ),
-        )
+        return self._nav.area_failed_gotos(status, x, y)
 
     def _failed_goto_tag(
         self, status: dict[str, Any], x: Any, y: Any, tx: int, ty: int
     ) -> str:
-        return self._world_memory.failed_goto_tag(
-            status.get("map_id"),
-            x,
-            y,
-            tx,
-            ty,
-            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
-            planner_succeeds=lambda ax, ay, gx, gy: self._goto_planner_succeeds(
-                status, ax, ay, gx, gy
-            ),
-        )
+        return self._nav.failed_goto_tag(status, x, y, tx, ty)
 
     def _format_failed_gotos(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> str:
-        return self._world_memory.format_failed_gotos(
-            status,
-            x,
-            y,
-            clock=self._failed_goto_clock(),
-            same_pocket=lambda ax, ay, sx, sy: self._same_pocket(status, ax, ay, sx, sy),
-            planner_succeeds=lambda ax, ay, tx, ty: self._goto_planner_succeeds(
-                status, ax, ay, tx, ty
-            ),
-        )
+        return self._nav.format_failed_gotos(status, x, y)
 
     @staticmethod
     def _parse_pending_goto(raw: Any) -> dict[str, Any] | None:
@@ -3063,24 +2881,7 @@ class GymAgent(PokemonAgent):
         self._world_memory.replace_pending_goto_if_new_target(map_id, tx, ty)
 
     def _goto_interrupt_label(self, after: dict[str, Any]) -> str | None:
-        """Cause of a stopped goto, taken from observed battle/dialogue/script state."""
-        battle = after.get("battle")
-        if battle:
-            kind = battle.get("kind") if isinstance(battle, dict) else None
-            if kind == "wild":
-                return "interrupted by wild battle"
-            if kind == "trainer":
-                return "interrupted by trainer battle"
-            return "interrupted by battle"
-        pokemon = self.state().get("pokemon") or {}
-        flags7 = pokemon.get("status_flags7")
-        if isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE:
-            return "interrupted by trainer battle"
-        if self._text_box_holds_control():
-            return "interrupted by dialogue"
-        if self._script_holds_movement():
-            return "interrupted by script"
-        return None
+        return self._nav.goto_interrupt_label(after)
 
     def _update_pending_goto(
         self,
@@ -3100,27 +2901,7 @@ class GymAgent(PokemonAgent):
         return self._world_memory.format_pending_goto(status.get("map_id"), x, y)
 
     def _record_tile_visit(self, status: dict[str, Any] | None = None) -> None:
-        """Remember the tile the player is standing on, if the position is settled."""
-        if status is None:
-            status = self._status()
-        if status.get("game_started") is False:
-            return
-        if self._warp_in_progress():
-            return
-        map_id = status.get("map_id")
-        x, y = self._position(status)
-        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
-            return
-        if x < 0 or y < 0:
-            return
-        # A multi-step move can cross the pending tile and stop past it.
-        # Reconcile on every settled visit, not only the final observation.
-        self._sync_pending_goto(status, x, y)
-        if self._circuit_breaker_note is not None:
-            # A goto/press route can leave the stall neighborhood and return
-            # in one tool call. Expire from the settled intermediate tile.
-            self._sync_circuit_breaker(status, x, y, count_idle=False)
-        self._remember_tile(map_id, x, y)
+        self._nav.record_tile_visit(status)
 
     def _remember_tile(self, map_id: int, x: int, y: int) -> None:
         self._world_memory.remember_tile(
@@ -3131,156 +2912,31 @@ class GymAgent(PokemonAgent):
         return self._world_memory.used_warp_sources(map_id)
 
     def _format_explored(self, status: dict[str, Any], x: Any, y: Any) -> list[str]:
-        """Factual coverage of tiles reachable from here. No routing advice."""
-        map_id = status.get("map_id")
-        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
-            return []
-        walls, hops, bounds = self._pathing_walls(status, map_id)
-        # Without live collision bounds the flood fill is an optimistic pad
-        # around the player, not the tiles that can actually be reached.
-        if bounds is None:
-            return []
-        warps = self._warp_tiles(status)
-        reachable = reachable_tiles(
-            (x, y), walls, avoid=warps, hops=hops, bounds=bounds,
-        )
-        if not reachable:
-            return []
-        visited = set(self._tiles.get(map_id, ()))
-        visited.add((x, y))
-        # A confirmed warp means the player stood on that source tile.
-        visited.update(self._used_warp_sources(map_id))
-        stood = len(visited & reachable)
-        lines = [
-            f"EXPLORED: you have stood on {stood} of {len(reachable)} tiles you can reach on this map"
-        ]
-        edges = unexplored_edges(
-            reachable, visited, (x, y), walls, hops=hops, bounds=bounds, avoid=warps,
-        )
-        if edges:
-            listed = ", ".join(f"({ex},{ey})" for ex, ey in edges)
-            lines.append(f"UNEXPLORED EDGES: {listed}")
-        return lines
+        return self._nav.format_explored(status, x, y)
 
     @staticmethod
     def _parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
         return parse_warps(raw)
 
     def _listed_exit_tiles(self, status: dict[str, Any]) -> list[tuple[int, int]]:
-        tiles: list[tuple[int, int]] = []
-        for exit_tile in status.get("exits") or []:
-            x, y = exit_tile.get("x"), exit_tile.get("y")
-            if isinstance(x, int) and isinstance(y, int):
-                tiles.append((x, y))
-        return tiles
+        return listed_exit_tiles(status)
 
     def _source_warp_tile(
         self, status: dict[str, Any], x: Any, y: Any, direction: str | None
     ) -> tuple[int, int] | None:
-        """Exit tile the player used, or None when this map change was not a listed warp."""
-        if not isinstance(x, int) or not isinstance(y, int):
-            return None
-        exits = self._listed_exit_tiles(status)
-        if not exits:
-            return None
-        # Prefer the tile stepped onto. After a warp the player often lands on a
-        # different exit; checking the start tile first would credit that landing
-        # to the stairs they just left.
-        stepped: tuple[int, int] | None = None
-        if direction in _DELTA:
-            dx, dy = _DELTA[direction]
-            stepped = (x + dx, y + dy)
-            if stepped in exits:
-                return stepped
-        if (x, y) in exits:
-            return (x, y)
-        # Fire Red mined warp coords can sit one tile off the tile the player used.
-        near: list[tuple[int, int]] = []
-        for cx, cy in ([stepped] if stepped is not None else []) + [(x, y)]:
-            for exit_tile in exits:
-                if abs(exit_tile[0] - cx) + abs(exit_tile[1] - cy) <= 1 and exit_tile not in near:
-                    near.append(exit_tile)
-        if len(near) == 1:
-            return near[0]
-        return None
+        return source_warp_tile(status, x, y, direction)
 
     def _has_warp_control_labels(self) -> bool:
-        pokemon = self.state().get("pokemon") or {}
-        return isinstance(pokemon.get("status_flags3"), int) or isinstance(
-            pokemon.get("movement_flags"), int
-        )
+        return self._nav.has_warp_control_labels()
 
     def _warp_in_progress(self, pokemon: dict[str, Any] | None = None) -> bool:
-        """True while fade, door walk-out, or warp flags still own the player."""
-        pokemon = self._pokemon_labels(pokemon)
-        walk_counter = pokemon.get("walk_counter")
-        if isinstance(walk_counter, int) and walk_counter:
-            return True
-        if pokemon.get("joy_ignore"):
-            return True
-        flags3 = pokemon.get("status_flags3")
-        if isinstance(flags3, int) and flags3 & (BIT_WARP_FROM_CUR_SCRIPT | BIT_ON_DUNGEON_WARP):
-            return True
-        flags6 = pokemon.get("status_flags6")
-        if isinstance(flags6, int) and flags6 & WARP_STATUS_FLAGS6:
-            return True
-        flags7 = pokemon.get("status_flags7")
-        if isinstance(flags7, int) and flags7 & BIT_FORCED_WARP:
-            return True
-        movement = pokemon.get("movement_flags")
-        return bool(
-            isinstance(movement, int) and movement & (BIT_STANDING_ON_DOOR | BIT_EXITING_DOOR)
-        )
+        return self._nav.warp_in_progress(pokemon)
 
     def _wait_warp_settle(self, src_map: int) -> tuple[int, int, int, str] | None:
-        """Wait until the destination map and landing tile stop changing."""
-        last: tuple[Any, Any, Any] | None = None
-        stable = 0
-        needed = (
-            WARP_SETTLE_STABLE_READS
-            if self._has_warp_control_labels()
-            else WARP_SETTLE_STABLE_READS_NO_FLAGS
-        )
-        for _ in range(MAX_WARP_SETTLE_POLLS):
-            if self.should_stop():
-                return None
-            self.sequence([{"type": "wait", "frames": WARP_SETTLE_POLL_FRAMES}])
-            state = self.state()
-            status = state.get("status") or {}
-            pokemon = state.get("pokemon") or {}
-            map_id, x, y = status.get("map_id"), pokemon.get("x"), pokemon.get("y")
-            snap = (map_id, x, y)
-            if (
-                isinstance(map_id, int)
-                and map_id != src_map
-                and isinstance(x, int)
-                and isinstance(y, int)
-                and not status.get("battle")
-                and not self._warp_in_progress()
-            ):
-                if snap == last:
-                    stable += 1
-                    if stable >= needed:
-                        name = status.get("map_name") or f"map {map_id}"
-                        return map_id, x, y, str(name)
-                else:
-                    last = snap
-                    stable = 1
-            else:
-                last = None
-                stable = 0
-        return None
+        return self._nav.wait_warp_settle(src_map)
 
     def _snapshot_status(self) -> dict[str, Any]:
-        """Copy the current status so a later in-place map mutation cannot rewrite it."""
-        status = dict(self._status())
-        exits = status.get("exits")
-        if isinstance(exits, list):
-            status["exits"] = [
-                dict(exit_tile) if isinstance(exit_tile, dict) else exit_tile
-                for exit_tile in exits
-            ]
-        return status
+        return self._nav.snapshot_status()
 
     def _record_taken_warp(
         self,
@@ -3288,43 +2944,7 @@ class GymAgent(PokemonAgent):
         src_xy: tuple[Any, Any],
         direction: str | None,
     ) -> None:
-        """Remember a warp the player just walked through, after the landing settles."""
-        src_map = src_status.get("map_id")
-        if not isinstance(src_map, int):
-            return
-        src_tile = self._source_warp_tile(src_status, src_xy[0], src_xy[1], direction)
-        if src_tile is None:
-            return
-        if self._status().get("map_id") == src_map:
-            if not self._should_wait_for_pending_warp(src_status, src_xy, direction):
-                return
-            if not self._wait_for_map_change(src_map):
-                return
-        settled = self._wait_warp_settle(src_map)
-        if settled is None:
-            return
-        dst_map, dst_x, dst_y, dst_name = settled
-        self._world_memory.record_warp(
-            src_map,
-            src_tile[0],
-            src_tile[1],
-            dst_map,
-            dst_x,
-            dst_y,
-            dst_name,
-            on_discovery=self._mark_route_discovery,
-        )
-        self._append_map_transition(
-            src_map,
-            int(src_tile[0]),
-            int(src_tile[1]),
-            dst_map,
-            int(dst_x),
-            int(dst_y),
-        )
-        self._last_settled_pose = (dst_map, int(dst_x), int(dst_y))
-        self._pending_warp_transition = None
-        self._remember_tile(src_map, src_tile[0], src_tile[1])
+        self._nav.record_taken_warp(src_status, src_xy, direction)
 
     def _should_wait_for_pending_warp(
         self,
@@ -3332,25 +2952,10 @@ class GymAgent(PokemonAgent):
         src_xy: tuple[Any, Any],
         direction: str | None,
     ) -> bool:
-        """True when a warp animation may still be running on the source map."""
-        if self._warp_in_progress():
-            return True
-        if self._has_warp_control_labels():
-            return False
-        if self._source_warp_tile(src_status, src_xy[0], src_xy[1], direction) is not None:
-            return True
-        after = self._status()
-        ax, ay = self._position(after)
-        return self._source_warp_tile(after, ax, ay, None) is not None
+        return self._nav.should_wait_for_pending_warp(src_status, src_xy, direction)
 
     def _wait_for_map_change(self, src_map: int) -> bool:
-        for _ in range(MAX_WARP_SETTLE_POLLS):
-            if self.should_stop():
-                return False
-            if self._status().get("map_id") != src_map:
-                return True
-            self.sequence([{"type": "wait", "frames": WARP_SETTLE_POLL_FRAMES}])
-        return self._status().get("map_id") != src_map
+        return self._nav.wait_for_map_change(src_map)
 
     def _warp_memory_tag(
         self, map_id: Any, x: Any, y: Any, *, suppress_untaken: bool = False
@@ -3371,303 +2976,26 @@ class GymAgent(PokemonAgent):
     # ── tools ──────────────────────────────────────────────────────────
 
     def _wait_move_settle(self) -> None:
-        """Wait out a walk or ledge hop. Hops set wJoyIgnore and take two tiles."""
-        self.sequence([{"type": "wait", "frames": MOVE_SETTLE_FRAMES}])
-        for _ in range(12):
-            pokemon = self.state().get("pokemon") or {}
-            if not pokemon.get("walk_counter") and not pokemon.get("joy_ignore"):
-                return
-            self.sequence([{"type": "wait", "frames": 8}])
+        self._nav.wait_move_settle()
 
     def _single_step(self, direction: str, before_map: Any) -> bool:
-        """One tile in `direction`. Returns True if position or map changed."""
-        src_status = self._snapshot_status()
-        px, py = self._position(src_status)
-        self.press(direction)
-        self._wait_move_settle()
-        status = self._status()
-        nx, ny = self._position(status)
-        if (nx, ny) == (px, py) and status.get("map_id") == before_map:
-            # The first press may have only TURNED the player to face this
-            # direction. Try once more before calling it a wall.
-            src_status = self._snapshot_status()
-            px, py = self._position(src_status)
-            self.press(direction)
-            self._wait_move_settle()
-            status = self._status()
-            nx, ny = self._position(status)
-        if (nx, ny) == (px, py) and status.get("map_id") == before_map:
-            self._record_wall(before_map, px, py, direction, before_status=src_status)
-            return False
-        self._forget_wall(before_map, px, py, direction)
-        self._record_taken_warp(src_status, (px, py), direction)
-        self._record_tile_visit()
-        return True
+        return self._nav.single_step(direction, before_map)
 
     def _is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:
         return self._world_memory.is_wall(map_id, x, y, direction)
 
     def _tool_move(self, direction: str, steps: int) -> dict[str, Any]:
-        steps = max(1, min(8, int(steps)))
-        status = self._status()
-        before_map = status.get("map_id")
-        bx, by = self._position(status)
-        if status.get("battle"):
-            return {
-                "error": "in battle — use run_away or battle_move before moving",
-                "requested": steps,
-                "walked": 0,
-                "moved": False,
-                "from": {"x": bx, "y": by, "map": before_map},
-                "to": {"x": bx, "y": by, "map": before_map, "map_name": status.get("map_name")},
-                "entered_new_map": False,
-                "in_battle": True,
-            }
-        walked = 0
-        for _ in range(steps):
-            if not self._single_step(direction, before_map):
-                break
-            walked += 1
-            if self._status().get("map_id") != before_map:
-                break  # entered a door / new map
-        after = self._status()
-        ax, ay = self._position(after)
-        return {
-            "requested": steps,
-            "walked": walked,
-            "moved": walked > 0,
-            "from": {"x": bx, "y": by, "map": before_map},
-            "to": {"x": ax, "y": ay, "map": after.get("map_id"), "map_name": after.get("map_name")},
-            "entered_new_map": after.get("map_id") != before_map,
-            "in_battle": bool(after.get("battle")),
-        }
+        return self._nav.tool_move(direction, steps)
 
     def _tool_goto(self, tx: int, ty: int) -> dict[str, Any]:
-        """A* navigation to (tx,ty) on the current map, routing around collision and learned walls.
-
-        Plans a path with `astar` over tileset passability, directional ledge hops, and
-        edges learned from failed steps. Re-plans when a step reveals a new blocker such
-        as an NPC. If collision already shows the target is unreachable, returns `no_path`
-        without walking. If the target is an exit and arriving there didn't change the
-        map, it nudges onto neighbouring tiles to trigger the warp — this also absorbs the
-        ~1-tile coordinate offset in the mined Fire Red warp tiles. A solid object tile
-        is approached from a reachable neighbour and faced; A is not pressed.
-        """
-        status = self._status()
-        before_map = status.get("map_id")
-        start_status = status
-        start_x, start_y = self._position(status)
-        if status.get("battle"):
-            x, y = self._position(status)
-            return {
-                "error": "in battle — use run_away or battle_move before moving",
-                "target": {"x": tx, "y": ty},
-                "arrived": False,
-                "position": {"x": x, "y": y, "map": before_map, "map_name": status.get("map_name")},
-                "entered_new_map": False,
-                "in_battle": True,
-            }
-        # A different overworld goto replaces any unfinished destination.
-        self._replace_pending_goto_if_new_target(before_map, tx, ty)
-        # Warp tiles to route around: stepping onto a door/stair teleports you, so A* must
-        # never path *through* one en route to an unreachable target (that's how the agent
-        # accidentally bounced upstairs while heading for a Pallet/Route coordinate).
-        warp_tiles = self._warp_tiles(status)
-        path_tx, path_ty = tx, ty
-        approach: tuple[int, int] | None = None
-        if self._solid_goto_tile(status, tx, ty):
-            approach = self._goto_approach_tile(
-                status, before_map, start_x, start_y, tx, ty, warp_tiles
-            )
-            if approach is not None:
-                path_tx, path_ty = approach
-        no_path = False
-        seen_plans: set[tuple[Any, ...]] = set()
-        for _ in range(64):  # replan cap; progress is enforced by seen_plans
-            status = self._status()
-            if status.get("map_id") != before_map:
-                break
-            x, y = self._position(status)
-            if not isinstance(x, int) or not isinstance(y, int):
-                break
-            if (x, y) == (path_tx, path_ty):
-                break
-            map_walls, hops, bounds = self._pathing_walls(status, before_map)
-            plan_key = (x, y, frozenset(map_walls))
-            if plan_key in seen_plans:
-                no_path = True
-                break
-            seen_plans.add(plan_key)
-            if (path_tx, path_ty) not in reachable_tiles(
-                (x, y), map_walls, avoid=warp_tiles, hops=hops, bounds=bounds,
-                extra_points=((path_tx, path_ty),),
-            ):
-                no_path = True
-                break
-            path = astar((x, y), (path_tx, path_ty), map_walls, avoid=warp_tiles, hops=hops, bounds=bounds)
-            if not path:
-                no_path = True
-                break
-            # Walk the planned path until a step fails (new wall) or the map changes,
-            # then the outer loop re-plans from the new position.
-            walls_before = self._learned_block_count(before_map)
-            for direction in path:
-                if self._position(self._status()) == (path_tx, path_ty):
-                    break
-                if self._single_step(direction, before_map):
-                    if self._status().get("map_id") != before_map:
-                        break
-                else:
-                    break  # hit an unknown wall; _single_step recorded it -> re-plan
-            if self._status().get("map_id") != before_map:
-                break
-            if self._position(self._status()) == (path_tx, path_ty):
-                break
-            if (
-                self._position(self._status()) == (x, y)
-                and self._learned_block_count(before_map) == walls_before
-            ):
-                # Step failed without learning a new edge (input lock / battle).
-                break
-
-        after = self._status()
-        ax, ay = self._position(after)
-        arrived = (ax, ay) == (tx, ty) and after.get("map_id") == before_map
-        # Exit-nudge: if we reached the target exit tile but didn't warp, the warp tile is
-        # within ~1 tile (Fire Red's mined coords are slightly offset) — step onto each
-        # neighbour to trigger it, returning to the spot between tries.
-        if arrived and after.get("map_id") == before_map and self._is_exit_near(after, tx, ty):
-            for direction in ("DOWN", "LEFT", "RIGHT", "UP"):
-                if self._single_step(direction, before_map):
-                    if self._status().get("map_id") != before_map:
-                        break  # warped!
-                    # moved but no warp — step back to keep trying from the exit tile
-                    opp = {"DOWN": "UP", "UP": "DOWN", "LEFT": "RIGHT", "RIGHT": "LEFT"}[direction]
-                    self._single_step(opp, before_map)
-            after = self._status()
-            ax, ay = self._position(after)
-
-        arrived = (ax, ay) == (tx, ty) and after.get("map_id") == before_map
-        entered_new_map = after.get("map_id") != before_map
-        in_battle = bool(after.get("battle"))
-        arrived_adjacent = False
-        facing_target = False
-        if (
-            approach is not None
-            and not arrived
-            and not entered_new_map
-            and not in_battle
-            and (ax, ay) == approach
-        ):
-            facing_target = self._face_tile(tx, ty)
-            after = self._status()
-            ax, ay = self._position(after)
-            arrived_adjacent = (
-                (ax, ay) == approach and after.get("map_id") == before_map
-            )
-        result = {
-            "target": {"x": tx, "y": ty},
-            "arrived": arrived,
-            "position": {"x": ax, "y": ay, "map": after.get("map_id"), "map_name": after.get("map_name")},
-            "entered_new_map": entered_new_map,
-            "in_battle": in_battle,
-        }
-        if arrived_adjacent:
-            result["arrived_adjacent"] = True
-            result["facing_target"] = facing_target
-            drop_nudge = self._last_empty_interaction_matches(
-                before_map, tx, ty, self._identity_at_tile(after, tx, ty)
-            )
-            if drop_nudge:
-                result["message"] = (
-                    "arrived adjacent and facing the target"
-                    if facing_target
-                    else "arrived adjacent to the target"
-                )
-            else:
-                result["message"] = (
-                    "arrived adjacent and facing the target; press A to interact"
-                    if facing_target
-                    else "arrived adjacent to the target; face it and press A to interact"
-                )
-        if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
-            if not no_path:
-                # Re-check with the latest learned walls so a blocked approach
-                # that exhausted retries still reports a clear no-path result.
-                map_walls, hops, bounds = self._pathing_walls(after, before_map)
-                if isinstance(ax, int) and isinstance(ay, int):
-                    no_path = (path_tx, path_ty) not in reachable_tiles(
-                        (ax, ay), map_walls, avoid=warp_tiles, hops=hops, bounds=bounds,
-                        extra_points=((path_tx, path_ty),),
-                    )
-            if no_path:
-                result["no_path"] = True
-                result["blocked_at"] = {"x": ax, "y": ay}
-                door = self._goto_via_door(after, ax, ay, tx, ty)
-                if door is not None:
-                    result["use_door"] = door["door"]
-                    result["message"] = (
-                        f"use door ({door['door']['x']},{door['door']['y']}) first"
-                        + (f": reachable via {door['chain']}" if door.get("chain") else "")
-                    )
-                    self._emit_safe(
-                        "reachability",
-                        {
-                            "map_id": before_map,
-                            "x": ax,
-                            "y": ay,
-                            "goto": {"x": tx, "y": ty},
-                            "decision": "use_door",
-                            "door": door["door"],
-                            "chain": door.get("chain") or "",
-                        },
-                    )
-                else:
-                    self._record_failed_goto(before_map, ax, ay, tx, ty, after)
-        if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
-            blocked_by_object = self._blocked_by_object(after, ax, ay, tx, ty)
-            if blocked_by_object is not None:
-                result["blocked_by_object"] = blocked_by_object
-        elif arrived or arrived_adjacent or entered_new_map:
-            pocket_x, pocket_y = (ax, ay) if (arrived or arrived_adjacent) else (start_x, start_y)
-            pocket_status = after if (arrived or arrived_adjacent) else start_status
-            self._forget_failed_goto(before_map, pocket_x, pocket_y, tx, ty, pocket_status)
-        if not arrived and not arrived_adjacent and not entered_new_map and not result.get("no_path"):
-            interrupted = self._goto_interrupt_label(after)
-            if interrupted:
-                result["interrupted"] = interrupted
-        self._update_pending_goto(before_map, tx, ty, ax, ay, result)
-        return result
+        return self._nav.tool_goto(tx, ty)
 
     @staticmethod
     def _bg_pc_tile(status: dict[str, Any], tx: int, ty: int) -> bool:
-        raw = status.get("bg_objects")
-        if not isinstance(raw, list):
-            return False
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            if item.get("x") == tx and item.get("y") == ty and item.get("kind") == "PC/computer":
-                return True
-        return False
+        return bg_pc_tile(status, tx, ty)
 
     def _solid_goto_tile(self, status: dict[str, Any], tx: int, ty: int) -> bool:
-        """True when (tx, ty) is a sprite, object, or impassable background tile."""
-        occupied = self._occupied_object_tiles(status)
-        if occupied is not None and (tx, ty) in occupied:
-            return True
-        collision = status.get("collision")
-        if not isinstance(collision, dict):
-            return False
-        width, height = collision.get("width"), collision.get("height")
-        if isinstance(width, int) and isinstance(height, int):
-            if not (0 <= tx < width and 0 <= ty < height):
-                return False
-        return (tx, ty) in {
-            (int(tile[0]), int(tile[1]))
-            for tile in (collision.get("impassable") or [])
-            if isinstance(tile, (list, tuple)) and len(tile) >= 2
-        }
+        return solid_goto_tile(status, tx, ty)
 
     def _goto_approach_tile(
         self,
@@ -3677,345 +3005,56 @@ class GymAgent(PokemonAgent):
         start_y: Any,
         tx: int,
         ty: int,
-        warp_tiles: frozenset[tuple[int, int]],
+        warp_tiles_set: frozenset[tuple[int, int]],
     ) -> tuple[int, int] | None:
-        """Nearest reachable tile adjacent to a solid goto target, or None."""
-        if not isinstance(start_x, int) or not isinstance(start_y, int):
-            return None
-        walls, hops, bounds = self._pathing_walls(status, map_id)
-        reachable = reachable_tiles(
-            (start_x, start_y), walls, avoid=warp_tiles, hops=hops, bounds=bounds,
-            extra_points=((tx, ty),),
+        return self._nav.goto_approach_tile(
+            status, map_id, start_x, start_y, tx, ty, warp_tiles_set
         )
-        candidates: list[tuple[int, int, int, int]] = []
-        pc_target = self._bg_pc_tile(status, tx, ty)
-        for dx, dy in _DELTA.values():
-            nx, ny = tx + dx, ty + dy
-            # PC handlers open only when the player faces up, so stand south.
-            if pc_target and (nx, ny) != (tx, ty + 1):
-                continue
-            if (nx, ny) not in reachable or self._solid_goto_tile(status, nx, ny):
-                continue
-            # A warp is a legal goto destination, but standing on one to face a
-            # solid tile would leave the map. Keep it only if already there.
-            if (nx, ny) in warp_tiles and (nx, ny) != (start_x, start_y):
-                continue
-            if (nx, ny) == (start_x, start_y):
-                path_len = 0
-            else:
-                path = astar(
-                    (start_x, start_y), (nx, ny), walls, avoid=warp_tiles, hops=hops, bounds=bounds
-                )
-                if path is None:
-                    continue
-                path_len = len(path)
-            candidates.append((path_len, abs(nx - start_x) + abs(ny - start_y), ny, nx))
-        if not candidates:
-            return None
-        _plen, _dist, ny, nx = min(candidates)
-        return (nx, ny)
 
     def _turn_toward(self, direction: str) -> None:
-        """Face `direction` without walking or hopping a ledge."""
-        # Tests replace press and have no frame control. Live play uses a
-        # turn-length hold so the input cannot start a step after turning.
         if getattr(self.press, "__func__", None) is PokemonAgent.press:
             self._client.press_button(direction, TURN_FRAMES)
         else:
             self.press(direction)
 
     def _face_tile(self, tx: int, ty: int) -> bool:
-        """Turn to face (tx, ty) from an adjacent tile. Does not press A or step."""
-        before = self._status()
-        x, y = self._position(before)
-        direction = adjacent_direction(x, y, tx, ty)
-        if direction is None:
-            return False
-        if self._facing_direction() != direction:
-            self._turn_toward(direction)
-            self._wait_move_settle()
-        after = self._status()
-        ax, ay = self._position(after)
-        return (
-            (ax, ay) == (x, y)
-            and after.get("map_id") == before.get("map_id")
-            and self._facing_direction() == direction
-        )
+        return self._nav.face_tile(tx, ty)
 
     def _collision_constraints(
         self, status: dict[str, Any]
     ) -> tuple[set[str], dict[tuple[int, int, str], tuple[int, int]], tuple[int, int] | None]:
-        """Turn live collision tiles, ledge hops, and tile-pair edges into A* walls."""
-        collision = status.get("collision")
-        if not isinstance(collision, dict):
-            return set(), {}, None
-        width, height = collision.get("width"), collision.get("height")
-        if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
-            return set(), {}, None
-        impassable = {
-            (int(tile[0]), int(tile[1]))
-            for tile in (collision.get("impassable") or [])
-            if isinstance(tile, (list, tuple)) and len(tile) >= 2
-        }
-        hops: dict[tuple[int, int, str], tuple[int, int]] = {}
-        for hop in collision.get("hops") or []:
-            if not isinstance(hop, dict):
-                continue
-            direction = hop.get("dir")
-            hx, hy, land_x, land_y = hop.get("x"), hop.get("y"), hop.get("land_x"), hop.get("land_y")
-            if (
-                direction not in _DELTA
-                or not isinstance(hx, int)
-                or not isinstance(hy, int)
-                or not isinstance(land_x, int)
-                or not isinstance(land_y, int)
-            ):
-                continue
-            hops[(hx, hy, direction)] = (land_x, land_y)
-        walls: set[str] = set()
-        for y in range(height):
-            for x in range(width):
-                if (x, y) in impassable:
-                    continue
-                for direction, (dx, dy) in _DELTA.items():
-                    if (x, y, direction) in hops:
-                        continue
-                    nx, ny = x + dx, y + dy
-                    if not (0 <= nx < width and 0 <= ny < height) or (nx, ny) in impassable:
-                        walls.add(f"{x},{y},{direction}")
-        for edge in collision.get("pair_edges") or []:
-            if not isinstance(edge, dict):
-                continue
-            direction = edge.get("dir")
-            ex, ey = edge.get("x"), edge.get("y")
-            if (
-                direction not in _DELTA
-                or not isinstance(ex, int)
-                or not isinstance(ey, int)
-                or (ex, ey, direction) in hops
-            ):
-                continue
-            walls.add(f"{ex},{ey},{direction}")
-        return walls, hops, (width, height)
+        return collision_constraints(status)
 
     def _warp_tiles(self, status: dict[str, Any]) -> frozenset[tuple[int, int]]:
-        return frozenset(
-            (e["x"], e["y"]) for e in (status.get("exits") or [])
-            if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
-        )
+        return warp_tiles(status)
 
     def _pathing_walls(
         self, status: dict[str, Any], map_id: Any
     ) -> tuple[set[str], dict[tuple[int, int, str], tuple[int, int]], tuple[int, int] | None]:
-        """Learned walls plus live collision, matching goto's planner inputs."""
-        self._sync_object_blockers(status)
-        learned = self._walls.get(map_id, set()) if isinstance(map_id, int) else set()
-        terrain_walls, hops, bounds = self._collision_constraints(status)
-        object_walls = self._object_blocker_edges(status, map_id, hops)
-        return set(learned) | terrain_walls | object_walls, hops, bounds
+        return self._nav.pathing_walls(status, map_id)
 
     def _nav_result(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> dict[str, Any] | None:
-        """Multi-map labels when ROM geography is present. Cached per pose/walls."""
-        geography = status.get("geography")
-        map_id = status.get("map_id")
-        if (
-            not isinstance(geography, dict)
-            or not isinstance(map_id, int)
-            or not isinstance(x, int)
-            or not isinstance(y, int)
-        ):
-            return None
-        walls, hops, bounds = self._pathing_walls(status, map_id)
-        if bounds is None:
-            return None
-        terrain, _hops, _bounds = self._collision_constraints(status)
-        learned = self._walls.get(map_id, set())
-        static_walls = set(learned) | terrain
-        occupied = self._occupied_object_tiles(status) or set()
-        # Live sprites occupy tiles even before a failed step records a blocker.
-        for ox, oy in occupied:
-            for direction, (dx, dy) in _DELTA.items():
-                walls.add(f"{ox - dx},{oy - dy},{direction}")
-                walls.add(f"{ox},{oy},{direction}")
-        key = (
-            map_id,
-            x,
-            y,
-            frozenset(walls),
-            frozenset(hops.items()),
-            bounds,
-            frozenset(occupied),
-            frozenset(learned),
-            len(geography.get("maps") or {}),
-        )
-        if self._nav_cache_key == key and self._nav_cache is not None:
-            return self._nav_cache
-        crossings = None
-        collision = status.get("collision")
-        raw_crossings = collision.get("crossings") if isinstance(collision, dict) else None
-        if isinstance(raw_crossings, dict):
-            crossings = {
-                direction: [
-                    (int(tile[0]), int(tile[1]))
-                    for tile in (tiles or [])
-                    if isinstance(tile, (list, tuple)) and len(tile) >= 2
-                ]
-                for direction, tiles in raw_crossings.items()
-            }
-        blocked = {tile for tile in occupied if tile not in {(x, y)}}
-        result = query_reachability(
-            geography,
-            map_id=map_id,
-            x=x,
-            y=y,
-            live_walls=walls,
-            live_hops=hops,
-            live_bounds=bounds,
-            live_exits=list(status.get("exits") or []),
-            live_connections=dict(status.get("connections") or {}),
-            live_crossings=crossings,
-            static_walls=static_walls if static_walls != walls else None,
-            blocked_tiles=blocked if static_walls != walls else None,
-            learned_walls=learned,
-        )
-        self._nav_cache_key = key
-        self._nav_cache = result
-        return result
+        return self._nav.nav_result(status, x, y)
 
     def _reachability_event(
         self, status: dict[str, Any], x: Any, y: Any, nav: dict[str, Any]
     ) -> dict[str, Any]:
-        exits = []
-        for tile, decision in (nav.get("exits") or {}).items():
-            exits.append(
-                {
-                    "x": tile[0],
-                    "y": tile[1],
-                    "kind": decision.get("kind"),
-                    "chain": decision.get("chain") or "",
-                    "reason": decision.get("reason"),
-                }
-            )
-        connections = []
-        for direction, decision in (nav.get("connections") or {}).items():
-            connections.append(
-                {
-                    "dir": direction,
-                    "kind": decision.get("kind"),
-                    "chain": decision.get("chain") or "",
-                    "reason": decision.get("reason"),
-                }
-            )
-        return {
-            "map_id": status.get("map_id"),
-            "x": x,
-            "y": y,
-            "exits": exits,
-            "connections": connections,
-        }
+        return self._nav.reachability_event(status, x, y, nav)
 
     def _goto_via_door(
         self, status: dict[str, Any], x: Any, y: Any, tx: int, ty: int
     ) -> dict[str, Any] | None:
-        nav = self._nav_result(status, x, y)
-        if nav is None:
-            return None
-        return door_for_tile(nav, tx, ty)
+        return self._nav.goto_via_door(status, x, y, tx, ty)
 
     def _format_exits(
         self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
     ) -> list[str]:
-        """Keep listed exit order; append whether goto can reach each tile from here."""
-        reachable: set[tuple[int, int]] | None = None
-        unbounded_reach: dict[tuple[int, int], bool] | None = None
-        nav = self._nav_result(status, x, y)
-        if nav is None and isinstance(x, int) and isinstance(y, int):
-            walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
-            warps = self._warp_tiles(status)
-            points = [
-                (e["x"], e["y"])
-                for e in exits
-                if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
-            ]
-            if bounds is not None:
-                # Shared map bounds: one flood fill covers every exit.
-                reachable = reachable_tiles(
-                    (x, y), walls, avoid=warps, hops=hops, bounds=bounds,
-                    extra_points=points,
-                )
-            else:
-                # Without collision, goto pads a box around start and that one
-                # target. A union box over every exit would admit detours goto
-                # still rejects, so each displayed exit uses goto's own box.
-                unbounded_reach = {}
-                for exit_tile in exits[:10]:
-                    ex, ey = exit_tile.get("x"), exit_tile.get("y")
-                    if isinstance(ex, int) and isinstance(ey, int):
-                        unbounded_reach[(ex, ey)] = (ex, ey) in reachable_tiles(
-                            (x, y), walls, avoid=warps, hops=hops, bounds=None,
-                            extra_points=((ex, ey),),
-                        )
-        parts: list[str] = []
-        suppress_untaken = self._objective_targets_current_map(status)
-        map_id = status.get("map_id")
-        geography = status.get("geography")
-        entry = self._outside_entry(map_id)
-        for exit_tile in exits[:10]:
-            dest = exit_tile["to"]
-            ex, ey = exit_tile.get("x"), exit_tile.get("y")
-            described = None
-            learned = (
-                self._warps.get(f"{map_id},{ex},{ey}")
-                if isinstance(map_id, int) and isinstance(ex, int) and isinstance(ey, int)
-                else None
-            )
-            # Used warps keep the recorded landing. Unused LAST_MAP exits take
-            # the ROM destination so a back door is not just "outside".
-            if (
-                dest == "outside"
-                and not learned
-                and isinstance(geography, dict)
-                and isinstance(map_id, int)
-                and isinstance(ex, int)
-                and isinstance(ey, int)
-            ):
-                described = describe_outside_warp(
-                    geography, map_id=map_id, x=ex, y=ey, entry=entry
-                )
-                dest = format_outside_warp(described)
-            item = f"({exit_tile['x']},{exit_tile['y']}) -> {dest}"
-            if isinstance(ex, int) and isinstance(ey, int):
-                if nav is not None and (ex, ey) in (nav.get("exits") or {}):
-                    item += format_label(nav["exits"][(ex, ey)])
-                elif reachable is not None:
-                    item += " reachable" if (ex, ey) in reachable else " not reachable from here"
-                elif unbounded_reach is not None:
-                    item += (
-                        " reachable" if unbounded_reach.get((ex, ey)) else " not reachable from here"
-                    )
-                item += self._failed_goto_tag(status, x, y, ex, ey)
-                item += self._warp_memory_tag(
-                    map_id, ex, ey, suppress_untaken=suppress_untaken
-                )
-                from_there = (described or {}).get("from_there") if described else ""
-                if from_there:
-                    item += f"; from there: {from_there}"
-            parts.append(item)
-        return parts
+        return self._nav.format_exits(status, x, y, exits)
 
     def _outside_entry(self, map_id: Any) -> tuple[int, int, int] | None:
-        if not isinstance(map_id, int):
-            return None
-        for item in reversed(self._map_transitions):
-            if item.get("to_map") != map_id:
-                continue
-            from_map, from_x, from_y = item.get("from_map"), item.get("from_x"), item.get("from_y")
-            if isinstance(from_map, int) and isinstance(from_x, int) and isinstance(from_y, int):
-                return from_map, from_x, from_y
-            return None
-        return None
+        return self._nav.outside_entry(map_id)
 
     def _connection_edge_tiles(
         self,
@@ -4024,120 +3063,21 @@ class GymAgent(PokemonAgent):
         bounds: tuple[int, int],
         learned: set[str] | None = None,
     ) -> list[tuple[int, int]]:
-        """Walkable edge tiles whose outward step can enter the neighboring map."""
-        width, height = bounds
-        collision = status.get("collision")
-        impassable: set[tuple[int, int]] = set()
-        crossings: dict[str, Any] | None = None
-        if isinstance(collision, dict):
-            impassable = {
-                (int(tile[0]), int(tile[1]))
-                for tile in (collision.get("impassable") or [])
-                if isinstance(tile, (list, tuple)) and len(tile) >= 2
-            }
-            raw_crossings = collision.get("crossings")
-            if isinstance(raw_crossings, dict):
-                crossings = raw_crossings
-        if direction == "north":
-            coords = [(x, 0) for x in range(width)]
-        elif direction == "south":
-            coords = [(x, height - 1) for x in range(width)]
-        elif direction == "west":
-            coords = [(0, y) for y in range(height)]
-        elif direction == "east":
-            coords = [(width - 1, y) for y in range(height)]
-        else:
-            return []
-        tiles = [tile for tile in coords if tile not in impassable]
-        if crossings is not None and direction in crossings:
-            allowed = {
-                (int(tile[0]), int(tile[1]))
-                for tile in (crossings.get(direction) or [])
-                if isinstance(tile, (list, tuple)) and len(tile) >= 2
-            }
-            tiles = [tile for tile in tiles if tile in allowed]
-        outward = _CONNECTION_OUT.get(direction)
-        if learned and outward:
-            tiles = [
-                tile for tile in tiles if f"{tile[0]},{tile[1]},{outward}" not in learned
-            ]
-        return tiles
+        return connection_edge_tiles(status, direction, bounds, learned)
 
     def _format_connections(
         self, status: dict[str, Any], x: Any, y: Any, conns: dict[str, str]
     ) -> list[str]:
-        """Keep listed connection order; tag whether any walkable edge tile is reachable."""
-        reachable: set[tuple[int, int]] | None = None
-        edge_tiles: dict[str, list[tuple[int, int]]] = {}
-        nav = self._nav_result(status, x, y)
-        if nav is None and isinstance(x, int) and isinstance(y, int):
-            walls, hops, bounds = self._pathing_walls(status, status.get("map_id"))
-            if bounds is not None:
-                warps = self._warp_tiles(status)
-                map_id = status.get("map_id")
-                learned = self._walls.get(map_id, set()) if isinstance(map_id, int) else set()
-                for direction in conns:
-                    edge_tiles[direction] = self._connection_edge_tiles(
-                        status, direction, bounds, learned
-                    )
-                points = [tile for tiles in edge_tiles.values() for tile in tiles]
-                reachable = reachable_tiles(
-                    (x, y), walls, avoid=warps, hops=hops, bounds=bounds,
-                    extra_points=points,
-                )
-        parts: list[str] = []
-        for direction, name in conns.items():
-            item = f"{direction} -> {name}"
-            if nav is not None and direction in (nav.get("connections") or {}):
-                item += format_label(nav["connections"][direction], connection=True)
-            elif reachable is not None:
-                tiles = edge_tiles.get(direction) or []
-                item += (
-                    " (reachable)"
-                    if any(tile in reachable for tile in tiles)
-                    else " (not reachable from here)"
-                )
-            parts.append(item)
-        return parts
+        return self._nav.format_connections(status, x, y, conns)
 
     def _is_exit_near(self, status: dict[str, Any], tx: int, ty: int) -> bool:
-        for e in status.get("exits") or []:
-            ex, ey = e.get("x"), e.get("y")
-            if isinstance(ex, int) and isinstance(ey, int) and abs(ex - tx) + abs(ey - ty) <= 1:
-                return True
-        return False
+        return is_exit_near(status, tx, ty)
 
     def _text_box_holds_control(self, pokemon: dict[str, Any] | None = None) -> bool:
-        """True when Gen 1 wFontLoaded / hWY show a text box or menu.
-
-        Same labels press() already uses before learning a wall. Missing labels
-        are not treated as a text box, so Fire Red move/goto can still record.
-        """
-        pokemon = self._pokemon_labels(pokemon)
-        font_loaded = pokemon.get("font_loaded")
-        window_y = pokemon.get("window_y")
-        if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
-            return True
-        return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
+        return self._nav.text_box_holds_control(pokemon)
 
     def _script_holds_movement(self, pokemon: dict[str, Any] | None = None) -> bool:
-        """True when a script, trainer sight, or joypad lock owns movement.
-
-        pret CheckFightingMapTrainers writes PAD_CTRL_PAD to wJoyIgnore, then
-        DisplayEnemyTrainerTextAndStartBattle clears it before DisplayTextID
-        and before wIsInBattle. wStatusFlags7 BIT_TRAINER_BATTLE stays set for
-        that whole engage. wStatusFlags5 script bits match the in-game save gate.
-        """
-        pokemon = self._pokemon_labels(pokemon)
-        if self._input_locked(pokemon):
-            return True
-        flags5 = pokemon.get("status_flags5")
-        if isinstance(flags5, int) and flags5 & (
-            BIT_SCRIPTED_NPC_MOVEMENT | BIT_DISABLE_JOYPAD | BIT_SCRIPTED_MOVEMENT_STATE
-        ):
-            return True
-        flags7 = pokemon.get("status_flags7")
-        return bool(isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE)
+        return self._nav.script_holds_movement(pokemon)
 
     def _record_wall(
         self,
@@ -4147,37 +3087,10 @@ class GymAgent(PokemonAgent):
         direction: str,
         before_status: dict[str, Any] | None = None,
     ) -> None:
-        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
-            return
-        # Battle menus also ignore overworld movement. This can happen when a wild
-        # encounter interrupts goto mid-path; recording those failed directions
-        # poisons A* with fake walls around grass tiles.
-        if self._status().get("battle"):
-            return
-        # A failed move while a text box, trainer-sight script, or input lock
-        # holds control says nothing about walls.
-        if self._script_holds_movement() or self._text_box_holds_control():
-            return
-        after = self._status()
-        dest = self._move_destination(after, x, y, direction)
-        occupant = self._object_on_tile(after, dest)
-        if occupant is not None and dest is not None:
-            self._record_object_blocker(map_id, dest[0], dest[1], occupant)
-            return
-        # The sprite may have blocked the input, then left during the settle wait.
-        if before_status is not None and dest is not None:
-            if self._object_on_tile(before_status, dest) is not None:
-                return
-        self._world_memory.add_wall(map_id, x, y, direction)
+        self._nav.record_wall(map_id, x, y, direction, before_status=before_status)
 
     def _forget_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> None:
-        """Drop a learned edge after a later step from that tile succeeds."""
-        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
-            return
-        self._world_memory.discard_wall(map_id, x, y, direction)
-        dest = self._move_destination(self._status(), x, y, direction)
-        if dest is not None:
-            self._forget_object_blocker(map_id, dest[0], dest[1])
+        self._nav.forget_wall(map_id, x, y, direction)
 
     def _learned_block_count(self, map_id: Any) -> int:
         return self._world_memory.learned_block_count(map_id)
@@ -4198,43 +3111,20 @@ class GymAgent(PokemonAgent):
     def _move_destination(
         self, status: dict[str, Any], x: int, y: int, direction: str
     ) -> tuple[int, int] | None:
-        """Tile a directional step would enter, including a ledge-hop landing."""
-        _walls, hops, _bounds = self._collision_constraints(status)
-        return self._destination_from_hops(hops, x, y, direction)
+        return self._nav.move_destination(status, x, y, direction)
 
     def _live_objects(self, status: dict[str, Any]) -> list[dict[str, Any]] | None:
-        raw = status.get("objects")
-        if not isinstance(raw, list):
-            return None
-        objects: list[dict[str, Any]] = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            ox, oy = item.get("x"), item.get("y")
-            if isinstance(ox, int) and isinstance(oy, int):
-                objects.append(item)
-        return objects
+        return live_objects(status)
 
     def _occupied_object_tiles(
         self, status: dict[str, Any]
     ) -> set[tuple[int, int]] | None:
-        objects = self._live_objects(status)
-        if objects is None:
-            return None
-        return {(int(obj["x"]), int(obj["y"])) for obj in objects}
+        return occupied_object_tiles(status)
 
     def _object_on_tile(
         self, status: dict[str, Any], tile: tuple[int, int] | None
     ) -> dict[str, Any] | None:
-        if tile is None:
-            return None
-        objects = self._live_objects(status)
-        if not objects:
-            return None
-        for obj in objects:
-            if (int(obj["x"]), int(obj["y"])) == tile:
-                return obj
-        return None
+        return object_on_tile(status, tile)
 
     def _record_object_blocker(
         self, map_id: int, x: int, y: int, occupant: dict[str, Any]
@@ -4245,23 +3135,12 @@ class GymAgent(PokemonAgent):
         self._world_memory.forget_object_blocker(map_id, x, y)
 
     def _sync_object_blockers(self, status: dict[str, Any]) -> None:
-        """Revalidate object blockers against live sprites and migrate stale walls."""
-        objects = self._live_objects(status)
-        if objects is None:
-            return
-        map_id = status.get("map_id")
-        if not isinstance(map_id, int):
-            return
-        self._migrate_object_walls(status, map_id, objects)
-        self._revalidate_object_blockers(map_id, objects)
+        self._nav.sync_object_blockers(status)
 
     def _migrate_object_walls(
         self, status: dict[str, Any], map_id: int, objects: list[dict[str, Any]]
     ) -> None:
-        if not self._walls.get(map_id):
-            return
-        _terrain, hops, _bounds = self._collision_constraints(status)
-        self._world_memory.migrate_object_walls(map_id, objects, hops)
+        self._nav.migrate_object_walls(status, map_id, objects)
 
     def _revalidate_object_blockers(
         self, map_id: int, objects: list[dict[str, Any]]
@@ -4274,26 +3153,12 @@ class GymAgent(PokemonAgent):
         map_id: Any,
         hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
     ) -> set[str]:
-        return self._world_memory.object_blocker_edges(
-            map_id, self._live_objects(status), hops
-        )
+        return self._nav.object_blocker_edges(status, map_id, hops)
 
     def _blocked_by_object(
         self, status: dict[str, Any], ax: Any, ay: Any, tx: int, ty: int
     ) -> dict[str, int] | None:
-        objects = self._live_objects(status)
-        if not objects or not isinstance(ax, int) or not isinstance(ay, int):
-            return None
-        candidates: list[tuple[int, int, int]] = []
-        for obj in objects:
-            ox, oy = int(obj["x"]), int(obj["y"])
-            dist = abs(ox - ax) + abs(oy - ay)
-            if (ox, oy) in {(ax, ay), (tx, ty)} or dist <= 1:
-                candidates.append((dist, oy, ox))
-        if not candidates:
-            return None
-        _, oy, ox = min(candidates)
-        return {"x": ox, "y": oy}
+        return blocked_by_object(status, ax, ay, tx, ty)
 
     @staticmethod
     def _encode_object_blockers(
@@ -4310,20 +3175,10 @@ class GymAgent(PokemonAgent):
         purge_boxed_tiles(walls, x, y)
 
     def _facing_direction(self) -> str | None:
-        facing = (self.state().get("pokemon") or {}).get("facing")
-        return {0x00: "DOWN", 0x04: "UP", 0x08: "LEFT", 0x0C: "RIGHT"}.get(facing) if isinstance(facing, int) else None
+        return self._nav.facing_direction()
 
     def _overworld_movement_attempt(self) -> bool:
-        """True only when a directional press is an overworld step, not a menu move."""
-        state = self.state()
-        pokemon = state.get("pokemon") or {}
-        if (state.get("status") or {}).get("battle") or self._script_holds_movement(pokemon):
-            return False
-        font_loaded = pokemon.get("font_loaded")
-        window_y = pokemon.get("window_y")
-        if not isinstance(font_loaded, int) or not isinstance(window_y, int):
-            return False
-        return not self._text_box_holds_control(pokemon)
+        return self._nav.overworld_movement_attempt()
 
     def _tool_press(self, buttons: list[str]) -> dict[str, Any]:
         start_map = self._status().get("map_id")

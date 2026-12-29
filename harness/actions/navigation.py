@@ -1,0 +1,1342 @@
+"""Overworld movement, A* goto execution, warp-settle polling, and reachability formatting."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+from env.nav_graph import (
+    describe_outside_warp,
+    door_for_tile,
+    format_label,
+    format_outside_warp,
+    query_reachability,
+)
+from env.sprites_gen1 import adjacent_direction
+from harness.actions.pathfinding import (
+    CollisionConstraints,
+    OPPOSITE_DIRECTION,
+    astar,
+    blocked_by_object,
+    choose_goto_approach_tile,
+    collision_constraints,
+    connection_edge_tiles,
+    facing_direction_from_pokemon,
+    is_exit_near,
+    live_objects,
+    move_destination,
+    nearby_walls,
+    object_on_tile,
+    occupied_object_tiles,
+    outside_entry,
+    reachability_event,
+    reachable_tiles,
+    snapshot_status,
+    solid_goto_tile,
+    source_warp_tile,
+    sprite_occupied_edges,
+    unexplored_edges,
+    warp_tiles,
+)
+from harness.memory.world import WorldMemory
+from harness.runtime.autoplay import (
+    BIT_DISABLE_JOYPAD,
+    BIT_EXITING_DOOR,
+    BIT_FONT_LOADED,
+    BIT_FORCED_WARP,
+    BIT_ON_DUNGEON_WARP,
+    BIT_SCRIPTED_MOVEMENT_STATE,
+    BIT_SCRIPTED_NPC_MOVEMENT,
+    BIT_STANDING_ON_DOOR,
+    BIT_WARP_FROM_CUR_SCRIPT,
+    WARP_STATUS_FLAGS6,
+    WINDOW_HIDDEN_Y,
+    is_input_locked,
+)
+
+MOVE_SETTLE_FRAMES = 24
+TURN_FRAMES = 8
+WARP_SETTLE_POLL_FRAMES = 8
+MAX_WARP_SETTLE_POLLS = 24
+WARP_SETTLE_STABLE_READS = 2
+WARP_SETTLE_STABLE_READS_NO_FLAGS = 10
+BIT_TRAINER_BATTLE = 1 << 3
+
+
+def text_box_holds_control(pokemon: Mapping[str, Any]) -> bool:
+    """True when Gen 1 wFontLoaded / hWY show a text box or menu."""
+    font_loaded = pokemon.get("font_loaded")
+    window_y = pokemon.get("window_y")
+    if isinstance(font_loaded, int) and font_loaded & BIT_FONT_LOADED:
+        return True
+    return isinstance(window_y, int) and window_y != WINDOW_HIDDEN_Y
+
+
+def script_holds_movement(
+    pokemon: Mapping[str, Any],
+    *,
+    input_locked_fn: Callable[[Mapping[str, Any]], bool] = is_input_locked,
+) -> bool:
+    """True when a script, trainer sight, or joypad lock owns movement."""
+    if input_locked_fn(pokemon):
+        return True
+    flags5 = pokemon.get("status_flags5")
+    if isinstance(flags5, int) and flags5 & (
+        BIT_SCRIPTED_NPC_MOVEMENT
+        | BIT_DISABLE_JOYPAD
+        | BIT_SCRIPTED_MOVEMENT_STATE
+    ):
+        return True
+    flags7 = pokemon.get("status_flags7")
+    return bool(isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE)
+
+
+def has_warp_control_labels(pokemon: Mapping[str, Any]) -> bool:
+    return isinstance(pokemon.get("status_flags3"), int) or isinstance(
+        pokemon.get("movement_flags"), int
+    )
+
+
+def warp_in_progress(pokemon: Mapping[str, Any]) -> bool:
+    """True while fade, door walk-out, or warp flags still own the player."""
+    walk_counter = pokemon.get("walk_counter")
+    if isinstance(walk_counter, int) and walk_counter:
+        return True
+    if pokemon.get("joy_ignore"):
+        return True
+    flags3 = pokemon.get("status_flags3")
+    if isinstance(flags3, int) and flags3 & (
+        BIT_WARP_FROM_CUR_SCRIPT | BIT_ON_DUNGEON_WARP
+    ):
+        return True
+    flags6 = pokemon.get("status_flags6")
+    if isinstance(flags6, int) and flags6 & WARP_STATUS_FLAGS6:
+        return True
+    flags7 = pokemon.get("status_flags7")
+    if isinstance(flags7, int) and flags7 & BIT_FORCED_WARP:
+        return True
+    movement = pokemon.get("movement_flags")
+    return bool(
+        isinstance(movement, int)
+        and movement & (BIT_STANDING_ON_DOOR | BIT_EXITING_DOOR)
+    )
+
+
+def _noop() -> None:
+    return None
+
+
+def _noop_emit(_event_type: str, _payload: dict[str, Any]) -> None:
+    return None
+
+
+def _noop_warp(
+    _src_map: int,
+    _src_x: int,
+    _src_y: int,
+    _dst_map: int,
+    _dst_x: int,
+    _dst_y: int,
+) -> None:
+    return None
+
+
+def _noop_tile(_status: dict[str, Any], _x: int, _y: int) -> None:
+    return None
+
+
+def _default_clock() -> int:
+    return 0
+
+
+def _default_transitions() -> list[dict[str, Any]]:
+    return []
+
+
+def _default_false_status(_status: dict[str, Any]) -> bool:
+    return False
+
+
+def _default_suppress_nudge(
+    _after: dict[str, Any], _map_id: Any, _tx: int, _ty: int
+) -> bool:
+    return False
+
+
+def _default_position(
+    state_fn: Callable[[], dict[str, Any]],
+) -> Callable[[dict[str, Any]], tuple[int | None, int | None]]:
+    def _pos(_status: dict[str, Any]) -> tuple[int | None, int | None]:
+        pokemon = state_fn().get("pokemon") or {}
+        return pokemon.get("x"), pokemon.get("y")
+
+    return _pos
+
+
+@dataclass(frozen=True)
+class NavigationEnv:
+    state: Callable[[], dict[str, Any]]
+    status: Callable[[], dict[str, Any]]
+    press: Callable[[str], Any]
+    sequence: Callable[[list[dict[str, Any]]], Any]
+    should_stop: Callable[[], bool]
+    position: Callable[[dict[str, Any]], tuple[int | None, int | None]] | None = None
+    turn_toward: Callable[[str], Any] | None = None
+    emit_safe: Callable[[str, dict[str, Any]], None] = _noop_emit
+    input_locked: Callable[[dict[str, Any] | None], bool] | None = None
+    failed_goto_clock: Callable[[], int] = _default_clock
+    on_discovery: Callable[[], None] = _noop
+    on_warp_recorded: Callable[[int, int, int, int, int, int], None] = _noop_warp
+    on_tile_visited: Callable[[dict[str, Any], int, int], None] = _noop_tile
+    map_transitions: Callable[[], list[dict[str, Any]]] = _default_transitions
+    objective_targets_current_map: Callable[[dict[str, Any]], bool] = _default_false_status
+    suppress_interact_nudge: Callable[[dict[str, Any], Any, int, int], bool] = (
+        _default_suppress_nudge
+    )
+    collision_constraints: Callable[[dict[str, Any]], CollisionConstraints] = (
+        collision_constraints
+    )
+    migrate_object_walls: (
+        Callable[[dict[str, Any], int, list[dict[str, Any]]], None] | None
+    ) = None
+    single_step: Callable[[str, Any], bool] | None = None
+    snapshot_status: Callable[[], dict[str, Any]] | None = None
+    source_warp_tile: (
+        Callable[[dict[str, Any], Any, Any, str | None], tuple[int, int] | None] | None
+    ) = None
+    wait_warp_settle: Callable[[int], tuple[int, int, int, str] | None] | None = None
+    record_taken_warp: (
+        Callable[[dict[str, Any], tuple[Any, Any], str | None], None] | None
+    ) = None
+    record_tile_visit: Callable[[dict[str, Any] | None], None] | None = None
+    facing_direction: Callable[[], str | None] | None = None
+    text_box_holds_control: Callable[[dict[str, Any] | None], bool] | None = None
+
+
+class NavigationController:
+    """Owns overworld movement, A* goto execution, warp-settle polling, and reachability views."""
+
+    def __init__(self, world: WorldMemory, env: NavigationEnv) -> None:
+        self._world = world
+        self._env = env
+        self._position_fn = (
+            env.position if env.position is not None else _default_position(env.state)
+        )
+        self.nav_cache_key: tuple[Any, ...] | None = None
+        self.nav_cache: dict[str, Any] | None = None
+
+    def _pokemon_labels(
+        self, snapshot: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return snapshot if snapshot is not None else (self._env.state().get("pokemon") or {})
+
+    def _position(self, status: dict[str, Any]) -> tuple[int | None, int | None]:
+        return self._position_fn(status)
+
+    def _call_collision_constraints(
+        self, status: Mapping[str, Any]
+    ) -> CollisionConstraints:
+        return self._env.collision_constraints(dict(status))
+
+    def _call_single_step(self, direction: str, before_map: Any) -> bool:
+        if self._env.single_step is not None:
+            return self._env.single_step(direction, before_map)
+        return self.single_step(direction, before_map)
+
+    def _call_snapshot_status(self) -> dict[str, Any]:
+        if self._env.snapshot_status is not None:
+            return self._env.snapshot_status()
+        return self.snapshot_status()
+
+    def _call_source_warp_tile(
+        self, status: dict[str, Any], x: Any, y: Any, direction: str | None
+    ) -> tuple[int, int] | None:
+        if self._env.source_warp_tile is not None:
+            return self._env.source_warp_tile(status, x, y, direction)
+        return source_warp_tile(status, x, y, direction)
+
+    def _call_wait_warp_settle(
+        self, src_map: int
+    ) -> tuple[int, int, int, str] | None:
+        if self._env.wait_warp_settle is not None:
+            return self._env.wait_warp_settle(src_map)
+        return self.wait_warp_settle(src_map)
+
+    def _call_record_taken_warp(
+        self,
+        src_status: dict[str, Any],
+        src_xy: tuple[Any, Any],
+        direction: str | None,
+    ) -> None:
+        if self._env.record_taken_warp is not None:
+            self._env.record_taken_warp(src_status, src_xy, direction)
+            return
+        self.record_taken_warp(src_status, src_xy, direction)
+
+    def _call_record_tile_visit(self, status: dict[str, Any] | None = None) -> None:
+        if self._env.record_tile_visit is not None:
+            self._env.record_tile_visit(status)
+            return
+        self.record_tile_visit(status)
+
+    def _call_facing_direction(self) -> str | None:
+        if self._env.facing_direction is not None:
+            return self._env.facing_direction()
+        return self.facing_direction()
+
+    def _call_text_box_holds_control(
+        self, pokemon: dict[str, Any] | None = None
+    ) -> bool:
+        if self._env.text_box_holds_control is not None:
+            return self._env.text_box_holds_control(pokemon)
+        return self.text_box_holds_control(pokemon)
+
+    def _call_input_locked(self, pokemon: Mapping[str, Any]) -> bool:
+        if self._env.input_locked is not None:
+            return self._env.input_locked(dict(pokemon))
+        return is_input_locked(pokemon)
+
+    def _call_migrate_object_walls(
+        self, status: dict[str, Any], map_id: int, objects: list[dict[str, Any]]
+    ) -> None:
+        if self._env.migrate_object_walls is not None:
+            self._env.migrate_object_walls(status, map_id, objects)
+            return
+        self.migrate_object_walls(status, map_id, objects)
+
+    def text_box_holds_control(
+        self, pokemon: dict[str, Any] | None = None
+    ) -> bool:
+        return text_box_holds_control(self._pokemon_labels(pokemon))
+
+    def script_holds_movement(
+        self, pokemon: dict[str, Any] | None = None
+    ) -> bool:
+        return script_holds_movement(
+            self._pokemon_labels(pokemon),
+            input_locked_fn=self._call_input_locked,
+        )
+
+    def facing_direction(self) -> str | None:
+        return facing_direction_from_pokemon(self._pokemon_labels(None))
+
+    def overworld_movement_attempt(self) -> bool:
+        """True only when a directional press is an overworld step, not a menu move."""
+        state = self._env.state()
+        pokemon = state.get("pokemon") or {}
+        if (state.get("status") or {}).get("battle") or self.script_holds_movement(pokemon):
+            return False
+        font_loaded = pokemon.get("font_loaded")
+        window_y = pokemon.get("window_y")
+        if not isinstance(font_loaded, int) or not isinstance(window_y, int):
+            return False
+        return not self._call_text_box_holds_control(pokemon)
+
+    def has_warp_control_labels(self) -> bool:
+        return has_warp_control_labels(self._pokemon_labels(None))
+
+    def warp_in_progress(self, pokemon: dict[str, Any] | None = None) -> bool:
+        return warp_in_progress(self._pokemon_labels(pokemon))
+
+    def snapshot_status(self) -> dict[str, Any]:
+        return snapshot_status(self._env.status())
+
+    def move_destination(
+        self, status: dict[str, Any], x: int, y: int, direction: str
+    ) -> tuple[int, int] | None:
+        return move_destination(
+            status,
+            x,
+            y,
+            direction,
+            collision_fn=self._call_collision_constraints,
+        )
+
+    def sync_object_blockers(self, status: dict[str, Any]) -> None:
+        """Revalidate object blockers against live sprites and migrate stale walls."""
+        objects = live_objects(status)
+        if objects is None:
+            return
+        map_id = status.get("map_id")
+        if not isinstance(map_id, int):
+            return
+        self._call_migrate_object_walls(status, map_id, objects)
+        self._world.revalidate_object_blockers(map_id, objects)
+
+    def migrate_object_walls(
+        self, status: dict[str, Any], map_id: int, objects: list[dict[str, Any]]
+    ) -> None:
+        if not self._world.walls.get(map_id):
+            return
+        _terrain, hops, _bounds = self._call_collision_constraints(status)
+        self._world.migrate_object_walls(map_id, objects, hops)
+
+    def object_blocker_edges(
+        self,
+        status: dict[str, Any],
+        map_id: Any,
+        hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    ) -> set[str]:
+        return self._world.object_blocker_edges(map_id, live_objects(status), hops)
+
+    def pathing_walls(
+        self, status: dict[str, Any], map_id: Any
+    ) -> CollisionConstraints:
+        """Learned walls plus live collision, matching goto's planner inputs."""
+        self.sync_object_blockers(status)
+        learned = (
+            self._world.walls.get(map_id, set()) if isinstance(map_id, int) else set()
+        )
+        terrain_walls, hops, bounds = self._call_collision_constraints(status)
+        object_walls = self.object_blocker_edges(status, map_id, hops)
+        return set(learned) | terrain_walls | object_walls, hops, bounds
+
+    def nearby_walls(
+        self, status: dict[str, Any], map_id: Any, x: Any, y: Any
+    ) -> list[str]:
+        if not isinstance(map_id, int):
+            return []
+        return nearby_walls(
+            self._world.walls.get(map_id, set()),
+            status,
+            x,
+            y,
+            move_dest_fn=lambda st, ex, ey, d: self.move_destination(dict(st), ex, ey, d),
+        )
+
+    def record_wall(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        direction: str,
+        before_status: dict[str, Any] | None = None,
+    ) -> None:
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return
+        if self._env.status().get("battle"):
+            return
+        if self.script_holds_movement() or self._call_text_box_holds_control():
+            return
+        after = self._env.status()
+        dest = self.move_destination(after, x, y, direction)
+        occupant = object_on_tile(after, dest)
+        if occupant is not None and dest is not None:
+            self._world.record_object_blocker(map_id, dest[0], dest[1], occupant)
+            return
+        if before_status is not None and dest is not None:
+            if object_on_tile(before_status, dest) is not None:
+                return
+        self._world.add_wall(map_id, x, y, direction)
+
+    def forget_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> None:
+        """Drop a learned edge after a later step from that tile succeeds."""
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return
+        self._world.discard_wall(map_id, x, y, direction)
+        dest = self.move_destination(self._env.status(), x, y, direction)
+        if dest is not None:
+            self._world.forget_object_blocker(map_id, dest[0], dest[1])
+
+    def reachable_from(
+        self, status: dict[str, Any], x: int, y: int
+    ) -> set[tuple[int, int]]:
+        walls, hops, bounds = self.pathing_walls(status, status.get("map_id"))
+        return reachable_tiles(
+            (x, y),
+            walls,
+            avoid=warp_tiles(status),
+            hops=hops,
+            bounds=bounds,
+        )
+
+    def same_pocket(
+        self,
+        status: dict[str, Any],
+        x: int,
+        y: int,
+        seed_x: int,
+        seed_y: int,
+    ) -> bool:
+        """True when both tiles can walk to each other on goto's directed grid."""
+        if (x, y) == (seed_x, seed_y):
+            return True
+        if (seed_x, seed_y) not in self.reachable_from(status, x, y):
+            return False
+        return (x, y) in self.reachable_from(status, seed_x, seed_y)
+
+    def goto_approach_tile(
+        self,
+        status: dict[str, Any],
+        map_id: Any,
+        start_x: Any,
+        start_y: Any,
+        tx: int,
+        ty: int,
+        avoid_warps: frozenset[tuple[int, int]],
+    ) -> tuple[int, int] | None:
+        walls, hops, bounds = self.pathing_walls(status, map_id)
+        return choose_goto_approach_tile(
+            status,
+            start_x,
+            start_y,
+            tx,
+            ty,
+            walls,
+            hops,
+            bounds,
+            avoid_warps,
+        )
+
+    def goto_planner_succeeds(
+        self,
+        status: dict[str, Any],
+        x: int,
+        y: int,
+        tx: int,
+        ty: int,
+    ) -> bool:
+        """True when goto can stand on the target or face it from a neighbour."""
+        avoid_warps = warp_tiles(status)
+        map_id = status.get("map_id")
+        path_tx, path_ty = tx, ty
+        if solid_goto_tile(status, tx, ty):
+            approach = self.goto_approach_tile(
+                status, map_id, x, y, tx, ty, avoid_warps
+            )
+            if approach is None:
+                return False
+            path_tx, path_ty = approach
+        walls, hops, bounds = self.pathing_walls(status, map_id)
+        return (path_tx, path_ty) in reachable_tiles(
+            (x, y),
+            walls,
+            avoid=avoid_warps,
+            hops=hops,
+            bounds=bounds,
+            extra_points=((path_tx, path_ty),),
+        )
+
+    def record_failed_goto(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        status: dict[str, Any],
+    ) -> None:
+        self._world.record_failed_goto(
+            map_id,
+            x,
+            y,
+            tx,
+            ty,
+            turn=self._env.failed_goto_clock(),
+            same_pocket=lambda ax, ay, sx, sy: self.same_pocket(status, ax, ay, sx, sy),
+        )
+
+    def forget_failed_goto(
+        self,
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        status: dict[str, Any],
+    ) -> None:
+        self._world.forget_failed_goto(
+            map_id,
+            x,
+            y,
+            tx,
+            ty,
+            same_pocket=lambda ax, ay, sx, sy: self.same_pocket(status, ax, ay, sx, sy),
+        )
+
+    def area_failed_gotos(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> list[dict[str, int]]:
+        return self._world.area_failed_gotos(
+            status.get("map_id"),
+            x,
+            y,
+            same_pocket=lambda ax, ay, sx, sy: self.same_pocket(status, ax, ay, sx, sy),
+            planner_succeeds=lambda ax, ay, tx, ty: self.goto_planner_succeeds(
+                status, ax, ay, tx, ty
+            ),
+        )
+
+    def failed_goto_tag(
+        self, status: dict[str, Any], x: Any, y: Any, tx: int, ty: int
+    ) -> str:
+        return self._world.failed_goto_tag(
+            status.get("map_id"),
+            x,
+            y,
+            tx,
+            ty,
+            same_pocket=lambda ax, ay, sx, sy: self.same_pocket(status, ax, ay, sx, sy),
+            planner_succeeds=lambda ax, ay, gx, gy: self.goto_planner_succeeds(
+                status, ax, ay, gx, gy
+            ),
+        )
+
+    def format_failed_gotos(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> str:
+        return self._world.format_failed_gotos(
+            status,
+            x,
+            y,
+            clock=self._env.failed_goto_clock(),
+            same_pocket=lambda ax, ay, sx, sy: self.same_pocket(status, ax, ay, sx, sy),
+            planner_succeeds=lambda ax, ay, tx, ty: self.goto_planner_succeeds(
+                status, ax, ay, tx, ty
+            ),
+        )
+
+    def goto_interrupt_label(self, after: dict[str, Any]) -> str | None:
+        """Cause of a stopped goto, taken from observed battle/dialogue/script state."""
+        battle = after.get("battle")
+        if battle:
+            kind = battle.get("kind") if isinstance(battle, dict) else None
+            if kind == "wild":
+                return "interrupted by wild battle"
+            if kind == "trainer":
+                return "interrupted by trainer battle"
+            return "interrupted by battle"
+        pokemon = self._pokemon_labels(None)
+        flags7 = pokemon.get("status_flags7")
+        if isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE:
+            return "interrupted by trainer battle"
+        if self._call_text_box_holds_control():
+            return "interrupted by dialogue"
+        if self.script_holds_movement():
+            return "interrupted by script"
+        return None
+
+    def record_tile_visit(self, status: dict[str, Any] | None = None) -> None:
+        """Remember the tile the player is standing on, if the position is settled."""
+        if status is None:
+            status = self._env.status()
+        if status.get("game_started") is False:
+            return
+        if self.warp_in_progress():
+            return
+        map_id = status.get("map_id")
+        x, y = self._position(status)
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return
+        if x < 0 or y < 0:
+            return
+        self._world.sync_pending_goto(map_id, x, y)
+        self._env.on_tile_visited(status, x, y)
+        self._world.remember_tile(map_id, x, y, on_discovery=self._env.on_discovery)
+
+    def wait_warp_settle(
+        self, src_map: int
+    ) -> tuple[int, int, int, str] | None:
+        """Wait until the destination map and landing tile stop changing."""
+        last: tuple[Any, Any, Any] | None = None
+        stable = 0
+        needed = (
+            WARP_SETTLE_STABLE_READS
+            if self.has_warp_control_labels()
+            else WARP_SETTLE_STABLE_READS_NO_FLAGS
+        )
+        for _ in range(MAX_WARP_SETTLE_POLLS):
+            if self._env.should_stop():
+                return None
+            self._env.sequence([{"type": "wait", "frames": WARP_SETTLE_POLL_FRAMES}])
+            state = self._env.state()
+            status = state.get("status") or {}
+            pokemon = state.get("pokemon") or {}
+            map_id, x, y = status.get("map_id"), pokemon.get("x"), pokemon.get("y")
+            snap = (map_id, x, y)
+            if (
+                isinstance(map_id, int)
+                and map_id != src_map
+                and isinstance(x, int)
+                and isinstance(y, int)
+                and not status.get("battle")
+                and not self.warp_in_progress()
+            ):
+                if snap == last:
+                    stable += 1
+                    if stable >= needed:
+                        name = status.get("map_name") or f"map {map_id}"
+                        return map_id, x, y, str(name)
+                else:
+                    last = snap
+                    stable = 1
+            else:
+                last = None
+                stable = 0
+        return None
+
+    def should_wait_for_pending_warp(
+        self,
+        src_status: dict[str, Any],
+        src_xy: tuple[Any, Any],
+        direction: str | None,
+    ) -> bool:
+        """True when a warp animation may still be running on the source map."""
+        if self.warp_in_progress():
+            return True
+        if self.has_warp_control_labels():
+            return False
+        if (
+            self._call_source_warp_tile(src_status, src_xy[0], src_xy[1], direction)
+            is not None
+        ):
+            return True
+        after = self._env.status()
+        ax, ay = self._position(after)
+        return self._call_source_warp_tile(after, ax, ay, None) is not None
+
+    def wait_for_map_change(self, src_map: int) -> bool:
+        for _ in range(MAX_WARP_SETTLE_POLLS):
+            if self._env.should_stop():
+                return False
+            if self._env.status().get("map_id") != src_map:
+                return True
+            self._env.sequence([{"type": "wait", "frames": WARP_SETTLE_POLL_FRAMES}])
+        return self._env.status().get("map_id") != src_map
+
+    def record_taken_warp(
+        self,
+        src_status: dict[str, Any],
+        src_xy: tuple[Any, Any],
+        direction: str | None,
+    ) -> None:
+        """Remember a warp the player just walked through, after the landing settles."""
+        src_map = src_status.get("map_id")
+        if not isinstance(src_map, int):
+            return
+        src_tile = self._call_source_warp_tile(
+            src_status, src_xy[0], src_xy[1], direction
+        )
+        if src_tile is None:
+            return
+        if self._env.status().get("map_id") == src_map:
+            if not self.should_wait_for_pending_warp(src_status, src_xy, direction):
+                return
+            if not self.wait_for_map_change(src_map):
+                return
+        settled = self._call_wait_warp_settle(src_map)
+        if settled is None:
+            return
+        dst_map, dst_x, dst_y, dst_name = settled
+        self._world.record_warp(
+            src_map,
+            src_tile[0],
+            src_tile[1],
+            dst_map,
+            dst_x,
+            dst_y,
+            dst_name,
+            on_discovery=self._env.on_discovery,
+        )
+        self._env.on_warp_recorded(
+            src_map,
+            int(src_tile[0]),
+            int(src_tile[1]),
+            dst_map,
+            int(dst_x),
+            int(dst_y),
+        )
+        self._world.remember_tile(
+            src_map,
+            src_tile[0],
+            src_tile[1],
+            on_discovery=self._env.on_discovery,
+        )
+
+    def wait_move_settle(self) -> None:
+        """Wait out a walk or ledge hop. Hops set wJoyIgnore and take two tiles."""
+        self._env.sequence([{"type": "wait", "frames": MOVE_SETTLE_FRAMES}])
+        for _ in range(12):
+            pokemon = self._env.state().get("pokemon") or {}
+            if not pokemon.get("walk_counter") and not pokemon.get("joy_ignore"):
+                return
+            self._env.sequence([{"type": "wait", "frames": 8}])
+
+    def single_step(self, direction: str, before_map: Any) -> bool:
+        """One tile in `direction`. Returns True if position or map changed."""
+        src_status = self._call_snapshot_status()
+        px, py = self._position(src_status)
+        self._env.press(direction)
+        self.wait_move_settle()
+        status = self._env.status()
+        nx, ny = self._position(status)
+        if (nx, ny) == (px, py) and status.get("map_id") == before_map:
+            src_status = self._call_snapshot_status()
+            px, py = self._position(src_status)
+            self._env.press(direction)
+            self.wait_move_settle()
+            status = self._env.status()
+            nx, ny = self._position(status)
+        if (nx, ny) == (px, py) and status.get("map_id") == before_map:
+            self.record_wall(before_map, px, py, direction, before_status=src_status)
+            return False
+        self.forget_wall(before_map, px, py, direction)
+        self._call_record_taken_warp(src_status, (px, py), direction)
+        self._call_record_tile_visit(None)
+        return True
+
+    def face_tile(self, tx: int, ty: int) -> bool:
+        """Turn to face (tx, ty) from an adjacent tile. Does not press A or step."""
+        before = self._env.status()
+        x, y = self._position(before)
+        direction = adjacent_direction(x, y, tx, ty)
+        if direction is None:
+            return False
+        if self._call_facing_direction() != direction:
+            turn_fn = (
+                self._env.turn_toward
+                if self._env.turn_toward is not None
+                else self._env.press
+            )
+            turn_fn(direction)
+            self.wait_move_settle()
+        after = self._env.status()
+        ax, ay = self._position(after)
+        return (
+            (ax, ay) == (x, y)
+            and after.get("map_id") == before.get("map_id")
+            and self._call_facing_direction() == direction
+        )
+
+    def tool_move(self, direction: str, steps: int) -> dict[str, Any]:
+        steps = max(1, min(8, int(steps)))
+        status = self._env.status()
+        before_map = status.get("map_id")
+        bx, by = self._position(status)
+        if status.get("battle"):
+            return {
+                "error": "in battle — use run_away or battle_move before moving",
+                "requested": steps,
+                "walked": 0,
+                "moved": False,
+                "from": {"x": bx, "y": by, "map": before_map},
+                "to": {
+                    "x": bx,
+                    "y": by,
+                    "map": before_map,
+                    "map_name": status.get("map_name"),
+                },
+                "entered_new_map": False,
+                "in_battle": True,
+            }
+        walked = 0
+        for _ in range(steps):
+            if not self._call_single_step(direction, before_map):
+                break
+            walked += 1
+            if self._env.status().get("map_id") != before_map:
+                break
+        after = self._env.status()
+        ax, ay = self._position(after)
+        return {
+            "requested": steps,
+            "walked": walked,
+            "moved": walked > 0,
+            "from": {"x": bx, "y": by, "map": before_map},
+            "to": {
+                "x": ax,
+                "y": ay,
+                "map": after.get("map_id"),
+                "map_name": after.get("map_name"),
+            },
+            "entered_new_map": after.get("map_id") != before_map,
+            "in_battle": bool(after.get("battle")),
+        }
+
+    def tool_goto(self, tx: int, ty: int) -> dict[str, Any]:
+        """A* navigation to (tx,ty) on the current map, routing around collision and learned walls."""
+        status = self._env.status()
+        before_map = status.get("map_id")
+        start_status = status
+        start_x, start_y = self._position(status)
+        if status.get("battle"):
+            x, y = self._position(status)
+            return {
+                "error": "in battle — use run_away or battle_move before moving",
+                "target": {"x": tx, "y": ty},
+                "arrived": False,
+                "position": {
+                    "x": x,
+                    "y": y,
+                    "map": before_map,
+                    "map_name": status.get("map_name"),
+                },
+                "entered_new_map": False,
+                "in_battle": True,
+            }
+        self._world.replace_pending_goto_if_new_target(before_map, tx, ty)
+        avoid_warps = warp_tiles(status)
+        path_tx, path_ty = tx, ty
+        approach: tuple[int, int] | None = None
+        if solid_goto_tile(status, tx, ty):
+            approach = self.goto_approach_tile(
+                status, before_map, start_x, start_y, tx, ty, avoid_warps
+            )
+            if approach is not None:
+                path_tx, path_ty = approach
+        no_path = False
+        seen_plans: set[tuple[Any, ...]] = set()
+        for _ in range(64):
+            status = self._env.status()
+            if status.get("map_id") != before_map:
+                break
+            x, y = self._position(status)
+            if not isinstance(x, int) or not isinstance(y, int):
+                break
+            if (x, y) == (path_tx, path_ty):
+                break
+            map_walls, hops, bounds = self.pathing_walls(status, before_map)
+            plan_key = (x, y, frozenset(map_walls))
+            if plan_key in seen_plans:
+                no_path = True
+                break
+            seen_plans.add(plan_key)
+            if (path_tx, path_ty) not in reachable_tiles(
+                (x, y),
+                map_walls,
+                avoid=avoid_warps,
+                hops=hops,
+                bounds=bounds,
+                extra_points=((path_tx, path_ty),),
+            ):
+                no_path = True
+                break
+            path = astar(
+                (x, y),
+                (path_tx, path_ty),
+                map_walls,
+                avoid=avoid_warps,
+                hops=hops,
+                bounds=bounds,
+            )
+            if not path:
+                no_path = True
+                break
+            walls_before = self._world.learned_block_count(before_map)
+            for direction in path:
+                if self._position(self._env.status()) == (path_tx, path_ty):
+                    break
+                if self._call_single_step(direction, before_map):
+                    if self._env.status().get("map_id") != before_map:
+                        break
+                else:
+                    break
+            if self._env.status().get("map_id") != before_map:
+                break
+            if self._position(self._env.status()) == (path_tx, path_ty):
+                break
+            if (
+                self._position(self._env.status()) == (x, y)
+                and self._world.learned_block_count(before_map) == walls_before
+            ):
+                break
+
+        after = self._env.status()
+        ax, ay = self._position(after)
+        arrived = (ax, ay) == (tx, ty) and after.get("map_id") == before_map
+        if arrived and after.get("map_id") == before_map and is_exit_near(after, tx, ty):
+            for direction in ("DOWN", "LEFT", "RIGHT", "UP"):
+                if self._call_single_step(direction, before_map):
+                    if self._env.status().get("map_id") != before_map:
+                        break
+                    opp = OPPOSITE_DIRECTION[direction]
+                    self._call_single_step(opp, before_map)
+            after = self._env.status()
+            ax, ay = self._position(after)
+
+        arrived = (ax, ay) == (tx, ty) and after.get("map_id") == before_map
+        entered_new_map = after.get("map_id") != before_map
+        in_battle = bool(after.get("battle"))
+        arrived_adjacent = False
+        facing_target = False
+        if (
+            approach is not None
+            and not arrived
+            and not entered_new_map
+            and not in_battle
+            and (ax, ay) == approach
+        ):
+            facing_target = self.face_tile(tx, ty)
+            after = self._env.status()
+            ax, ay = self._position(after)
+            arrived_adjacent = (
+                (ax, ay) == approach and after.get("map_id") == before_map
+            )
+        result: dict[str, Any] = {
+            "target": {"x": tx, "y": ty},
+            "arrived": arrived,
+            "position": {
+                "x": ax,
+                "y": ay,
+                "map": after.get("map_id"),
+                "map_name": after.get("map_name"),
+            },
+            "entered_new_map": entered_new_map,
+            "in_battle": in_battle,
+        }
+        if arrived_adjacent:
+            result["arrived_adjacent"] = True
+            result["facing_target"] = facing_target
+            drop_nudge = self._env.suppress_interact_nudge(after, before_map, tx, ty)
+            if drop_nudge:
+                result["message"] = (
+                    "arrived adjacent and facing the target"
+                    if facing_target
+                    else "arrived adjacent to the target"
+                )
+            else:
+                result["message"] = (
+                    "arrived adjacent and facing the target; press A to interact"
+                    if facing_target
+                    else "arrived adjacent to the target; face it and press A to interact"
+                )
+        if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
+            if not no_path:
+                map_walls, hops, bounds = self.pathing_walls(after, before_map)
+                if isinstance(ax, int) and isinstance(ay, int):
+                    no_path = (path_tx, path_ty) not in reachable_tiles(
+                        (ax, ay),
+                        map_walls,
+                        avoid=avoid_warps,
+                        hops=hops,
+                        bounds=bounds,
+                        extra_points=((path_tx, path_ty),),
+                    )
+            if no_path:
+                result["no_path"] = True
+                result["blocked_at"] = {"x": ax, "y": ay}
+                door = self.goto_via_door(after, ax, ay, tx, ty)
+                if door is not None:
+                    result["use_door"] = door["door"]
+                    result["message"] = (
+                        f"use door ({door['door']['x']},{door['door']['y']}) first"
+                        + (
+                            f": reachable via {door['chain']}"
+                            if door.get("chain")
+                            else ""
+                        )
+                    )
+                    self._env.emit_safe(
+                        "reachability",
+                        {
+                            "map_id": before_map,
+                            "x": ax,
+                            "y": ay,
+                            "goto": {"x": tx, "y": ty},
+                            "decision": "use_door",
+                            "door": door["door"],
+                            "chain": door.get("chain") or "",
+                        },
+                    )
+                else:
+                    self.record_failed_goto(before_map, ax, ay, tx, ty, after)
+        if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
+            blocked = blocked_by_object(after, ax, ay, tx, ty)
+            if blocked is not None:
+                result["blocked_by_object"] = blocked
+        elif arrived or arrived_adjacent or entered_new_map:
+            pocket_x, pocket_y = (
+                (ax, ay) if (arrived or arrived_adjacent) else (start_x, start_y)
+            )
+            pocket_status = after if (arrived or arrived_adjacent) else start_status
+            self.forget_failed_goto(
+                before_map, pocket_x, pocket_y, tx, ty, pocket_status
+            )
+        if (
+            not arrived
+            and not arrived_adjacent
+            and not entered_new_map
+            and not result.get("no_path")
+        ):
+            interrupted = self.goto_interrupt_label(after)
+            if interrupted:
+                result["interrupted"] = interrupted
+        self._world.update_pending_goto(before_map, tx, ty, ax, ay, result)
+        return result
+
+    def nav_result(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> dict[str, Any] | None:
+        """Multi-map labels when ROM geography is present. Cached per pose/walls."""
+        geography = status.get("geography")
+        map_id = status.get("map_id")
+        if (
+            not isinstance(geography, dict)
+            or not isinstance(map_id, int)
+            or not isinstance(x, int)
+            or not isinstance(y, int)
+        ):
+            return None
+        walls, hops, bounds = self.pathing_walls(status, map_id)
+        if bounds is None:
+            return None
+        terrain, _hops, _bounds = self._call_collision_constraints(status)
+        learned = self._world.walls.get(map_id, set())
+        static_walls = set(learned) | terrain
+        occupied = occupied_object_tiles(status) or set()
+        walls |= sprite_occupied_edges(occupied)
+        key = (
+            map_id,
+            x,
+            y,
+            frozenset(walls),
+            frozenset(hops.items()),
+            bounds,
+            frozenset(occupied),
+            frozenset(learned),
+            len(geography.get("maps") or {}),
+        )
+        if self.nav_cache_key == key and self.nav_cache is not None:
+            return self.nav_cache
+        crossings = None
+        collision = status.get("collision")
+        raw_crossings = (
+            collision.get("crossings") if isinstance(collision, dict) else None
+        )
+        if isinstance(raw_crossings, dict):
+            crossings = {
+                direction: [
+                    (int(tile[0]), int(tile[1]))
+                    for tile in (tiles or [])
+                    if isinstance(tile, (list, tuple)) and len(tile) >= 2
+                ]
+                for direction, tiles in raw_crossings.items()
+            }
+        blocked = {tile for tile in occupied if tile not in {(x, y)}}
+        result = query_reachability(
+            geography,
+            map_id=map_id,
+            x=x,
+            y=y,
+            live_walls=walls,
+            live_hops=hops,
+            live_bounds=bounds,
+            live_exits=list(status.get("exits") or []),
+            live_connections=dict(status.get("connections") or {}),
+            live_crossings=crossings,
+            static_walls=static_walls if static_walls != walls else None,
+            blocked_tiles=blocked if static_walls != walls else None,
+            learned_walls=learned,
+        )
+        self.nav_cache_key = key
+        self.nav_cache = result
+        return result
+
+    def reachability_event(
+        self, status: dict[str, Any], x: Any, y: Any, nav: dict[str, Any]
+    ) -> dict[str, Any]:
+        return reachability_event(status, x, y, nav)
+
+    def goto_via_door(
+        self, status: dict[str, Any], x: Any, y: Any, tx: int, ty: int
+    ) -> dict[str, Any] | None:
+        nav = self.nav_result(status, x, y)
+        if nav is None:
+            return None
+        return door_for_tile(nav, tx, ty)
+
+    def outside_entry(self, map_id: Any) -> tuple[int, int, int] | None:
+        return outside_entry(self._env.map_transitions(), map_id)
+
+    def format_exits(
+        self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
+    ) -> list[str]:
+        """Keep listed exit order; append whether goto can reach each tile from here."""
+        reachable: set[tuple[int, int]] | None = None
+        unbounded_reach: dict[tuple[int, int], bool] | None = None
+        nav = self.nav_result(status, x, y)
+        if nav is None and isinstance(x, int) and isinstance(y, int):
+            walls, hops, bounds = self.pathing_walls(status, status.get("map_id"))
+            warps = warp_tiles(status)
+            points = [
+                (e["x"], e["y"])
+                for e in exits
+                if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
+            ]
+            if bounds is not None:
+                reachable = reachable_tiles(
+                    (x, y),
+                    walls,
+                    avoid=warps,
+                    hops=hops,
+                    bounds=bounds,
+                    extra_points=points,
+                )
+            else:
+                unbounded_reach = {}
+                for exit_tile in exits[:10]:
+                    ex, ey = exit_tile.get("x"), exit_tile.get("y")
+                    if isinstance(ex, int) and isinstance(ey, int):
+                        unbounded_reach[(ex, ey)] = (ex, ey) in reachable_tiles(
+                            (x, y),
+                            walls,
+                            avoid=warps,
+                            hops=hops,
+                            bounds=None,
+                            extra_points=((ex, ey),),
+                        )
+        parts: list[str] = []
+        suppress_untaken = self._env.objective_targets_current_map(status)
+        map_id = status.get("map_id")
+        geography = status.get("geography")
+        entry = self.outside_entry(map_id)
+        for exit_tile in exits[:10]:
+            dest = exit_tile["to"]
+            ex, ey = exit_tile.get("x"), exit_tile.get("y")
+            described = None
+            learned = (
+                self._world.warps.get(f"{map_id},{ex},{ey}")
+                if isinstance(map_id, int)
+                and isinstance(ex, int)
+                and isinstance(ey, int)
+                else None
+            )
+            if (
+                dest == "outside"
+                and not learned
+                and isinstance(geography, dict)
+                and isinstance(map_id, int)
+                and isinstance(ex, int)
+                and isinstance(ey, int)
+            ):
+                described = describe_outside_warp(
+                    geography, map_id=map_id, x=ex, y=ey, entry=entry
+                )
+                dest = format_outside_warp(described)
+            item = f"({exit_tile['x']},{exit_tile['y']}) -> {dest}"
+            if isinstance(ex, int) and isinstance(ey, int):
+                if nav is not None and (ex, ey) in (nav.get("exits") or {}):
+                    item += format_label(nav["exits"][(ex, ey)])
+                elif reachable is not None:
+                    item += (
+                        " reachable"
+                        if (ex, ey) in reachable
+                        else " not reachable from here"
+                    )
+                elif unbounded_reach is not None:
+                    item += (
+                        " reachable"
+                        if unbounded_reach.get((ex, ey))
+                        else " not reachable from here"
+                    )
+                item += self.failed_goto_tag(status, x, y, ex, ey)
+                item += self._world.warp_memory_tag(
+                    map_id, ex, ey, suppress_untaken=suppress_untaken
+                )
+                from_there = (described or {}).get("from_there") if described else ""
+                if from_there:
+                    item += f"; from there: {from_there}"
+            parts.append(item)
+        return parts
+
+    def format_connections(
+        self, status: dict[str, Any], x: Any, y: Any, conns: dict[str, str]
+    ) -> list[str]:
+        """Keep listed connection order; tag whether any walkable edge tile is reachable."""
+        reachable: set[tuple[int, int]] | None = None
+        edge_tiles: dict[str, list[tuple[int, int]]] = {}
+        nav = self.nav_result(status, x, y)
+        if nav is None and isinstance(x, int) and isinstance(y, int):
+            walls, hops, bounds = self.pathing_walls(status, status.get("map_id"))
+            if bounds is not None:
+                warps = warp_tiles(status)
+                map_id = status.get("map_id")
+                learned = (
+                    self._world.walls.get(map_id, set())
+                    if isinstance(map_id, int)
+                    else set()
+                )
+                for direction in conns:
+                    edge_tiles[direction] = connection_edge_tiles(
+                        status, direction, bounds, learned
+                    )
+                points = [tile for tiles in edge_tiles.values() for tile in tiles]
+                reachable = reachable_tiles(
+                    (x, y),
+                    walls,
+                    avoid=warps,
+                    hops=hops,
+                    bounds=bounds,
+                    extra_points=points,
+                )
+        parts: list[str] = []
+        for direction, name in conns.items():
+            item = f"{direction} -> {name}"
+            if nav is not None and direction in (nav.get("connections") or {}):
+                item += format_label(nav["connections"][direction], connection=True)
+            elif reachable is not None:
+                tiles = edge_tiles.get(direction) or []
+                item += (
+                    " (reachable)"
+                    if any(tile in reachable for tile in tiles)
+                    else " (not reachable from here)"
+                )
+            parts.append(item)
+        return parts
+
+    def format_explored(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> list[str]:
+        """Factual coverage of tiles reachable from here. No routing advice."""
+        map_id = status.get("map_id")
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return []
+        walls, hops, bounds = self.pathing_walls(status, map_id)
+        if bounds is None:
+            return []
+        warps = warp_tiles(status)
+        reachable = reachable_tiles(
+            (x, y),
+            walls,
+            avoid=warps,
+            hops=hops,
+            bounds=bounds,
+        )
+        if not reachable:
+            return []
+        visited = set(self._world.tiles.get(map_id, ()))
+        visited.add((x, y))
+        visited.update(self._world.used_warp_sources(map_id))
+        stood = len(visited & reachable)
+        lines = [
+            f"EXPLORED: you have stood on {stood} of {len(reachable)} tiles you can reach on this map"
+        ]
+        edges = unexplored_edges(
+            reachable,
+            visited,
+            (x, y),
+            walls,
+            hops=hops,
+            bounds=bounds,
+            avoid=warps,
+        )
+        if edges:
+            listed = ", ".join(f"({ex},{ey})" for ex, ey in edges)
+            lines.append(f"UNEXPLORED EDGES: {listed}")
+        return lines
+
+
+__all__ = [
+    "BIT_TRAINER_BATTLE",
+    "MAX_WARP_SETTLE_POLLS",
+    "MOVE_SETTLE_FRAMES",
+    "NavigationController",
+    "NavigationEnv",
+    "TURN_FRAMES",
+    "WARP_SETTLE_POLL_FRAMES",
+    "WARP_SETTLE_STABLE_READS",
+    "WARP_SETTLE_STABLE_READS_NO_FLAGS",
+    "has_warp_control_labels",
+    "script_holds_movement",
+    "text_box_holds_control",
+    "warp_in_progress",
+]
