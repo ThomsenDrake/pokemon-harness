@@ -230,7 +230,6 @@ def run_trial(
 
     emulator = None
     client: LocalEnvClient | None = None
-    model_surface: dict[str, Any] | None = None
     started = time.monotonic()
     try:
         try:
@@ -270,19 +269,9 @@ def run_trial(
                 agent.force_memory_seed = scenario.memory is not None
                 if llm is not None:
                     agent._llm = llm
-                agent._surface_manifest_context = {
-                    "scenario_id": scenario.name,
-                    "start_state_path": scenario.start_state,
-                    "rom_path": rom_path,
-                    "memory_path": memory_path,
-                    "emulator": {"implementation": type(emulator).__name__},
-                    "sampling": {"model": chosen_model},
-                    "assistance": {"bench_variant": variant.name},
-                }
                 agent._prepare_durable_memory()
                 agent._maybe_restore_durable_memory()
                 agent.run()
-                model_surface = agent._emit_model_surface()
                 success = bool(agent.success_hit or agent._success_now())
                 turns = int(agent._turn_counter or 0)
         finally:
@@ -311,7 +300,6 @@ def run_trial(
             "trial": trial_index,
             "model": chosen_model,
             "rom": rom_path.name,
-            "model_surface": model_surface,
             **scored,
         }
         (trial_dir / "trial.json").write_text(
