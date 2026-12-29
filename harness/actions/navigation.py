@@ -20,6 +20,7 @@ from harness.actions.pathfinding import (
     choose_goto_approach_tile,
     collision_constraints,
     connection_edge_tiles,
+    cut_tree_tile,
     facing_direction_from_pokemon,
     is_exit_near,
     live_objects,
@@ -1010,7 +1011,14 @@ class NavigationController:
             result["arrived_adjacent"] = True
             result["facing_target"] = facing_target
             drop_nudge = self._env.suppress_interact_nudge(after, before_map, tx, ty)
-            if drop_nudge:
+            if cut_tree_tile(after, tx, ty):
+                result["cut_tree"] = True
+                result["message"] = (
+                    f"arrived adjacent and facing cuttable tree at ({tx},{ty}); requires CUT from party menu"
+                    if facing_target
+                    else f"arrived adjacent to cuttable tree at ({tx},{ty}); requires CUT from party menu"
+                )
+            elif drop_nudge:
                 result["message"] = (
                     "arrived adjacent and facing the target"
                     if facing_target

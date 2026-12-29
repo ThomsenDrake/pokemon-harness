@@ -694,8 +694,9 @@ def _read_battle(
     my_species = byte_at("wBattleMon")
     moves_addr = symbols.address("wBattleMonMoves")
     pp_addr = symbols.address("wBattleMonPP")
+    active_index = byte_at("wPlayerMonNumber")
     if my_species:
-        out["my"] = {
+        my_entry: dict[str, Any] = {
             "species": SPECIES_NAMES.get(my_species, f"#{my_species}"),
             "level": byte_at("wBattleMonLevel"),
             "hp": u16_at("wBattleMonHP"),
@@ -706,4 +707,7 @@ def _read_battle(
                 else []
             ),
         }
+        if isinstance(active_index, int) and 0 <= active_index < 6:
+            my_entry["slot"] = active_index + 1
+        out["my"] = my_entry
     return out

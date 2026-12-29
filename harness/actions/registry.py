@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 TRUNCATION_RETRY_PROMPT = "The previous reply hit the length cap. Call exactly one tool now."
 MEMORY_TOOL_NAMES = frozenset({"note", "update_memory"})
+SEMANTIC_TOOL_NAMES = frozenset({"interact", "battle_switch", "battle_use_item"})
 
 SYSTEM_PROMPT = """\
 You are playing a Pokemon game through an emulator. The current ROM may be Pokemon \
@@ -77,8 +78,10 @@ Tools and turn contract:
 - Call one game tool per turn; plain text alone takes no action. You may call update_memory in the same turn alongside one game tool without spending a turn.
 - move(direction, steps): walk 1-8 tiles in one direction.
 - goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
+- interact(x?, y?): optionally walk adjacent and face (x,y), then press A once in overworld or dialogue.
 - press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
 - battle_move(slot): select move slot 1-4 during battle.
+- battle_switch(party_slot) / battle_use_item(item_name, target_slot?): switch to party slot 1-6 or use a bag item in battle.
 - run_away(): attempt to flee a wild battle.
 - update_memory(plan, note_op, note_index, note_text): update PLAN and/or edit NOTES at 0 game frames.
 - note(text, op, index): add, replace, or delete entries in your NOTES scratchpad.
@@ -192,6 +195,53 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+SEMANTIC_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "interact",
+            "description": "In overworld or dialogue, optionally walk adjacent and face tile (x,y), then press A once. Aborts without pressing A if walking is interrupted or blocked.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "y": {"type": "integer", "minimum": 0, "maximum": 255},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "battle_switch",
+            "description": "In battle, switch to party slot 1-6 (matching the observation). Works during a normal battle turn or a forced switch prompt.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "party_slot": {"type": "integer", "minimum": 1, "maximum": 6},
+                },
+                "required": ["party_slot"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "battle_use_item",
+            "description": "In battle, use an item from your bag by name (e.g. Poke Ball, Potion). Supply 1-based target_slot for items that target a party member.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "item_name": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "target_slot": {"type": "integer", "minimum": 1, "maximum": 6},
+                },
+                "required": ["item_name"],
+            },
+        },
+    },
+]
+
 EVAL_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -223,6 +273,7 @@ EVAL_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    SEMANTIC_TOOLS[0],
     {
         "type": "function",
         "function": {
@@ -254,6 +305,8 @@ EVAL_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    SEMANTIC_TOOLS[1],
+    SEMANTIC_TOOLS[2],
     {
         "type": "function",
         "function": {
@@ -311,11 +364,18 @@ EVAL_TOOLS: list[dict[str, Any]] = [
 ]
 
 _TEXT_TOOL_RE = re.compile(
-    r"\b(move|goto|press|battle_move|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
+    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|run_away|note|update_memory|take_starter)\s*\(([^)]*)\)",
     re.IGNORECASE,
 )
 _TEXT_TOOL_HEAD_RE = re.compile(
-    r"\b(move|goto|press|battle_move|run_away|note|update_memory|take_starter)\s*\(",
+    r"\b(move|goto|interact|press|battle_move|battle_switch|battle_use_item|run_away|note|update_memory|take_starter)\s*\(",
+    re.IGNORECASE,
+)
+_BATTLE_USE_ITEM_KW_RE = re.compile(
+    r"""(?P<key>item_name|target_slot)\s*[:=]\s*(?:"""
+    r""""(?P<dq>(?:\\.|[^"\\])*)"|"""
+    r"""'(?P<sq>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<bare>-?\d+|[A-Za-z0-9 .'\-éÉ]+))""",
     re.IGNORECASE,
 )
 _NOTE_CALL_RE = re.compile(r"\bnote\s*\(", re.IGNORECASE)
@@ -429,13 +489,60 @@ def _parse_update_memory_text_args(raw: str) -> dict[str, Any]:
     return {}
 
 
+def _parse_battle_use_item_text_args(raw: str) -> dict[str, Any] | None:
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj:
+                return obj
+        except (json.JSONDecodeError, ValueError):
+            pass
+    try:
+        obj = json.loads("{" + raw + "}")
+        if isinstance(obj, dict) and obj:
+            return obj
+    except (json.JSONDecodeError, ValueError):
+        pass
+    parsed: dict[str, Any] = {}
+    for match in _BATTLE_USE_ITEM_KW_RE.finditer(raw):
+        key = match.group("key").lower()
+        if match.group("dq") is not None:
+            value: Any = match.group("dq")
+        elif match.group("sq") is not None:
+            value = match.group("sq")
+        else:
+            value = match.group("bare").strip()
+        if key == "target_slot" and isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+            value = int(value)
+        parsed[key] = value
+    if "item_name" in parsed:
+        return parsed
+    parts = [part.strip() for part in raw.split(",", 1)]
+    item = parts[0].strip("\"'").strip()
+    if not item:
+        return None
+    out: dict[str, Any] = {"item_name": item}
+    if len(parts) > 1:
+        num = re.search(r"-?\d+", parts[1])
+        if num:
+            out["target_slot"] = int(num.group())
+    return out
+
+
 def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
     raw = raw.strip()
     if name == "note":
         return _parse_note_text_args(raw)
     if name == "update_memory":
         return _parse_update_memory_text_args(raw)
+    if name == "battle_use_item":
+        return _parse_battle_use_item_text_args(raw)
     if name in ("run_away", "take_starter"):
+        return {}
+    if name == "interact" and not raw:
         return {}
     if raw.startswith("{") and raw.endswith("}"):
         try:
@@ -454,10 +561,18 @@ def _parse_single_text_tool_args(name: str, raw: str) -> dict[str, Any] | None:
         nums = re.findall(r"-?\d+", raw)
         if len(nums) >= 2:
             return {"x": int(nums[0]), "y": int(nums[1])}
+    elif name == "interact":
+        nums = re.findall(r"-?\d+", raw)
+        if len(nums) >= 2:
+            return {"x": int(nums[0]), "y": int(nums[1])}
     elif name == "battle_move":
         nums = re.findall(r"-?\d+", raw)
         if nums:
             return {"slot": int(nums[0])}
+    elif name == "battle_switch":
+        nums = re.findall(r"-?\d+", raw)
+        if nums:
+            return {"party_slot": int(nums[0])}
     elif name == "move":
         direction = re.search(r"UP|DOWN|LEFT|RIGHT", raw, re.IGNORECASE)
         steps = re.search(r"\d+", raw)
@@ -535,7 +650,20 @@ def filter_tool_schemas(
 
 def tool_schemas_for_config(config: HarnessConfig | None = None) -> list[dict[str, Any]]:
     source = EVAL_TOOLS if _use_eval_surface(config) else TOOLS
-    return [dict(schema) for schema in source]
+    schemas = [dict(schema) for schema in source]
+    if config is None:
+        return schemas
+    if not config.semantic_actions:
+        return [
+            schema
+            for schema in schemas
+            if _schema_name(schema) not in SEMANTIC_TOOL_NAMES
+        ]
+    existing = set(tool_names(schemas))
+    for schema in SEMANTIC_TOOLS:
+        if _schema_name(schema) not in existing:
+            schemas.append(dict(schema))
+    return schemas
 
 
 def parse_tool_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -577,6 +705,9 @@ class ToolRegistryEnv:
     append_recent_action: Callable[[str], None]
     sync_breaker_after_action: Callable[[dict[str, Any]], None]
     tool_update_memory: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    tool_interact: Callable[[int | None, int | None], dict[str, Any]] | None = None
+    tool_battle_switch: Callable[[int], dict[str, Any]] | None = None
+    tool_battle_use_item: Callable[[str, int | None], dict[str, Any]] | None = None
     dispatch_tool: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
 
 
@@ -631,10 +762,32 @@ class ToolRegistry:
                 int(args.get("x", 0)),
                 int(args.get("y", 0)),
             )
+        if name == "interact":
+            if self._env.tool_interact is None:
+                return {"error": "unknown tool: interact"}
+            return self._env.tool_interact(args.get("x"), args.get("y"))
         if name == "press":
             return self._env.tool_press(list(args.get("buttons") or ["A"]))
         if name == "battle_move":
             return self._env.tool_battle_move(args.get("slot", 1))
+        if name == "battle_switch":
+            if self._env.tool_battle_switch is None:
+                return {"error": "unknown tool: battle_switch"}
+            raw_slot = args.get("party_slot")
+            if isinstance(raw_slot, bool) or raw_slot is None:
+                return {"ok": False, "error": "party_slot must be an integer between 1 and 6"}
+            try:
+                slot = int(raw_slot)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "party_slot must be an integer between 1 and 6"}
+            return self._env.tool_battle_switch(slot)
+        if name == "battle_use_item":
+            if self._env.tool_battle_use_item is None:
+                return {"error": "unknown tool: battle_use_item"}
+            return self._env.tool_battle_use_item(
+                args.get("item_name", ""),
+                args.get("target_slot"),
+            )
         if name == "take_starter":
             return self._env.tool_take_starter()
         if name == "run_away":

@@ -332,6 +332,29 @@ def bg_pc_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
     return False
 
 
+def cut_tree_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
+    collision = status.get("collision")
+    if isinstance(collision, dict):
+        for tile in collision.get("cut_trees") or []:
+            if isinstance(tile, (list, tuple)) and len(tile) >= 2:
+                if int(tile[0]) == tx and int(tile[1]) == ty:
+                    return True
+            elif isinstance(tile, dict) and tile.get("x") == tx and tile.get("y") == ty:
+                return True
+    raw_bg = status.get("bg_objects")
+    if isinstance(raw_bg, list):
+        for item in raw_bg:
+            if not isinstance(item, dict):
+                continue
+            if (
+                item.get("x") == tx
+                and item.get("y") == ty
+                and item.get("kind") in {"cut_tree", "bush"}
+            ):
+                return True
+    return False
+
+
 def solid_goto_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
     """True when (tx, ty) is a sprite, object, or impassable background tile."""
     occupied = occupied_object_tiles(status)
@@ -616,6 +639,7 @@ __all__ = [
     "choose_goto_approach_tile",
     "collision_constraints",
     "connection_edge_tiles",
+    "cut_tree_tile",
     "destination_from_hops",
     "facing_direction_from_pokemon",
     "is_exit_near",

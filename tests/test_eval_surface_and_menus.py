@@ -23,8 +23,10 @@ from env.text_gen1 import (
 from harness.actions import (
     EVAL_SYSTEM_PROMPT,
     EVAL_TOOLS,
+    SEMANTIC_TOOL_NAMES,
     SYSTEM_PROMPT,
     TOOLS,
+    filter_tool_schemas,
     system_prompt_for_config,
     tool_names,
     tool_schemas_for_config,
@@ -862,7 +864,15 @@ def test_eval_vs_stream_llm_messages_and_tool_schemas_exclude_take_starter_and_c
         guidance_mode="chapter",
     )
     assert system_prompt_for_config(strategy_off_chapter_cfg) == EVAL_SYSTEM_PROMPT
-    assert tool_schemas_for_config(strategy_off_chapter_cfg) == EVAL_TOOLS
+    assert tool_schemas_for_config(strategy_off_chapter_cfg) == filter_tool_schemas(
+        EVAL_TOOLS, exclude=SEMANTIC_TOOL_NAMES
+    )
+    assert (
+        tool_schemas_for_config(
+            strategy_off_chapter_cfg.with_overrides(semantic_actions=True)
+        )
+        == EVAL_TOOLS
+    )
 
     captured: dict[str, dict[str, Any]] = {}
     status = {

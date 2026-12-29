@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from env.text_gen1 import classify_control, in_front_target
 from harness.memory.world import DELTA
 
 VALID_BUTTONS: frozenset[str] = frozenset(
@@ -90,6 +91,7 @@ class RawActionEnv:
     update_interaction: Callable[[str, dict[str, Any], dict[str, Any], dict[str, Any]], None]
     on_guidance_interaction: Callable[[tuple[Any, Any]], None]
     party_count: Callable[[], int] | None = None
+    tool_goto: Callable[[int, int], dict[str, Any]] | None = None
 
 
 class RawActionController:
@@ -233,3 +235,187 @@ class RawActionController:
             "phantom_slot": len(party) > len(real),
             "in_battle": bool(status.get("battle")),
         }
+
+    def _interact_payload(
+        self,
+        *,
+        ok: bool,
+        state: Mapping[str, Any],
+        status: Mapping[str, Any],
+        error: str | None = None,
+        moved: bool | None = None,
+        goto_result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        pokemon = state.get("pokemon")
+        pk = dict(pokemon) if isinstance(pokemon, Mapping) else {}
+        st = dict(status)
+        ax, ay = self._env.position(st)
+        facing_raw = st.get("facing")
+        facing = (
+            facing_raw
+            if isinstance(facing_raw, str) and facing_raw
+            else self._env.facing_direction()
+        )
+        in_front = st.get("in_front")
+        if in_front is None and facing is not None and isinstance(ax, int) and isinstance(ay, int):
+            objs = st.get("objects") if isinstance(st.get("objects"), list) else []
+            bg_objs = st.get("bg_objects") if isinstance(st.get("bg_objects"), list) else []
+            in_front = in_front_target(
+                x=ax,
+                y=ay,
+                facing=facing,
+                objects=objs,
+                bg_objects=bg_objs,
+            )
+        control = st.get("control")
+        if not isinstance(control, str) or not control:
+            control = classify_control(pk, st)
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "pos": {
+                "x": ax,
+                "y": ay,
+                "map": st.get("map_id"),
+                "map_name": st.get("map_name"),
+            },
+            "facing": facing,
+            "in_front": in_front,
+            "control": control,
+            "screen_text": st.get("screen_text"),
+        }
+        menu = st.get("menu")
+        if menu is not None:
+            payload["menu"] = menu
+        if moved is not None:
+            payload["moved"] = moved
+        if goto_result is not None:
+            payload["goto_result"] = goto_result
+        if error is not None:
+            payload["error"] = error
+        return payload
+
+    def tool_interact(
+        self,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> dict[str, Any]:
+        state = self._env.state()
+        status = state.get("status")
+        st = dict(status) if isinstance(status, Mapping) else self._env.status()
+        pokemon = state.get("pokemon")
+        pk = dict(pokemon) if isinstance(pokemon, Mapping) else {}
+        control_before = st.get("control") or classify_control(pk, st)
+        if st.get("battle") or control_before == "BATTLE" or bool(pk.get("in_battle")):
+            return self._interact_payload(
+                ok=False,
+                state=state,
+                status=st,
+                error="in battle — interact is only valid in overworld or dialogue",
+            )
+
+        if (x is None) != (y is None):
+            return self._interact_payload(
+                ok=False,
+                state=state,
+                status=st,
+                error="interact requires both x and y when coordinates are provided",
+            )
+
+        moved: bool | None = None
+        goto_result: dict[str, Any] | None = None
+        if x is not None and y is not None:
+            if isinstance(x, bool) or isinstance(y, bool):
+                return self._interact_payload(
+                    ok=False,
+                    state=state,
+                    status=st,
+                    error="interact coordinates must be integers",
+                )
+            try:
+                tx, ty = int(x), int(y)
+            except (TypeError, ValueError):
+                return self._interact_payload(
+                    ok=False,
+                    state=state,
+                    status=st,
+                    error="interact coordinates must be integers",
+                )
+            if self._env.tool_goto is None:
+                return self._interact_payload(
+                    ok=False,
+                    state=state,
+                    status=st,
+                    error="navigation unavailable for interact(x, y)",
+                )
+            start_pos = (self._env.position(st), st.get("map_id"))
+            goto_result = self._env.tool_goto(tx, ty)
+            mid_state = self._env.state()
+            mid_status_raw = mid_state.get("status")
+            mid_status = (
+                dict(mid_status_raw)
+                if isinstance(mid_status_raw, Mapping)
+                else self._env.status()
+            )
+            mid_pokemon_raw = mid_state.get("pokemon")
+            mid_pk = dict(mid_pokemon_raw) if isinstance(mid_pokemon_raw, Mapping) else {}
+            mid_pos = (self._env.position(mid_status), mid_status.get("map_id"))
+            moved = mid_pos != start_pos
+            mid_control = mid_status.get("control") or classify_control(mid_pk, mid_status)
+
+            abort_reason: str | None = None
+            if goto_result.get("error"):
+                abort_reason = str(goto_result["error"])
+            elif (
+                goto_result.get("in_battle")
+                or mid_status.get("battle")
+                or mid_control == "BATTLE"
+                or bool(mid_pk.get("in_battle"))
+            ):
+                abort_reason = str(
+                    goto_result.get("interrupted") or "interrupted by battle"
+                )
+            elif goto_result.get("entered_new_map"):
+                abort_reason = "entered new map before interacting"
+            elif goto_result.get("no_path"):
+                abort_reason = str(goto_result.get("message") or "no path to target")
+            elif goto_result.get("interrupted"):
+                abort_reason = str(goto_result["interrupted"])
+            elif control_before == "OVERWORLD" and (
+                mid_control in {"DIALOGUE", "MENU"}
+                or self._env.text_box_holds_control()
+            ):
+                abort_reason = "dialogue or menu opened during approach"
+            elif not (
+                goto_result.get("arrived")
+                or (
+                    goto_result.get("arrived_adjacent")
+                    and goto_result.get("facing_target")
+                )
+            ):
+                abort_reason = "could not reach and face target"
+
+            if abort_reason is not None:
+                return self._interact_payload(
+                    ok=False,
+                    state=mid_state,
+                    status=mid_status,
+                    error=abort_reason,
+                    moved=moved,
+                    goto_result=goto_result,
+                )
+
+        self.tool_press(["A"])
+        after_state = self._env.state()
+        after_status_raw = after_state.get("status")
+        after_status = (
+            dict(after_status_raw)
+            if isinstance(after_status_raw, Mapping)
+            else self._env.status()
+        )
+        return self._interact_payload(
+            ok=True,
+            state=after_state,
+            status=after_status,
+            moved=moved,
+            goto_result=goto_result,
+        )

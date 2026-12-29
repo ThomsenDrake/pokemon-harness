@@ -84,6 +84,7 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     # wCurrentMenuItem cc26, wPlayerMoveListIndex cc2e, wMaxMenuItem cc28,
     # wPlayerSelectedMove ccdc, wPlayerMoveNum cfd2, wNumMovesMinusOne cd6c.
     "player_move_list_index": ("wPlayerMoveListIndex",),
+    "player_mon_number": ("wPlayerMonNumber",),
     "player_selected_move": ("wPlayerSelectedMove",),
     "player_move_num": ("wPlayerMoveNum",),
     "num_moves_minus_one": ("wNumMovesMinusOne",),
