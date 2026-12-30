@@ -370,6 +370,7 @@ class PokemonRunner(PokemonAgent):
                 last_input_line=lambda: self._last_input_line,
                 format_interaction_lines=lambda: self._format_interaction_lines(),
                 goto_history_outcome=lambda result: self._goto_history_outcome(result),
+                include_cut_trees=self._include_cut_trees,
             )
         )
         self._run_cost = 0.0
@@ -475,6 +476,8 @@ class PokemonRunner(PokemonAgent):
                 tool_goto_adjacent=lambda tx, ty: self._nav.tool_goto(
                     tx, ty, approach_adjacent=True
                 ),
+                should_stop=lambda: self.should_stop(),
+                eval_mode=self._eval_raw_mode,
             )
         )
         self._tools = ToolRegistry(
@@ -1466,10 +1469,18 @@ class PokemonRunner(PokemonAgent):
             map_id, tx, ty, target_id
         )
 
+    def _include_cut_trees(self) -> bool:
+        return bool(self._config.semantic_actions or not self._config.rom_oracle_nav)
+
+    def _eval_raw_mode(self) -> bool:
+        return bool(self._config.semantic_actions or not self._config.rom_oracle_nav)
+
     def _format_visible_objects(
         self, status: dict[str, Any], x: Any, y: Any
     ) -> list[str]:
-        return format_visible_objects(status, x, y)
+        return format_visible_objects(
+            status, x, y, include_cut_trees=self._include_cut_trees()
+        )
 
     def _format_puzzle_state(
         self, state: dict[str, Any], status: dict[str, Any]

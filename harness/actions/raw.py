@@ -5,8 +5,15 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from env.sprites_gen1 import adjacent_direction
-from env.text_gen1 import classify_control, in_front_target
+from env.text_gen1 import classify_control
+from harness.actions.battle import (
+    battle_action_menu_open,
+    battle_move_menu_open,
+    safari_battle_menu_open,
+    two_option_menu_ready,
+)
 from harness.memory.world import DELTA
+from harness.perception.observer import resolve_in_front
 
 VALID_BUTTONS: frozenset[str] = frozenset(
     {"A", "B", "UP", "DOWN", "LEFT", "RIGHT", "START", "SELECT"}
@@ -14,7 +21,9 @@ VALID_BUTTONS: frozenset[str] = frozenset(
 MAX_PRESS_BUTTONS = 6
 PRESS_SETTLE_FRAMES = 30
 INTERACT_SETTLE_STEP_FRAMES = 10
-INTERACT_SETTLE_MAX_POLLS = 6
+INTERACT_SETTLE_MAX_POLLS = 15
+EMPTY_TRANSITION_STEP_FRAMES = 20
+EMPTY_TRANSITION_MAX_POLLS = 20
 DEFAULT_WAIT_FRAMES = 30
 MAX_WAIT_FRAMES = 600
 FRLG_OAKS_LAB_MAP_ID = 1027
@@ -75,6 +84,70 @@ def interaction_target_for_press(
     )
 
 
+def _extract_control_and_text(
+    st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
+) -> tuple[str | None, str]:
+    ctrl = st_dict.get("control")
+    if not isinstance(ctrl, str) or not ctrl:
+        ctrl = classify_control(dict(pk_dict), dict(st_dict))
+    raw_text = st_dict.get("screen_text")
+    text = raw_text if isinstance(raw_text, str) else ""
+    return ctrl, text
+
+
+def _extract_frame(
+    state: Mapping[str, Any], status: Mapping[str, Any]
+) -> int | None:
+    raw = state.get("frame")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    raw_status = status.get("frame")
+    if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+        return raw_status
+    return None
+
+
+def _is_plain_dialogue(
+    st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
+) -> bool:
+    ctrl, _text = _extract_control_and_text(st_dict, pk_dict)
+    in_battle = bool(st_dict.get("battle")) or bool(pk_dict.get("in_battle")) or ctrl == "BATTLE"
+    return ctrl == "DIALOGUE" and st_dict.get("menu") is None and not in_battle
+
+
+def _is_free_overworld(
+    st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
+) -> bool:
+    ctrl, text = _extract_control_and_text(st_dict, pk_dict)
+    in_battle = bool(st_dict.get("battle")) or bool(pk_dict.get("in_battle")) or ctrl == "BATTLE"
+    return (
+        ctrl in {"OVERWORLD", "FREE"}
+        and not in_battle
+        and st_dict.get("menu") is None
+        and not text.strip()
+    )
+
+
+def _is_empty_transition(
+    st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
+) -> bool:
+    ctrl, text = _extract_control_and_text(st_dict, pk_dict)
+    if ctrl not in {"DIALOGUE", "BATTLE"}:
+        return False
+    if text.strip():
+        return False
+    if st_dict.get("menu") is not None:
+        return False
+    if (
+        battle_action_menu_open(pk_dict)
+        or safari_battle_menu_open(pk_dict)
+        or battle_move_menu_open(pk_dict)
+        or two_option_menu_ready(pk_dict)
+    ):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class RawActionEnv:
     state: Callable[[], dict[str, Any]]
@@ -96,6 +169,8 @@ class RawActionEnv:
     party_count: Callable[[], int] | None = None
     tool_goto: Callable[[int, int], dict[str, Any]] | None = None
     tool_goto_adjacent: Callable[[int, int], dict[str, Any]] | None = None
+    should_stop: Callable[[], bool] = lambda: False
+    eval_mode: Callable[[], bool] = lambda: False
 
 
 class RawActionController:
@@ -108,9 +183,45 @@ class RawActionController:
         return raw_party_count(self._env.state())
 
     def tool_press(self, buttons: list[str]) -> dict[str, Any]:
-        start_map = self._env.status().get("map_id")
+        return self._press_buttons(buttons, settle=self._env.eval_mode())
+
+    def _press_buttons(
+        self, buttons: list[str], *, settle: bool
+    ) -> dict[str, Any]:
+        eval_mode = self._env.eval_mode()
+        if eval_mode:
+            start_state = self._env.state()
+            start_status_raw = start_state.get("status")
+            start_status = (
+                dict(start_status_raw)
+                if isinstance(start_status_raw, Mapping)
+                else self._env.status()
+            )
+            start_map = start_status.get("map_id")
+            start_pk_raw = start_state.get("pokemon")
+            start_pk = (
+                dict(start_pk_raw) if isinstance(start_pk_raw, Mapping) else {}
+            )
+            started_in_dialogue = _is_plain_dialogue(start_status, start_pk)
+        else:
+            start_map = self._env.status().get("map_id")
+            started_in_dialogue = False
         capped = buttons[:MAX_PRESS_BUTTONS]
-        for button in capped:
+        pressed: list[str] = []
+        stopped_reason: str | None = None
+        for idx, button in enumerate(capped):
+            button_started_in_dialogue = False
+            if started_in_dialogue:
+                cur_state = self._env.state()
+                cur_st_raw = cur_state.get("status")
+                cur_st = (
+                    dict(cur_st_raw)
+                    if isinstance(cur_st_raw, Mapping)
+                    else self._env.status()
+                )
+                cur_pk_raw = cur_state.get("pokemon")
+                cur_pk = dict(cur_pk_raw) if isinstance(cur_pk_raw, Mapping) else {}
+                button_started_in_dialogue = _is_plain_dialogue(cur_st, cur_pk)
             before_snap = None
             try:
                 before_snap = self._env.perception_snapshot()
@@ -124,6 +235,7 @@ class RawActionController:
                 learn_wall = button in DELTA and self._env.overworld_movement_attempt()
                 talking = button == "A" and self._env.overworld_movement_attempt()
                 self._env.press(button)
+                pressed.append(button)
                 self._env.sequence([{"type": "wait", "frames": PRESS_SETTLE_FRAMES}])
                 after_status = self._env.status()
                 after_map = after_status.get("map_id")
@@ -143,26 +255,23 @@ class RawActionController:
                     if learn_wall:
                         self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
                     self._env.record_taken_warp(status_before, before_xy, direction)
-                    continue
-                self._env.record_taken_warp(status_before, before_xy, direction)
-                if self._env.status().get("map_id") != before_map:
-                    if learn_wall:
-                        self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
-                    continue
-                if not learn_wall:
-                    continue
-                after_xy = self._env.position(after_status)
-                if after_xy != before_xy:
-                    self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
-                    continue
-                if facing_before == button:
-                    self._env.record_wall(
-                        before_map,
-                        before_xy[0],
-                        before_xy[1],
-                        button,
-                        status_before,
-                    )
+                else:
+                    self._env.record_taken_warp(status_before, before_xy, direction)
+                    if self._env.status().get("map_id") != before_map:
+                        if learn_wall:
+                            self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
+                    elif learn_wall:
+                        after_xy = self._env.position(after_status)
+                        if after_xy != before_xy:
+                            self._env.forget_wall(before_map, before_xy[0], before_xy[1], button)
+                        elif facing_before == button:
+                            self._env.record_wall(
+                                before_map,
+                                before_xy[0],
+                                before_xy[1],
+                                button,
+                                status_before,
+                            )
             finally:
                 self._env.record_tile_visit(None)
                 if before_snap is not None:
@@ -175,11 +284,44 @@ class RawActionController:
                         )
                     except Exception:
                         pass
-        after = self._env.status()
+            if (
+                started_in_dialogue
+                and button in {"A", "B"}
+                and button_started_in_dialogue
+                and idx + 1 < len(capped)
+                and capped[idx + 1] == "A"
+            ):
+                check_state = self._env.state()
+                check_st_raw = check_state.get("status")
+                check_st = (
+                    dict(check_st_raw)
+                    if isinstance(check_st_raw, Mapping)
+                    else self._env.status()
+                )
+                check_pk_raw = check_state.get("pokemon")
+                check_pk = (
+                    dict(check_pk_raw) if isinstance(check_pk_raw, Mapping) else {}
+                )
+                if _is_free_overworld(check_st, check_pk):
+                    stopped_reason = "dialogue_closed"
+                    break
+        if settle:
+            after_state = self._env.state()
+            after_status_raw = after_state.get("status")
+            after_status_dict = (
+                dict(after_status_raw)
+                if isinstance(after_status_raw, Mapping)
+                else self._env.status()
+            )
+            _settled_state, after = self._drain_and_settle_after_press(
+                after_state, after_status_dict
+            )
+        else:
+            after = self._env.status()
         self._env.record_tile_visit(after)
         x, y = self._env.position(after)
-        return {
-            "pressed": capped,
+        result: dict[str, Any] = {
+            "pressed": pressed,
             "position": {
                 "x": x,
                 "y": y,
@@ -189,6 +331,9 @@ class RawActionController:
             "entered_new_map": after.get("map_id") != start_map,
             "in_battle": bool(after.get("battle")),
         }
+        if stopped_reason is not None:
+            result["stopped_reason"] = stopped_reason
+        return result
 
     def tool_wait(self, frames: int = DEFAULT_WAIT_FRAMES) -> dict[str, Any]:
         start_map = self._env.status().get("map_id")
@@ -260,17 +405,13 @@ class RawActionController:
             if isinstance(facing_raw, str) and facing_raw
             else self._env.facing_direction()
         )
-        in_front = st.get("in_front")
-        if in_front is None and facing is not None and isinstance(ax, int) and isinstance(ay, int):
-            objs = st.get("objects") if isinstance(st.get("objects"), list) else []
-            bg_objs = st.get("bg_objects") if isinstance(st.get("bg_objects"), list) else []
-            in_front = in_front_target(
-                x=ax,
-                y=ay,
-                facing=facing,
-                objects=objs,
-                bg_objects=bg_objs,
-            )
+        in_front = resolve_in_front(
+            st,
+            ax,
+            ay,
+            facing,
+            include_cut_trees=self._env.eval_mode(),
+        )
         control = st.get("control")
         if not isinstance(control, str) or not control:
             control = classify_control(pk, st)
@@ -298,21 +439,50 @@ class RawActionController:
             payload["error"] = error
         return payload
 
+    def _drain_empty_transition(
+        self,
+        state: dict[str, Any],
+        status: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        pokemon_raw = state.get("pokemon")
+        pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+        if self._env.should_stop() or not _is_empty_transition(status, pk):
+            return state, status
+
+        prev_frame = _extract_frame(state, status)
+        no_frame_polls = 0
+        for _ in range(EMPTY_TRANSITION_MAX_POLLS):
+            if self._env.should_stop():
+                break
+            self._env.sequence([{"type": "wait", "frames": EMPTY_TRANSITION_STEP_FRAMES}])
+            state = self._env.state()
+            status_raw = state.get("status")
+            status = (
+                dict(status_raw)
+                if isinstance(status_raw, Mapping)
+                else self._env.status()
+            )
+            pokemon_raw = state.get("pokemon")
+            pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+            if not _is_empty_transition(status, pk):
+                break
+            cur_frame = _extract_frame(state, status)
+            if cur_frame is not None:
+                if prev_frame is not None and cur_frame == prev_frame:
+                    break
+                prev_frame = cur_frame
+                no_frame_polls = 0
+            else:
+                no_frame_polls += 1
+                if no_frame_polls >= 2:
+                    break
+        return state, status
+
     def _settle_interact_dialogue(
         self,
         state: dict[str, Any],
         status: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        def _extract_mode(
-            st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
-        ) -> tuple[str | None, str]:
-            ctrl = st_dict.get("control")
-            if not isinstance(ctrl, str) or not ctrl:
-                ctrl = classify_control(dict(pk_dict), dict(st_dict))
-            raw_text = st_dict.get("screen_text")
-            text = raw_text if isinstance(raw_text, str) else ""
-            return ctrl, text
-
         def _is_dialogue_active(
             st_dict: Mapping[str, Any],
             pk_dict: Mapping[str, Any],
@@ -323,18 +493,25 @@ class RawActionController:
                 return False
             if st_dict.get("menu") is not None or ctrl == "MENU":
                 return False
-            if ctrl == "OVERWORLD":
+            if ctrl in {"OVERWORLD", "FREE"}:
                 return False
             return ctrl == "DIALOGUE" or bool(text.strip())
 
         pokemon_raw = state.get("pokemon")
         pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
-        ctrl, last_text = _extract_mode(status, pk)
-        if not _is_dialogue_active(status, pk, ctrl, last_text) or "▼" in last_text:
+        ctrl, last_text = _extract_control_and_text(status, pk)
+        if (
+            self._env.should_stop()
+            or not last_text.strip()
+            or not _is_dialogue_active(status, pk, ctrl, last_text)
+            or "▼" in last_text
+        ):
             return state, status
 
         stable = 0
         for _ in range(INTERACT_SETTLE_MAX_POLLS):
+            if self._env.should_stop():
+                break
             self._env.sequence([{"type": "wait", "frames": INTERACT_SETTLE_STEP_FRAMES}])
             state = self._env.state()
             status_raw = state.get("status")
@@ -345,7 +522,7 @@ class RawActionController:
             )
             pokemon_raw = state.get("pokemon")
             pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
-            ctrl, cur_text = _extract_mode(status, pk)
+            ctrl, cur_text = _extract_control_and_text(status, pk)
             if not _is_dialogue_active(status, pk, ctrl, cur_text) or "▼" in cur_text:
                 break
             if cur_text == last_text:
@@ -355,6 +532,15 @@ class RawActionController:
             else:
                 stable = 0
                 last_text = cur_text
+        return state, status
+
+    def _drain_and_settle_after_press(
+        self,
+        state: dict[str, Any],
+        status: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        state, status = self._drain_empty_transition(state, status)
+        state, status = self._settle_interact_dialogue(state, status)
         return state, status
 
     def tool_interact(
@@ -485,7 +671,7 @@ class RawActionController:
                     goto_result=goto_result,
                 )
 
-        self.tool_press(["A"])
+        self._press_buttons(["A"], settle=False)
         after_state = self._env.state()
         after_status_raw = after_state.get("status")
         after_status = (
@@ -493,7 +679,7 @@ class RawActionController:
             if isinstance(after_status_raw, Mapping)
             else self._env.status()
         )
-        after_state, after_status = self._settle_interact_dialogue(
+        after_state, after_status = self._drain_and_settle_after_press(
             after_state, after_status
         )
         return self._interact_payload(

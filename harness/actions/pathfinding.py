@@ -30,6 +30,8 @@ FACING_DIRECTIONS: dict[int, str] = {
     0x0C: "RIGHT",
 }
 MAX_UNEXPLORED_EDGES = 8
+VISIBLE_CUT_TREE_RADIUS = 4
+MAX_VISIBLE_CUT_TREES = 6
 
 CollisionConstraints = tuple[
     set[str],
@@ -355,6 +357,71 @@ def cut_tree_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
     return False
 
 
+def visible_cut_trees(
+    status: Mapping[str, Any],
+    x: Any,
+    y: Any,
+    *,
+    radius: int = VISIBLE_CUT_TREE_RADIUS,
+    cap: int = MAX_VISIBLE_CUT_TREES,
+) -> list[tuple[int, int]]:
+    if not isinstance(x, int) or not isinstance(y, int) or radius < 0 or cap <= 0:
+        return []
+    lo_x = max(0, x - radius)
+    hi_x = x + radius
+    lo_y = max(0, y - radius)
+    hi_y = y + radius
+    collision = status.get("collision")
+    if isinstance(collision, dict):
+        width, height = collision.get("width"), collision.get("height")
+        if isinstance(width, int) and width > 0:
+            hi_x = min(width - 1, hi_x)
+        if isinstance(height, int) and height > 0:
+            hi_y = min(height - 1, hi_y)
+    if lo_x > hi_x or lo_y > hi_y:
+        return []
+    candidates: set[tuple[int, int]] = set()
+    if isinstance(collision, dict):
+        for tile in collision.get("cut_trees") or []:
+            tx: Any = None
+            ty: Any = None
+            if isinstance(tile, (list, tuple)) and len(tile) >= 2:
+                tx, ty = tile[0], tile[1]
+            elif isinstance(tile, dict):
+                tx, ty = tile.get("x"), tile.get("y")
+            if (
+                isinstance(tx, int)
+                and not isinstance(tx, bool)
+                and isinstance(ty, int)
+                and not isinstance(ty, bool)
+                and lo_x <= tx <= hi_x
+                and lo_y <= ty <= hi_y
+            ):
+                candidates.add((tx, ty))
+    raw_bg = status.get("bg_objects")
+    if isinstance(raw_bg, list):
+        for item in raw_bg:
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") not in {"cut_tree", "bush"}:
+                continue
+            tx, ty = item.get("x"), item.get("y")
+            if (
+                isinstance(tx, int)
+                and not isinstance(tx, bool)
+                and isinstance(ty, int)
+                and not isinstance(ty, bool)
+                and lo_x <= tx <= hi_x
+                and lo_y <= ty <= hi_y
+            ):
+                candidates.add((tx, ty))
+    ordered = sorted(
+        candidates,
+        key=lambda tile: (abs(tile[0] - x) + abs(tile[1] - y), tile[1], tile[0]),
+    )
+    return ordered[:cap]
+
+
 def solid_goto_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
     """True when (tx, ty) is a sprite, object, or impassable background tile."""
     occupied = occupied_object_tiles(status)
@@ -632,7 +699,9 @@ __all__ = [
     "DELTA",
     "FACING_DIRECTIONS",
     "MAX_UNEXPLORED_EDGES",
+    "MAX_VISIBLE_CUT_TREES",
     "OPPOSITE_DIRECTION",
+    "VISIBLE_CUT_TREE_RADIUS",
     "astar",
     "bg_pc_tile",
     "blocked_by_object",
@@ -659,6 +728,7 @@ __all__ = [
     "sprite_occupied_edges",
     "step_destination",
     "unexplored_edges",
+    "visible_cut_trees",
     "walk_steps",
     "warp_tiles",
 ]

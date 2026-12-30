@@ -18,6 +18,13 @@ from harness.actions.navigation import (
     text_box_holds_control,
     warp_in_progress,
 )
+from harness.actions.pathfinding import (
+    DELTA,
+    cut_tree_tile,
+    object_on_tile,
+    visible_cut_trees,
+    warp_tiles,
+)
 from harness.actions.registry import (
     _BUTTON_RE,
     _NOTE_CALL_RE,
@@ -147,9 +154,14 @@ def format_active_menu_line(menu: Mapping[str, Any] | None) -> str | None:
 
 
 def format_visible_objects(
-    status: Mapping[str, Any], x: Any, y: Any
+    status: Mapping[str, Any],
+    x: Any,
+    y: Any,
+    *,
+    include_cut_trees: bool = False,
 ) -> list[str]:
     lines: list[str] = []
+    seen_tiles: set[tuple[int, int]] = set()
     raw = status.get("objects")
     objects: list[dict[str, Any]] = []
     if isinstance(raw, list):
@@ -171,8 +183,10 @@ def format_visible_objects(
         objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
     for obj in objects[:MAX_VISIBLE_OBJECTS]:
         motion = "stationary" if obj.get("stationary") else "moving"
-        line = f"- {sprite_observation_label(obj)} at ({obj['x']},{obj['y']}), {motion}"
-        direction = adjacent_direction(x, y, int(obj["x"]), int(obj["y"]))
+        ox, oy = int(obj["x"]), int(obj["y"])
+        seen_tiles.add((ox, oy))
+        line = f"- {sprite_observation_label(obj)} at ({ox},{oy}), {motion}"
+        direction = adjacent_direction(x, y, ox, oy)
         if direction:
             line += f", adjacent {direction}"
         lines.append(line)
@@ -184,6 +198,8 @@ def format_visible_objects(
                 continue
             bx, by = item.get("x"), item.get("y")
             if isinstance(bx, int) and isinstance(by, int):
+                if include_cut_trees and item.get("kind") in {"cut_tree", "bush"}:
+                    continue
                 bg_objects.append(item)
     if isinstance(x, int) and isinstance(y, int):
         bg_objects.sort(
@@ -199,11 +215,24 @@ def format_visible_objects(
         kind = obj.get("kind")
         if kind not in {"sign", "PC/computer", "bookshelf", "interactable", "exit"}:
             kind = "interactable"
-        line = f"- {kind} at ({obj['x']},{obj['y']})"
-        direction = adjacent_direction(x, y, int(obj["x"]), int(obj["y"]))
+        bx, by = int(obj["x"]), int(obj["y"])
+        seen_tiles.add((bx, by))
+        line = f"- {kind} at ({bx},{by})"
+        direction = adjacent_direction(x, y, bx, by)
         if direction:
             line += f", adjacent {direction}"
         lines.append(line)
+    if include_cut_trees:
+        warps = warp_tiles(status)
+        for tx, ty in visible_cut_trees(status, x, y):
+            if (tx, ty) in seen_tiles or (tx, ty) in warps:
+                continue
+            seen_tiles.add((tx, ty))
+            line = f"- cuttable tree at ({tx},{ty})"
+            direction = adjacent_direction(x, y, tx, ty)
+            if direction:
+                line += f", adjacent {direction}"
+            lines.append(line)
     return lines
 
 
@@ -273,32 +302,74 @@ def resolve_control(
     return classify_control(dict(pokemon), dict(status))
 
 
+def _non_cut_bg_object_on_tile(
+    status: Mapping[str, Any], tx: int, ty: int
+) -> bool:
+    raw_bg = status.get("bg_objects")
+    if not isinstance(raw_bg, list):
+        return False
+    for item in raw_bg:
+        if not isinstance(item, dict):
+            continue
+        if item.get("x") == tx and item.get("y") == ty:
+            if item.get("kind") not in {"cut_tree", "bush"}:
+                return True
+    return False
+
+
 def resolve_in_front(
     status: Mapping[str, Any],
     x: Any,
     y: Any,
     facing: str | None,
+    *,
+    include_cut_trees: bool = False,
 ) -> str | None:
     raw = status.get("in_front")
     if isinstance(raw, str) and raw:
-        return raw
-    objects = status.get("objects") if isinstance(status.get("objects"), list) else []
-    bg_objects = (
-        status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
-    )
-    return in_front_target(
-        x=x,
-        y=y,
-        facing=facing,
-        objects=objects,
-        bg_objects=bg_objects,
-    )
+        front: str | None = raw
+    else:
+        objects = status.get("objects") if isinstance(status.get("objects"), list) else []
+        bg_objects = (
+            status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
+        )
+        front = in_front_target(
+            x=x,
+            y=y,
+            facing=facing,
+            objects=objects,
+            bg_objects=bg_objects,
+        )
+    if (
+        include_cut_trees
+        and isinstance(x, int)
+        and isinstance(y, int)
+        and facing in DELTA
+    ):
+        dx, dy = DELTA[facing]
+        fx, fy = x + dx, y + dy
+        if (
+            front
+            in {
+                f"tile ({fx},{fy})",
+                f"cut_tree at ({fx},{fy})",
+                f"bush at ({fx},{fy})",
+            }
+            and object_on_tile(status, (fx, fy)) is None
+            and not _non_cut_bg_object_on_tile(status, fx, fy)
+            and (fx, fy) not in warp_tiles(status)
+            and cut_tree_tile(status, fx, fy)
+        ):
+            return f"cuttable tree at ({fx},{fy})"
+    return front
 
 
 def build_perception_log_fields(
     state: Mapping[str, Any],
     status: Mapping[str, Any],
     last_input_line: str | None = None,
+    *,
+    include_cut_trees: bool = False,
 ) -> dict[str, Any]:
     pokemon = state.get("pokemon") or {}
     live = state.get("status") or status
@@ -310,6 +381,16 @@ def build_perception_log_fields(
     if facing:
         fields["facing"] = facing
     front = live.get("in_front")
+    if include_cut_trees and isinstance(front, str) and front:
+        resolved = resolve_in_front(
+            live,
+            pokemon.get("x"),
+            pokemon.get("y"),
+            facing,
+            include_cut_trees=True,
+        )
+        if isinstance(resolved, str) and resolved:
+            front = resolved
     if isinstance(front, str) and front:
         fields["in_front"] = front
     screen_text = live.get("screen_text")
@@ -328,6 +409,7 @@ def build_perception_snapshot(
     *,
     objective: Any = None,
     fallback_objective_key: str = "",
+    include_cut_trees: bool = False,
 ) -> dict[str, Any]:
     status = state.get("status") or {}
     pokemon = state.get("pokemon") or {}
@@ -349,7 +431,13 @@ def build_perception_snapshot(
     bg_objects = (
         status.get("bg_objects") if isinstance(status.get("bg_objects"), list) else []
     )
-    front = resolve_in_front(status, pokemon.get("x"), pokemon.get("y"), facing)
+    front = resolve_in_front(
+        status,
+        pokemon.get("x"),
+        pokemon.get("y"),
+        facing,
+        include_cut_trees=include_cut_trees,
+    )
     front_id = (
         status.get("in_front_id") if isinstance(status.get("in_front_id"), str) else ""
     )
@@ -470,6 +558,7 @@ class ObserverEnv:
     last_input_line: Callable[[], str | None] = lambda: None
     format_interaction_lines: Callable[[], list[str]] = lambda: []
     goto_history_outcome: Callable[[dict[str, Any]], str] = goto_history_outcome
+    include_cut_trees: Callable[[], bool] = lambda: False
 
 
 class ObservationBuilder:
@@ -506,7 +595,13 @@ class ObservationBuilder:
             lines.append(f"CONTROL: {control}")
         facing = facing_name(pokemon.get("facing"))
         if facing:
-            front = resolve_in_front(status, x, y, facing)
+            front = resolve_in_front(
+                status,
+                x,
+                y,
+                facing,
+                include_cut_trees=self._env.include_cut_trees(),
+            )
             if front:
                 lines.append(f"FACING: {facing} | IN FRONT: {front}")
             else:
@@ -534,6 +629,7 @@ class ObservationBuilder:
             self._env.state(),
             status,
             self._env.last_input_line(),
+            include_cut_trees=self._env.include_cut_trees(),
         )
 
     def perception_snapshot(self) -> dict[str, Any]:
@@ -547,6 +643,7 @@ class ObservationBuilder:
             state,
             objective=objective,
             fallback_objective_key=self._env.notes_objective_key(),
+            include_cut_trees=self._env.include_cut_trees(),
         )
 
     def observation_text(
@@ -646,8 +743,12 @@ class ObservationBuilder:
             self._env.emit_safe(
                 "reachability", self._env.reachability_event(status, x, y, nav)
             )
-        visible_fn = self._env.format_visible_objects or format_visible_objects
-        object_lines = visible_fn(status, x, y)
+        if self._env.format_visible_objects is not None:
+            object_lines = self._env.format_visible_objects(status, x, y)
+        else:
+            object_lines = format_visible_objects(
+                status, x, y, include_cut_trees=self._env.include_cut_trees()
+            )
         if object_lines:
             lines.append("VISIBLE OBJECTS:")
             lines.extend(object_lines)
