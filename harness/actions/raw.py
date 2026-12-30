@@ -13,6 +13,8 @@ VALID_BUTTONS: frozenset[str] = frozenset(
 )
 MAX_PRESS_BUTTONS = 6
 PRESS_SETTLE_FRAMES = 30
+INTERACT_SETTLE_STEP_FRAMES = 10
+INTERACT_SETTLE_MAX_POLLS = 6
 DEFAULT_WAIT_FRAMES = 30
 MAX_WAIT_FRAMES = 600
 FRLG_OAKS_LAB_MAP_ID = 1027
@@ -296,6 +298,65 @@ class RawActionController:
             payload["error"] = error
         return payload
 
+    def _settle_interact_dialogue(
+        self,
+        state: dict[str, Any],
+        status: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        def _extract_mode(
+            st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
+        ) -> tuple[str | None, str]:
+            ctrl = st_dict.get("control")
+            if not isinstance(ctrl, str) or not ctrl:
+                ctrl = classify_control(dict(pk_dict), dict(st_dict))
+            raw_text = st_dict.get("screen_text")
+            text = raw_text if isinstance(raw_text, str) else ""
+            return ctrl, text
+
+        def _is_dialogue_active(
+            st_dict: Mapping[str, Any],
+            pk_dict: Mapping[str, Any],
+            ctrl: str | None,
+            text: str,
+        ) -> bool:
+            if st_dict.get("battle") or bool(pk_dict.get("in_battle")) or ctrl == "BATTLE":
+                return False
+            if st_dict.get("menu") is not None or ctrl == "MENU":
+                return False
+            if ctrl == "OVERWORLD":
+                return False
+            return ctrl == "DIALOGUE" or bool(text.strip())
+
+        pokemon_raw = state.get("pokemon")
+        pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+        ctrl, last_text = _extract_mode(status, pk)
+        if not _is_dialogue_active(status, pk, ctrl, last_text) or "▼" in last_text:
+            return state, status
+
+        stable = 0
+        for _ in range(INTERACT_SETTLE_MAX_POLLS):
+            self._env.sequence([{"type": "wait", "frames": INTERACT_SETTLE_STEP_FRAMES}])
+            state = self._env.state()
+            status_raw = state.get("status")
+            status = (
+                dict(status_raw)
+                if isinstance(status_raw, Mapping)
+                else self._env.status()
+            )
+            pokemon_raw = state.get("pokemon")
+            pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+            ctrl, cur_text = _extract_mode(status, pk)
+            if not _is_dialogue_active(status, pk, ctrl, cur_text) or "▼" in cur_text:
+                break
+            if cur_text == last_text:
+                stable += 1
+                if stable >= 2:
+                    break
+            else:
+                stable = 0
+                last_text = cur_text
+        return state, status
+
     def tool_interact(
         self,
         x: int | None = None,
@@ -431,6 +492,9 @@ class RawActionController:
             dict(after_status_raw)
             if isinstance(after_status_raw, Mapping)
             else self._env.status()
+        )
+        after_state, after_status = self._settle_interact_dialogue(
+            after_state, after_status
         )
         return self._interact_payload(
             ok=True,

@@ -604,6 +604,17 @@ def _box_cursor_counts(
     return solid, hollow
 
 
+def _box_has_down_arrow(
+    tiles: list[int] | bytes, box: tuple[int, int, int, int]
+) -> bool:
+    top, left, bottom, right = box
+    for row in range(top + 1, bottom):
+        for col in range(left + 1, right):
+            if _tile_at(tiles, row, col) == TILE_DOWN_ARROW:
+                return True
+    return False
+
+
 def _box_contains_point(
     box: tuple[int, int, int, int], y: int | None, x: int | None
 ) -> bool:
@@ -611,6 +622,51 @@ def _box_contains_point(
         return False
     top, left, bottom, right = box
     return top < y < bottom and left < x < right
+
+
+def _find_active_scrolling_list_box(
+    tiles: list[int] | bytes,
+    boxes: list[tuple[int, int, int, int]],
+    pokemon: dict[str, Any],
+) -> tuple[int, int, int, int] | None:
+    top_y = _label_int(pokemon, "top_menu_y")
+    top_x = _label_int(pokemon, "top_menu_x")
+    list_menu_id = _label_int(pokemon, "list_menu_id")
+    for box in reversed(boxes):
+        if not _is_scrolling_list_layout(box, pokemon):
+            continue
+        _, hollow = _box_cursor_counts(tiles, box)
+        if hollow > 0:
+            if not _box_contains_point(box, top_y, top_x):
+                continue
+            if any(
+                other != box and _box_has_down_arrow(tiles, other)
+                for other in boxes
+            ):
+                continue
+        items, _, _ = _extract_box_menu(tiles, box, pokemon)
+        if not items:
+            continue
+        upper_items = [item.upper() for item in items]
+        has_price = any("¥" in item for item in items)
+        has_cancel = any(item == "CANCEL" for item in upper_items)
+        if has_price and list_menu_id in {None, LIST_MENU_PRICED_ITEM}:
+            return box
+        if not _box_contains_point(box, top_y, top_x):
+            continue
+        if list_menu_id == LIST_MENU_PRICED_ITEM and (has_price or has_cancel):
+            return box
+        if list_menu_id == LIST_MENU_ITEM and (
+            any("×" in item for item in items) or has_cancel
+        ):
+            return box
+        if list_menu_id == LIST_MENU_PC_POKEMON and (
+            any("LV" in item or ":L" in item for item in upper_items) or has_cancel
+        ):
+            return box
+        if list_menu_id == LIST_MENU_MOVES:
+            return box
+    return None
 
 
 def _extract_box_menu(
@@ -656,7 +712,14 @@ def _extract_box_menu(
         cursor = hollow_index
     else:
         raw_cursor = _label_int(pokemon, "menu_state")
-        cursor = raw_cursor if raw_cursor is not None and raw_cursor >= 0 else 0
+        if raw_cursor is None:
+            raw_cursor = _label_int(pokemon, "current_menu_item")
+        if raw_cursor is not None and items:
+            cursor = max(0, min(raw_cursor, len(items) - 1))
+        elif raw_cursor is not None and raw_cursor >= 0:
+            cursor = raw_cursor
+        else:
+            cursor = 0
     selected = items[cursor] if 0 <= cursor < len(items) else ""
     return items, cursor, selected
 
@@ -894,12 +957,20 @@ def decode_menu_state(
             (box for box in boxes if box[0] == 0 and box[1] == START_MENU_BOX_LEFT),
             None,
         )
-    elif two_option_menu_ready(pokemon) or shop_menu_open(pokemon):
+    elif two_option_menu_ready(pokemon):
         matching = [box for box in boxes if _box_contains_point(box, top_y, top_x)]
         if matching:
             active_box = matching[-1]
         elif boxes:
             active_box = min(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+    else:
+        active_box = _find_active_scrolling_list_box(tiles, boxes, pokemon)
+        if active_box is None and shop_menu_open(pokemon):
+            matching = [box for box in boxes if _box_contains_point(box, top_y, top_x)]
+            if matching:
+                active_box = matching[-1]
+            elif boxes:
+                active_box = min(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
 
     if active_box is None:
         if two_option_menu_ready(pokemon):

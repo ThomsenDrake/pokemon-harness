@@ -1343,3 +1343,41 @@ def test_history_summary_shows_yes_no() -> None:
         ]
     )
     assert summary == 'battle_move("slot":1) -> yes_no'
+
+
+def test_battle_move_dismisses_trainer_no_run_dialogue_with_stale_action_menu_ram() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action")
+    game.phase = "text"
+    game.text_box_id = TEXT_BOX_MESSAGE
+    game.ram[W_TOP_MENU_ITEM_Y] = ACTION_MENU_Y
+    game.ram[W_TOP_MENU_ITEM_X] = ACTION_MENU_RIGHT_X
+    game.ram[W_CURRENT_MENU_ITEM] = 1
+    game.ram[W_MAX_MENU_ITEM] = 1
+
+    orig_state = game.state
+
+    def trainer_state() -> dict:
+        snap = orig_state()
+        if snap["status"].get("battle"):
+            snap["status"]["battle"]["kind"] = "trainer"
+        if game.phase == "text":
+            snap["status"]["screen_text"] = "No! There's no / running from a / trainer battle! ▼"
+        return snap
+
+    assert agent._battle_phase(trainer_state()) == "text"
+
+    with (
+        patch.object(agent, "state", side_effect=trainer_state),
+        patch.object(agent, "press", side_effect=game.press),
+        patch.object(agent, "sequence", return_value={"ok": True}),
+    ):
+        result = agent._tool_battle_move(1)
+
+    assert "error" not in result
+    assert game.presses[0] == "A"
+    assert "LEFT" not in game.presses
+    assert game.selected_name == "Tackle"
+    assert game.pp[0] == 34
+    assert game.move_confirms == 1
+

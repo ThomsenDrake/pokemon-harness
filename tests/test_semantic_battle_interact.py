@@ -1338,3 +1338,65 @@ def test_regression_9_eval_prompt_and_schemas_omit_semantic_tools_when_disabled(
     assert m_disabled["system_prompt_sha256"] != m_enabled["system_prompt_sha256"]
     assert m_disabled["tool_schemas_sha256"] != m_enabled["tool_schemas_sha256"]
     assert m_disabled["comparability_hash"] != m_enabled["comparability_hash"]
+
+
+def test_regression_10_interact_settles_printing_dialogue_with_zero_extra_presses() -> None:
+    frames_seen: list[int] = []
+    stages = [
+        "Those",
+        "Those are POKé BALLs",
+        "Those are POKé BALLs",
+        "Those are POKé BALLs",
+    ]
+    stage_idx = 0
+
+    def start_print(game: _FakeOverworldGame) -> None:
+        game.control = "DIALOGUE"
+        game.screen_text = stages[0]
+
+    game = _FakeOverworldGame(on_press_a=start_print)
+
+    def advance_sequence(steps: list[dict[str, Any]]) -> None:
+        nonlocal stage_idx
+        for step in steps:
+            if step.get("type") == "wait":
+                frames_seen.append(int(step.get("frames") or 0))
+        if game.control == "DIALOGUE" and len(frames_seen) > 1:
+            if stage_idx + 1 < len(stages):
+                stage_idx += 1
+                game.screen_text = stages[stage_idx]
+
+    game.sequence = advance_sequence  # type: ignore[method-assign]
+    ctrl, _ = _make_raw_for_interact(game)
+    res = ctrl.tool_interact()
+
+    assert res["ok"] is True
+    assert res["control"] == "DIALOGUE"
+    assert res["screen_text"] == "Those are POKé BALLs"
+    assert game.presses == ["A"]
+    assert len(frames_seen) == 4
+
+    arrow_waits: list[int] = []
+
+    def start_arrow_print(g: _FakeOverworldGame) -> None:
+        g.control = "DIALOGUE"
+        g.screen_text = "The SAVE o"
+
+    arrow_game = _FakeOverworldGame(on_press_a=start_arrow_print)
+
+    def advance_to_arrow(steps: list[dict[str, Any]]) -> None:
+        for step in steps:
+            if step.get("type") == "wait":
+                arrow_waits.append(int(step.get("frames") or 0))
+        if arrow_game.control == "DIALOGUE" and len(arrow_waits) == 2:
+            arrow_game.screen_text = "The SAVE option is on the MENU screen. ▼"
+
+    arrow_game.sequence = advance_to_arrow  # type: ignore[method-assign]
+    arrow_ctrl, _ = _make_raw_for_interact(arrow_game)
+    arrow_res = arrow_ctrl.tool_interact()
+
+    assert arrow_res["ok"] is True
+    assert arrow_res["screen_text"] == "The SAVE option is on the MENU screen. ▼"
+    assert arrow_game.presses == ["A"]
+    assert len(arrow_waits) == 2
+

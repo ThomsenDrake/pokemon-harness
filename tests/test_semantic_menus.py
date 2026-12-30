@@ -8,6 +8,7 @@ from unittest.mock import patch
 from env.gamestate import read_pc_box_num
 from env.symbols import SymbolMap
 from env.text_gen1 import (
+    LIST_MENU_PRICED_ITEM,
     TILEMAP_SIZE,
     TILEMAP_WIDTH,
     classify_control,
@@ -431,7 +432,15 @@ class _FakeMenuSim:
                     if self.cursor == 0 and self.mart_selected is not None:
                         item_name, price = self.mart_selected
                         self.money -= price * self.quantity
-                        existing = next((i for i in self.bag if i["name"].upper() == item_name.upper()), None)
+                        norm_target = item_name.replace("é", "e").replace("É", "E").upper()
+                        existing = next(
+                            (
+                                i
+                                for i in self.bag
+                                if i["name"].replace("é", "e").replace("É", "E").upper() == norm_target
+                            ),
+                            None,
+                        )
                         if existing:
                             existing["quantity"] += self.quantity
                         else:
@@ -1527,4 +1536,155 @@ def test_regression_7_pc_deposit_immediate_box_full_before_deposit_list() -> Non
     assert res["party_count_before"] == 2
     assert res["party_count_after"] == 2
     assert sim.mode == "pc_bills"
+
+
+def test_regression_8_shop_list_and_buy_on_blinking_cursor_off_and_transitioning_mart() -> None:
+    tile_map: dict[str, int] = {
+        " ": 0x7F,
+        "┌": 0x79,
+        "─": 0x7A,
+        "┐": 0x7B,
+        "│": 0x7C,
+        "└": 0x7D,
+        "┘": 0x7E,
+        "▼": 0xEE,
+        "▶": 0xED,
+        "▷": 0xEC,
+        "é": 0xBA,
+        "¥": 0xF0,
+        "×": 0xF1,
+        ".": 0xE8,
+        "!": 0xE7,
+        "?": 0xE6,
+    }
+    for idx, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        tile_map[ch] = 0x80 + idx
+    for idx, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+        tile_map[ch] = 0xA0 + idx
+    for idx, ch in enumerate("0123456789"):
+        tile_map[ch] = 0xF6 + idx
+
+    def encode(text: str) -> list[int]:
+        return [tile_map[ch] for ch in text]
+
+    def draw_box(tiles: list[int], top: int, left: int, bottom: int, right: int) -> None:
+        width = right - left - 1
+        tiles[top * TILEMAP_WIDTH + left : top * TILEMAP_WIDTH + right + 1] = (
+            [0x79] + [0x7A] * width + [0x7B]
+        )
+        for r in range(top + 1, bottom):
+            tiles[r * TILEMAP_WIDTH + left : r * TILEMAP_WIDTH + right + 1] = (
+                [0x7C] + [0x7F] * width + [0x7C]
+            )
+        tiles[bottom * TILEMAP_WIDTH + left : bottom * TILEMAP_WIDTH + right + 1] = (
+            [0x7D] + [0x7A] * width + [0x7E]
+        )
+
+    def put(tiles: list[int], row: int, col: int, vals: list[int]) -> None:
+        start = row * TILEMAP_WIDTH + col
+        tiles[start : start + len(vals)] = vals
+
+    class _BlinkingMartTilemapSim(_FakeMenuSim):
+        def __init__(self) -> None:
+            super().__init__(at_mart=True, money=5000)
+            self.mart_stock = [
+                ("POKé BALL", 200),
+                ("SUPER POTION", 700),
+                ("ICE HEAL", 250),
+                ("AWAKENING", 200),
+                ("REPEL", 350),
+            ]
+            self.mode = "mart_top"
+            self.cursor = 0
+            self.buy_opening_waits = 0
+
+        def press(self, button: str) -> None:
+            was_top = self.mode == "mart_top" and button == "A" and self.cursor == 0
+            super().press(button)
+            if was_top and self.mode == "mart_buy":
+                self.buy_opening_waits = 2
+
+        def sequence(self, steps: list[dict[str, Any]]) -> None:
+            if self.buy_opening_waits > 0:
+                self.buy_opening_waits = max(0, self.buy_opening_waits - 1)
+            super().sequence(steps)
+
+        def state(self) -> dict[str, Any]:
+            snap = super().state()
+            if self.mode != "mart_buy":
+                return snap
+            tiles = [0x00] * TILEMAP_SIZE
+            if self.buy_opening_waits > 0:
+                draw_box(tiles, 12, 0, 17, 19)
+                put(tiles, 14, 1, encode("Take your time."))
+                pokemon = {
+                    **snap["pokemon"],
+                    "font_loaded": 1,
+                    "window_y": 0x00,
+                    "text_state": 0x01,
+                    "top_menu_x": 1,
+                    "top_menu_y": 2,
+                    "menu_state": 0,
+                    "max_menu_item": 2,
+                    "list_menu_id": LIST_MENU_PRICED_ITEM,
+                    "list_scroll_offset": 0,
+                }
+            else:
+                draw_box(tiles, 0, 11, 2, 19)
+                put(tiles, 1, 13, encode(f"¥{self.money}"))
+                draw_box(tiles, 2, 4, 12, 19)
+                rows = self._mart_rows()
+                visible = rows[self.scroll : self.scroll + 4]
+                for i, label in enumerate(visible):
+                    name_row = 4 + i * 2
+                    if label == "CANCEL":
+                        put(tiles, name_row, 6, encode("CANCEL"))
+                    else:
+                        item_name, price_str = label.rsplit(" ¥", 1)
+                        put(tiles, name_row, 6, encode(item_name))
+                        put(tiles, name_row + 1, 14, encode(f"¥{price_str}"))
+                if self.scroll + 4 < len(rows):
+                    tiles[11 * TILEMAP_WIDTH + 18] = 0xEE
+                draw_box(tiles, 12, 0, 17, 19)
+                put(tiles, 14, 1, encode("Take your time."))
+                pokemon = {
+                    **snap["pokemon"],
+                    "font_loaded": 1,
+                    "window_y": 0x00,
+                    "text_state": 0x01,
+                    "top_menu_x": 5,
+                    "top_menu_y": 4,
+                    "menu_state": self.cursor,
+                    "max_menu_item": min(3, max(0, len(visible) - 1)),
+                    "list_menu_id": LIST_MENU_PRICED_ITEM,
+                    "list_scroll_offset": self.scroll,
+                }
+            menu = decode_menu_state(tiles, pokemon)
+            control = classify_control(pokemon, snap["status"], tiles)
+            snap["pokemon"] = pokemon
+            snap["status"]["menu"] = menu
+            snap["status"]["control"] = control
+            snap["status"]["screen_text"] = decode_tilemap(tiles, pokemon) or None
+            return snap
+
+    sim = _BlinkingMartTilemapSim()
+    ctrl = _make_ctrl(sim)
+
+    res_list = ctrl.tool_shop("list")
+    assert res_list["ok"] is True
+    assert [entry["name"] for entry in res_list["stock"]] == [
+        "POKé BALL",
+        "SUPER POTION",
+        "ICE HEAL",
+        "AWAKENING",
+        "REPEL",
+    ]
+
+    res_buy = ctrl.tool_shop("buy", item_name="Poke Ball", quantity=5)
+    assert res_buy["ok"] is True
+    assert res_buy["quantity"] == 5
+    assert res_buy["money_before"] == 5000
+    assert res_buy["money_after"] == 4000
+    assert res_buy["bag_qty_after"] == res_buy["bag_qty_before"] + 5
+
 

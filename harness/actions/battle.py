@@ -366,7 +366,9 @@ def battle_phase(
         if label_int(pokemon, "move_menu_type") == 2:
             return "learn_move"
         return "move_select"
-    if battle_action_menu_open(pokemon):
+    if battle_action_menu_open(pokemon) and not battle_message_box_up(
+        pokemon, two_option_ready=two_option_ready
+    ):
         return "action_menu"
     if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
         if (not my_loaded) or my_hp == 0:
@@ -761,20 +763,33 @@ class BattleController:
             if self._env.should_stop():
                 return "failed"
             state = self._env.state()
+            status = state.get("status") or {}
             pokemon = state.get("pokemon") or {}
-            battle = (state.get("status") or {}).get("battle") or {}
+            battle = status.get("battle") or {}
+            menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
             phase = self.battle_phase(state)
             loaded = self.active_battle_mon_loaded(state)
+            dialogue = self._battle_message_box_up(pokemon)
+            move_menu_live = (
+                not dialogue
+                or (isinstance(menu, Mapping) and menu.get("kind") == "battle_move")
+            )
             if phase in {"ended", "blackout"}:
                 return "ended"
-            if loaded and (phase == "move_select" or battle_move_menu_open(pokemon)):
+            if loaded and move_menu_live and (
+                phase == "move_select" or battle_move_menu_open(pokemon)
+            ):
                 return "moves"
             if fight_opened:
                 if fight_committed_struggle(pokemon, battle):
                     return "struggle"
                 self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
                 continue
-            if loaded and (phase == "action_menu" or battle_action_menu_open(pokemon)):
+            if (
+                loaded
+                and not dialogue
+                and (phase == "action_menu" or battle_action_menu_open(pokemon))
+            ):
                 if label_int(pokemon, "top_menu_x") == BATTLE_ACTION_MENU_RIGHT_X:
                     self._press_battle("LEFT")
                     continue
@@ -790,19 +805,28 @@ class BattleController:
                 continue
             if phase in BATTLE_CHOICE_PHASES:
                 return "transition"
-            if phase in BATTLE_BACK_OUT_PHASES:
+            if not dialogue and phase in BATTLE_BACK_OUT_PHASES:
                 self._press_battle("B")
                 continue
-            if phase in {"intro", "text", "resolving"}:
+            if dialogue or phase in {"intro", "text", "resolving"}:
                 self._press_battle("A")
                 continue
             self._press_battle("A")
         state = self._env.state()
+        status = state.get("status") or {}
         pokemon = state.get("pokemon") or {}
-        battle = (state.get("status") or {}).get("battle") or {}
+        battle = status.get("battle") or {}
+        menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
         phase = self.battle_phase(state)
-        if self.active_battle_mon_loaded(state) and (
-            phase == "move_select" or battle_move_menu_open(pokemon)
+        dialogue = self._battle_message_box_up(pokemon)
+        move_menu_live = (
+            not dialogue
+            or (isinstance(menu, Mapping) and menu.get("kind") == "battle_move")
+        )
+        if (
+            self.active_battle_mon_loaded(state)
+            and move_menu_live
+            and (phase == "move_select" or battle_move_menu_open(pokemon))
         ):
             return "moves"
         if fight_opened and fight_committed_struggle(pokemon, battle):
