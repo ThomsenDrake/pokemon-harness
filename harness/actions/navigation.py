@@ -41,7 +41,13 @@ from harness.actions.pathfinding import (
     unexplored_edges,
     warp_tiles,
 )
-from harness.memory.world import STEP_TO_CARDINAL, WorldMemory, normalize_map_name
+from harness.memory.world import (
+    ComponentToken,
+    OPPOSITE_CARDINAL,
+    STEP_TO_CARDINAL,
+    WorldMemory,
+    normalize_map_name,
+)
 from harness.runtime.autoplay import (
     BIT_DISABLE_JOYPAD,
     BIT_EXITING_DOOR,
@@ -235,7 +241,8 @@ class NavigationController:
         self.nav_cache_key: tuple[Any, ...] | None = None
         self.nav_cache: dict[str, Any] | None = None
         self._reach_cache_key: tuple[Any, ...] | None = None
-        self._reach_cache: set[tuple[int, int]] | None = None
+        self._reach_cache: tuple[set[tuple[int, int]], bool] | None = None
+        self._reach_max_nodes: int | None = None
 
     def _pokemon_labels(
         self, snapshot: dict[str, Any] | None = None
@@ -771,6 +778,7 @@ class NavigationController:
                     dst_tile=dst_tile_xy,
                     on_discovery=self._env.on_discovery,
                 )
+                self.observe_current_component(after, ax, ay)
             return
         if self._env.status().get("map_id") == src_map:
             if not self.should_wait_for_pending_warp(src_status, src_xy, direction):
@@ -807,6 +815,8 @@ class NavigationController:
                 src_name,
                 inferred_return=True,
             )
+        if after.get("map_id") == dst_map:
+            self.observe_current_component(after, dst_x, dst_y, check_warp=False)
         self._env.on_warp_recorded(
             src_map,
             int(src_tile[0]),
@@ -1905,9 +1915,9 @@ class NavigationController:
     def outside_entry(self, map_id: Any) -> tuple[int, int, int] | None:
         return outside_entry(self._env.map_transitions(), map_id)
 
-    def current_reachable_tiles(
+    def current_reachable_state(
         self, status: dict[str, Any], x: Any, y: Any
-    ) -> set[tuple[int, int]] | None:
+    ) -> tuple[set[tuple[int, int]], bool] | None:
         if not (isinstance(x, int) and isinstance(y, int)):
             return None
         map_id = status.get("map_id")
@@ -1923,19 +1933,126 @@ class NavigationController:
             frozenset(hops.items()),
             bounds,
             warps,
+            self._reach_max_nodes,
         )
         if self._reach_cache_key == key and self._reach_cache is not None:
             return self._reach_cache
+        complete_flag: list[bool] = []
         found = reachable_tiles(
             (x, y),
             walls,
             avoid=warps,
             hops=hops,
             bounds=bounds,
+            max_nodes=self._reach_max_nodes,
+            complete_out=complete_flag,
         )
+        result = (found, bool(complete_flag and complete_flag[0]))
         self._reach_cache_key = key
-        self._reach_cache = found
-        return found
+        self._reach_cache = result
+        return result
+
+    def current_reachable_tiles(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> set[tuple[int, int]] | None:
+        state = self.current_reachable_state(status, x, y)
+        return state[0] if state is not None else None
+
+    def observe_current_component(
+        self,
+        status: dict[str, Any],
+        x: Any,
+        y: Any,
+        *,
+        pokemon: Mapping[str, Any] | None = None,
+        check_warp: bool = True,
+    ) -> bool:
+        if status.get("game_started") is False or status.get("battle"):
+            return False
+        map_id = status.get("map_id")
+        if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
+            return False
+        exits = status.get("exits") or []
+        conns = status.get("connections") or {}
+        if not exits and not conns:
+            return False
+        if not isinstance(status.get("collision"), dict):
+            return False
+        if pokemon is not None:
+            if warp_in_progress(pokemon):
+                return False
+        elif check_warp and self.warp_in_progress():
+            return False
+        state = self.current_reachable_state(status, x, y)
+        if state is None:
+            return False
+        directed_reachable, directed_complete = state
+        walls, hops, bounds = self.pathing_walls(status, map_id)
+        if bounds is None:
+            return False
+        learned = self._world.walls.get(map_id, set())
+        conn_edges: dict[str, list[tuple[int, int]]] = {}
+        if isinstance(conns, Mapping) and conns:
+            for direction in conns:
+                if not isinstance(direction, str):
+                    continue
+                cardinal = direction.strip().lower()
+                if cardinal in OPPOSITE_CARDINAL:
+                    conn_edges[cardinal] = connection_edge_tiles(
+                        status, cardinal, bounds, learned
+                    )
+
+        def _collect(tiles_set: set[tuple[int, int]]) -> tuple[set[tuple[int, int]], set[str]]:
+            w_set: set[tuple[int, int]] = set()
+            for exit_tile in exits:
+                if not isinstance(exit_tile, dict):
+                    continue
+                ex, ey = exit_tile.get("x"), exit_tile.get("y")
+                if isinstance(ex, int) and isinstance(ey, int) and (ex, ey) in tiles_set:
+                    w_set.add((ex, ey))
+            c_set = {
+                cardinal
+                for cardinal, edge_tiles in conn_edges.items()
+                if any(tile in tiles_set for tile in edge_tiles)
+            }
+            return w_set, c_set
+
+        if hops:
+            undirected_walls = walls | {f"{hx},{hy},{d}" for hx, hy, d in hops}
+            undirected_flag: list[bool] = []
+            undirected_reachable = reachable_tiles(
+                (x, y),
+                undirected_walls,
+                avoid=warp_tiles(status),
+                hops={},
+                bounds=bounds,
+                max_nodes=self._reach_max_nodes,
+                complete_out=undirected_flag,
+            )
+            undirected_complete = bool(undirected_flag and undirected_flag[0])
+            undirected_warps, undirected_conns = _collect(undirected_reachable)
+            directed_warps, directed_conns = _collect(directed_reachable)
+            one_way_tokens: set[ComponentToken] = {
+                ("warp", wx, wy) for wx, wy in (directed_warps - undirected_warps)
+            }
+            one_way_tokens.update(
+                ("conn", cardinal) for cardinal in (directed_conns - undirected_conns)
+            )
+            complete = undirected_complete and directed_complete
+        else:
+            undirected_warps, undirected_conns = _collect(directed_reachable)
+            one_way_tokens = set()
+            complete = directed_complete
+
+        if not undirected_warps and not undirected_conns:
+            return False
+        return self._world.record_component(
+            map_id,
+            warps=undirected_warps,
+            connections=undirected_conns,
+            one_way_tokens=one_way_tokens,
+            complete=complete,
+        )
 
     def format_exits(
         self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
@@ -2028,6 +2145,8 @@ class NavigationController:
                 item += self._world.warp_memory_tag(
                     map_id, ex, ey, suppress_untaken=suppress_untaken
                 )
+                if not oracle_nav:
+                    item += self._world.branch_untried_tag(map_id, ex, ey)
                 from_there = (described or {}).get("from_there") if described else ""
                 if from_there:
                     item += f"; from there: {from_there}"

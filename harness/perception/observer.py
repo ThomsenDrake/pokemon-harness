@@ -544,6 +544,9 @@ class ObserverEnv:
     nav_result: Callable[[dict[str, Any], Any, Any], dict[str, Any] | None] = (
         lambda _status, _x, _y: None
     )
+    observe_current_component: Callable[
+        [dict[str, Any], Any, Any, Mapping[str, Any] | None], Any
+    ] = lambda _status, _x, _y, _pokemon=None: None
     format_exits: Callable[
         [dict[str, Any], Any, Any, list[dict[str, Any]]], list[str]
     ] = lambda _status, _x, _y, _exits: []
@@ -773,6 +776,8 @@ class ObservationBuilder:
             lines.append("MENU: yes_no")
         exits = status.get("exits") or []
         conns = status.get("connections") or {}
+        if exits or conns:
+            self._env.observe_current_component(status, x, y, pokemon)
         nav = self._env.nav_result(status, x, y)
         if exits:
             lines.append(

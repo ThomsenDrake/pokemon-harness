@@ -44,6 +44,7 @@ DURABLE_KEYS = (
     "world",
     "warps",
     "crossed_connections",
+    "map_components",
     "tiles",
     "failed_gotos",
     "pending_goto",
@@ -399,6 +400,11 @@ def durable_payload(
             if isinstance(history.get("crossed_connections"), dict)
             else {}
         ),
+        "map_components": (
+            history.get("map_components")
+            if isinstance(history.get("map_components"), dict)
+            else {}
+        ),
         "tiles": history.get("tiles") if isinstance(history.get("tiles"), dict) else {},
         "failed_gotos": (
             history.get("failed_gotos") if isinstance(history.get("failed_gotos"), list) else []
@@ -504,6 +510,11 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "crossed_connections": (
             payload.get("crossed_connections")
             if isinstance(payload.get("crossed_connections"), dict)
+            else {}
+        ),
+        "map_components": (
+            payload.get("map_components")
+            if isinstance(payload.get("map_components"), dict)
             else {}
         ),
         "tiles": payload.get("tiles") if isinstance(payload.get("tiles"), dict) else {},

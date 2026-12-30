@@ -86,12 +86,15 @@ def reachable_tiles(
     hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
     bounds: tuple[int, int] | None = None,
     extra_points: tuple[tuple[int, int], ...] | list[tuple[int, int]] = (),
+    max_nodes: int | None = None,
+    complete_out: list[bool] | None = None,
 ) -> set[tuple[int, int]]:
     """Tiles reachable from `start` in one BFS over goto's walk grid."""
     hop_map = hops or {}
     box = search_box(start, extra_points, bounds, pad)
     seen: set[tuple[int, int]] = {start}
     queue: deque[tuple[int, int]] = deque([start])
+    truncated = False
     while queue:
         x, y = queue.popleft()
         if (x, y) != start and (x, y) in avoid:
@@ -99,9 +102,42 @@ def reachable_tiles(
         for _direction, nx, ny in walk_steps(x, y, walls, hop_map, box):
             if (nx, ny) in seen:
                 continue
+            if max_nodes is not None and len(seen) >= max_nodes:
+                truncated = True
+                break
             seen.add((nx, ny))
             queue.append((nx, ny))
+        if truncated:
+            break
+    if complete_out is not None:
+        complete_out.append(bounds is not None and not truncated)
     return seen
+
+
+def reachable_tiles_with_status(
+    start: tuple[int, int],
+    walls: set[str],
+    avoid: frozenset[tuple[int, int]] = frozenset(),
+    pad: int = 8,
+    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    bounds: tuple[int, int] | None = None,
+    extra_points: tuple[tuple[int, int], ...] | list[tuple[int, int]] = (),
+    max_nodes: int | None = None,
+) -> tuple[set[tuple[int, int]], bool]:
+    """Tiles reachable from `start` plus whether the BFS completed without truncation."""
+    complete_flag: list[bool] = []
+    found = reachable_tiles(
+        start,
+        walls,
+        avoid=avoid,
+        pad=pad,
+        hops=hops,
+        bounds=bounds,
+        extra_points=extra_points,
+        max_nodes=max_nodes,
+        complete_out=complete_flag,
+    )
+    return found, bool(complete_flag and complete_flag[0])
 
 
 def unexplored_edges(
@@ -721,6 +757,7 @@ __all__ = [
     "outside_entry",
     "reachability_event",
     "reachable_tiles",
+    "reachable_tiles_with_status",
     "search_box",
     "snapshot_status",
     "solid_goto_tile",
