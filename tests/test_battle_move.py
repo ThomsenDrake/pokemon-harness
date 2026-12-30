@@ -1343,3 +1343,155 @@ def test_history_summary_shows_yes_no() -> None:
         ]
     )
     assert summary == 'battle_move("slot":1) -> yes_no'
+
+
+def test_battle_move_dismisses_trainer_no_run_dialogue_with_stale_action_menu_ram() -> None:
+    agent = make_agent()
+    game = FakeGen1BattleMenu(start="action")
+    game.phase = "text"
+    game.text_box_id = TEXT_BOX_MESSAGE
+    game.ram[W_TOP_MENU_ITEM_Y] = ACTION_MENU_Y
+    game.ram[W_TOP_MENU_ITEM_X] = ACTION_MENU_RIGHT_X
+    game.ram[W_CURRENT_MENU_ITEM] = 1
+    game.ram[W_MAX_MENU_ITEM] = 1
+
+    orig_state = game.state
+
+    def trainer_state() -> dict:
+        snap = orig_state()
+        if snap["status"].get("battle"):
+            snap["status"]["battle"]["kind"] = "trainer"
+        if game.phase == "text":
+            snap["status"]["screen_text"] = "No! There's no / running from a / trainer battle! ▼"
+        return snap
+
+    assert agent._battle_phase(trainer_state()) == "text"
+
+    with (
+        patch.object(agent, "state", side_effect=trainer_state),
+        patch.object(agent, "press", side_effect=game.press),
+        patch.object(agent, "sequence", return_value={"ok": True}),
+    ):
+        result = agent._tool_battle_move(1)
+
+    assert "error" not in result
+    assert game.presses[0] == "A"
+    assert "LEFT" not in game.presses
+    assert game.selected_name == "Tackle"
+    assert game.pp[0] == 34
+    assert game.move_confirms == 1
+
+
+def test_battle_move_backs_out_of_live_party_and_item_menus_when_text_box_is_message() -> None:
+    for start_phase, menu_payload in (
+        (
+            "party",
+            {"kind": "party", "cursor": 0, "selected": "SQUIRTLE", "items": ["SQUIRTLE", "PIDGEY"]},
+        ),
+        (
+            "item",
+            {"kind": "bag", "cursor": 0, "selected": "POTION ×3", "items": ["POTION ×3", "CANCEL"], "scroll_offset": 0},
+        ),
+    ):
+        agent = make_agent()
+        game = FakeGen1BattleMenu(start=start_phase)
+        game.text_box_id = TEXT_BOX_MESSAGE
+        orig_state = game.state
+        orig_press = game.press
+
+        def state_with_menu(
+            _orig_state=orig_state, _game=game, _start=start_phase, _menu=menu_payload
+        ) -> dict:
+            snap = _orig_state()
+            if _game.phase == _start:
+                snap["status"]["menu"] = dict(_menu)
+            return snap
+
+        def press_backing_out(
+            button: str, _orig_press=orig_press, _game=game, _start=start_phase
+        ) -> None:
+            if _game.phase == _start and button == "B":
+                _game.presses.append(button)
+                _game._open_action_menu(cursor=0, column="left")
+                return
+            _orig_press(button)
+
+        with (
+            patch.object(agent, "state", side_effect=state_with_menu),
+            patch.object(agent, "press", side_effect=press_backing_out),
+            patch.object(agent, "sequence", return_value={"ok": True}),
+        ):
+            result = agent._tool_battle_move(1)
+
+        assert "error" not in result, start_phase
+        assert game.presses[0] == "B", start_phase
+        assert game.party_confirms == 0, start_phase
+        assert game.selected_name == "Tackle", start_phase
+        assert game.pp[0] == 34, start_phase
+        assert game.move_confirms == 1, start_phase
+
+    faint_agent = make_agent()
+    faint_game = FakeGen1BattleMenu(start="faint_switch")
+    faint_game.text_box_id = TEXT_BOX_MESSAGE
+    faint_orig = faint_game.state
+
+    def faint_state() -> dict:
+        snap = faint_orig()
+        snap["status"]["menu"] = {
+            "kind": "party",
+            "cursor": 0,
+            "selected": "SQUIRTLE",
+            "items": ["SQUIRTLE", "PIDGEY"],
+        }
+        return snap
+
+    with (
+        patch.object(faint_agent, "state", side_effect=faint_state),
+        patch.object(faint_agent, "press", side_effect=faint_game.press),
+        patch.object(faint_agent, "sequence", return_value={"ok": True}),
+    ):
+        faint_res = faint_agent._tool_battle_move(1)
+    assert faint_res.get("status") == "in_transition"
+    assert faint_res.get("phase") == "faint_switch"
+    assert faint_game.presses == []
+
+
+def test_battle_move_dismisses_dialogue_with_a_on_stale_party_or_item_wram_without_menu() -> None:
+    for start_phase in ("party", "item"):
+        agent = make_agent()
+        game = FakeGen1BattleMenu(start=start_phase)
+        game.text_box_id = TEXT_BOX_MESSAGE
+        orig_state = game.state
+        orig_press = game.press
+
+        def state_without_menu(_orig_state=orig_state, _game=game, _start=start_phase) -> dict:
+            snap = _orig_state()
+            if _game.phase == _start:
+                snap["status"]["menu"] = None
+                snap["status"]["screen_text"] = "Enemy attack message! ▼"
+            return snap
+
+        def press_dismiss_dialogue(
+            button: str, _orig_press=orig_press, _game=game, _start=start_phase
+        ) -> None:
+            if _game.phase == _start and button == "A":
+                _game.presses.append(button)
+                _game._open_action_menu(cursor=0, column="left")
+                return
+            _orig_press(button)
+
+        with (
+            patch.object(agent, "state", side_effect=state_without_menu),
+            patch.object(agent, "press", side_effect=press_dismiss_dialogue),
+            patch.object(agent, "sequence", return_value={"ok": True}),
+        ):
+            result = agent._tool_battle_move(1)
+
+        assert "error" not in result, start_phase
+        assert game.presses[0] == "A", start_phase
+        assert "B" not in game.presses, start_phase
+        assert game.selected_name == "Tackle", start_phase
+        assert game.pp[0] == 34, start_phase
+        assert game.move_confirms == 1, start_phase
+
+

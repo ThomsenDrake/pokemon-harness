@@ -1219,6 +1219,27 @@ class MenuActionController:
             state = self._press_menu("A")
         return False, state, "Mart menu did not open"
 
+    def _wait_for_mart_buy_list(
+        self, state: dict[str, Any], *, max_polls: int = 8
+    ) -> dict[str, Any]:
+        for _ in range(max_polls):
+            if self._env.should_stop():
+                break
+            status = state.get("status") or {}
+            pokemon = state.get("pokemon") or {}
+            if _is_in_battle(status, pokemon):
+                break
+            menu = _menu_dict(status)
+            if _is_mart_buy_list(menu):
+                break
+            if _is_mart_top_menu(menu):
+                break
+            if _control_mode(status, pokemon) == "OVERWORLD" and menu is None:
+                break
+            self._env.sequence([{"type": "wait", "frames": MENU_CURSOR_FRAMES}])
+            state = self._poll_state()
+        return state
+
     def _adjust_quantity_picker(
         self, target_qty: int
     ) -> tuple[bool, dict[str, Any], str | None]:
@@ -1347,6 +1368,12 @@ class MenuActionController:
                 if not ok_buy:
                     state = self._back_out_mart_to_top()
                     return self._shop_result(ok=False, action=act, state=state, error=err)
+                state = self._wait_for_mart_buy_list(state)
+                if not _is_mart_buy_list(_menu_dict(state.get("status") or {})):
+                    state = self._back_out_mart_to_top()
+                    return self._shop_result(
+                        ok=False, action=act, state=state, error="Mart BUY list did not open"
+                    )
 
             stock_by_idx: dict[int, dict[str, Any]] = {}
             stalled = 0
@@ -1393,6 +1420,14 @@ class MenuActionController:
                 if not ok_buy:
                     state = self._back_out_mart_to_top()
                     return self._shop_result(ok=False, action=act, state=state, item=cleaned_item, quantity=parsed_qty, error=err)
+                state = self._wait_for_mart_buy_list(state)
+                if not _is_mart_buy_list(_menu_dict(state.get("status") or {})):
+                    state = self._back_out_mart_to_top()
+                    return self._shop_result(
+                        ok=False, action=act, state=state, item=cleaned_item, quantity=parsed_qty,
+                        money_before=money_before, money_after=(state.get("status") or {}).get("money"),
+                        error="Mart BUY list did not open",
+                    )
 
             matched_name: str | None = None
             unit_price: int | None = None

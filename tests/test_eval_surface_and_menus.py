@@ -1375,3 +1375,112 @@ def test_live_crossed_connections_survive_continue_restart_and_respect_identity(
     assert "live_skip" in skipped
     assert "12,north" not in other_mem.crossed_connections
     assert "connections_added_from_live" not in skipped
+
+
+def test_mart_buy_list_without_solid_cursor_decodes_as_mart_menu() -> None:
+    symbols = SymbolMap(labels=dict(_LABELS))
+    tiles = _blank_tiles()
+    _draw_box(tiles, 0, 11, 2, 19)
+    _put(tiles, 1, 13, _encode("¥5000"))
+    _draw_box(tiles, 2, 4, 12, 19)
+    _put(tiles, 4, 6, _encode("POKé BALL"))
+    _put(tiles, 5, 14, _encode("¥200"))
+    _put(tiles, 6, 6, _encode("SUPER POTION"))
+    _put(tiles, 7, 14, _encode("¥700"))
+    _put(tiles, 8, 6, _encode("ICE HEAL"))
+    _put(tiles, 9, 14, _encode("¥250"))
+    _put(tiles, 10, 6, _encode("AWAKENING"))
+    _put(tiles, 11, 14, _encode("¥200"))
+    tiles[11 * TILEMAP_WIDTH + 18] = 0xEE
+    _draw_box(tiles, 12, 0, 17, 19)
+    _put(tiles, 14, 1, _encode("Take your time."))
+
+    memory = _memory_with(
+        tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wTextBoxID=0x01,
+        wTopMenuItemX=5,
+        wTopMenuItemY=4,
+        wCurrentMenuItem=1,
+        wMaxMenuItem=3,
+        wListMenuID=LIST_MENU_PRICED_ITEM,
+        wListScrollOffset=0,
+    )
+    menu = read_menu_state(symbols, _reader(memory))
+    assert menu == {
+        "kind": "mart",
+        "cursor": 1,
+        "selected": "SUPER POTION ¥700",
+        "items": [
+            "POKé BALL ¥200",
+            "SUPER POTION ¥700",
+            "ICE HEAL ¥250",
+            "AWAKENING ¥200",
+        ],
+        "scroll_offset": 0,
+    }
+
+    pokemon = {
+        "font_loaded": 1,
+        "window_y": 0x00,
+        "in_battle": 0,
+        "text_state": 0x01,
+        "top_menu_x": 5,
+        "top_menu_y": 4,
+        "menu_state": 9,
+        "max_menu_item": 3,
+        "list_menu_id": LIST_MENU_PRICED_ITEM,
+        "list_scroll_offset": 0,
+    }
+    status: dict[str, Any] = {}
+    attach_gen1_perception(status, pokemon, symbols, _reader(memory))
+    assert status["control"] == "MENU"
+    assert status["menu"] == {
+        "kind": "mart",
+        "cursor": 3,
+        "selected": "AWAKENING ¥200",
+        "items": [
+            "POKé BALL ¥200",
+            "SUPER POTION ¥700",
+            "ICE HEAL ¥250",
+            "AWAKENING ¥200",
+        ],
+        "scroll_offset": 0,
+    }
+
+    stale_dlg_tiles = _blank_tiles()
+    _draw_box(stale_dlg_tiles, 12, 0, 17, 19)
+    _put(stale_dlg_tiles, 14, 1, _encode("Thank you!"))
+    stale_dlg_tiles[16 * TILEMAP_WIDTH + 18] = 0xEE
+    stale_dlg_mem = _memory_with(
+        stale_dlg_tiles,
+        wFontLoaded=1,
+        hWY=0x80,
+        wTextBoxID=0x01,
+        wTopMenuItemX=5,
+        wTopMenuItemY=4,
+        wCurrentMenuItem=0,
+        wMaxMenuItem=3,
+        wListMenuID=LIST_MENU_PRICED_ITEM,
+        wListScrollOffset=0,
+    )
+    assert read_menu_state(symbols, _reader(stale_dlg_mem)) is None
+
+    suspended_tiles = list(tiles)
+    suspended_tiles[4 * TILEMAP_WIDTH + 5] = 0xEC
+    suspended_tiles[16 * TILEMAP_WIDTH + 18] = 0xEE
+    suspended_mem = _memory_with(
+        suspended_tiles,
+        wFontLoaded=1,
+        hWY=0x00,
+        wTextBoxID=0x01,
+        wTopMenuItemX=5,
+        wTopMenuItemY=4,
+        wCurrentMenuItem=0,
+        wMaxMenuItem=3,
+        wListMenuID=LIST_MENU_PRICED_ITEM,
+        wListScrollOffset=0,
+    )
+    assert read_menu_state(symbols, _reader(suspended_mem)) is None
+

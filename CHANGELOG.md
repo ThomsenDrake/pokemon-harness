@@ -8,6 +8,12 @@
 ### Changed
 - `harness/eval/scenario.py`, `harness/eval/runner.py`, `harness/eval/__main__.py`, `harness/eval/__init__.py`, `docs/bench/README.md` — wired `override_scenario_states_dir` / `override_suite_states_dir` (`--states-dir`), `validate_scenario` / `validate_suite` / `validate_paths` / `render_validation_report`, and the `validate` CLI subcommand into `harness.eval`.
 
+### Fixed
+- `env/text_gen1.py`, `harness/actions/menus.py`, `tests/test_eval_surface_and_menus.py`, `tests/test_semantic_menus.py` — `decode_menu_state` now recognizes active framed `DisplayListMenuID` scrolling lists (such as the Gen 1 Mart BUY priced-item list) even when the solid `▶` cursor is absent on blinking-off/settling frames, clamping `wCurrentMenuItem` to visible entries while guarding against stale `wListMenuID`, quantity pickers, and suspended hollow-cursor lists behind waiting dialogue; `MenuActionController.tool_shop` now waits for the Mart BUY list to settle after pressing `A` on `BUY` instead of backing out on a transient frame.
+- `harness/actions/battle.py`, `tests/test_battle_move.py` — `battle_phase` and `_open_gen1_fight_menu` now require `not battle_message_box_up(pokemon)` before treating `battle_action_menu_open` / `phase == "action_menu"` as live (and guard stale `move_select` / back-out RAM during battle dialogue), so `battle_move` dismisses trainer `"No! There's no running from a trainer battle! ▼"` dialogue with `A` instead of looping on `LEFT`.
+- `harness/actions/raw.py`, `tests/test_semantic_battle_interact.py` — `RawActionController.tool_interact` now settles active printing dialogue via short `wait` ticks (zero extra button presses, capped at 60 extra frames, stopping early on 2 consecutive stable reads, `▼`, menu, battle, or overworld) so full sentences are returned instead of mid-scroll fragments.
+- `harness/eval/matchers.py`, `bench/scenarios/06-vermilion-cut.json`, `tests/test_full_game_suite.py` — `first_screen_text` now also scans mid-turn `actions` tool-call `result.screen_text` payloads in chronological order (without touching `result.error` or `_screen_events` rising-edge matchers), and `06-vermilion-cut.json`'s `cant_learn_turn` matches Gen 1's `"NOT ABLE"` / `"cannot learn"` party-screen incompatibility while leaving `bench/scenarios/vermilion-cut.json` untouched.
+
 ## 2026-12-29
 
 ### Added

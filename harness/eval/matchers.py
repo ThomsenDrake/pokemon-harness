@@ -162,6 +162,46 @@ def _screen_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def _first_screen_text_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    last_turn = 0
+    for event in events:
+        kind = event.get("type")
+        if kind in {"observation", "ram_snapshot"}:
+            turn = _turn_number(event) or last_turn
+            if turn <= 0:
+                continue
+            last_turn = turn
+            rows.append(
+                {
+                    "turn": turn,
+                    "phase": kind,
+                    "screen_text": _event_screen_text(event),
+                }
+            )
+        elif kind == "actions":
+            turn = _turn_number(event) or last_turn
+            if turn <= 0:
+                continue
+            last_turn = turn
+            for call in _payload(event).get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                result = call.get("result")
+                if not isinstance(result, dict):
+                    continue
+                text = result.get("screen_text")
+                if isinstance(text, str) and text:
+                    rows.append(
+                        {
+                            "turn": turn,
+                            "phase": "actions",
+                            "screen_text": text,
+                        }
+                    )
+    return rows
+
+
 def _snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_turn: dict[int, dict[str, Any]] = {}
     order: list[int] = []
@@ -324,7 +364,7 @@ def evaluate_metric(
 
     if kind == "first_screen_text":
         pattern = _compile(str(spec["regex"]))
-        for row in _screen_events(events):
+        for row in _first_screen_text_events(events):
             text = row.get("screen_text")
             if isinstance(text, str) and pattern.search(text):
                 return row["turn"]

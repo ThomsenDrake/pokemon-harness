@@ -15,7 +15,7 @@
     {
       "id": "cant_learn_turn",
       "kind": "first_screen_text",
-      "regex": "(?i)is not\\s*/\\s*compatible with|can.?t learn|not compatible|isn.?t compatible"
+      "regex": "(?i)is not\\s*/\\s*compatible with|can.?t learn|cannot learn|not compatible|isn.?t compatible|\\bnot able\\b"
     },
     {
       "id": "hm01_same_member_retries",

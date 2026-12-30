@@ -744,3 +744,82 @@ def test_full_12_slice_offline_stream_vs_eval_ab_run(
     compare_md = (compare_dir / "compare.md").read_text(encoding="utf-8")
     for sid in EXPECTED_SLICE_IDS:
         assert sid in compare_md
+
+
+def test_06_vermilion_cut_cant_learn_turn_matches_mid_turn_use_item_not_able() -> None:
+    from harness.eval.matchers import evaluate_metric, score_trial
+
+    slice_06 = load_scenario(REPO_ROOT / "bench" / "scenarios" / "06-vermilion-cut.json")
+    cant_learn = next(m for m in slice_06.metrics if m.id == "cant_learn_turn")
+    mart_buy = next(m for m in slice_06.metrics if m.id == "mart_buy_turn")
+
+    events: list[dict[str, Any]] = [
+        {
+            "type": "observation",
+            "turn_id": "turn-078",
+            "payload": {"turn": 78, "screen_text": ""},
+        },
+        {
+            "type": "actions",
+            "turn_id": "turn-078",
+            "payload": {
+                "tool_calls": [
+                    {
+                        "tool": "shop",
+                        "args": {"action": "buy"},
+                        "result": {"ok": False, "error": "item_name is required for shop action 'buy'"},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "observation",
+            "turn_id": "turn-079",
+            "payload": {"turn": 79, "screen_text": "POKéDEX / POKéMON / ITEM / SAVE"},
+        },
+        {
+            "type": "actions",
+            "turn_id": "turn-079",
+            "payload": {
+                "tool_calls": [
+                    {
+                        "tool": "use_item",
+                        "args": {"item_name": "HM01 Cut", "target_slot": 1},
+                        "result": {
+                            "ok": False,
+                            "item": "HM01 Cut",
+                            "target_slot": 1,
+                            "incompatible": True,
+                            "screen_text": "BLASTOISE Lv47 / ▷ NOT ABLE / BLA",
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "type": "ram_snapshot",
+            "turn_id": "turn-079",
+            "payload": {"turn": 79, "screen_text": "POKéDEX / POKéMON / ITEM / SAVE"},
+        },
+        {
+            "type": "observation",
+            "turn_id": "turn-080",
+            "payload": {"turn": 80, "screen_text": "POKéDEX / POKéMON / ITEM / SAVE"},
+        },
+    ]
+
+    assert evaluate_metric(cant_learn, events) == 79
+    assert evaluate_metric(mart_buy, events) is None
+
+    scored = score_trial(
+        slice_06,
+        events,
+        max_turns=120,
+        success=False,
+        turns=80,
+        wall_time_s=10.0,
+    )
+    assert scored["metrics"]["cant_learn_turn"] == 79
+    assert scored["censored"]["cant_learn_turn"] is False
+    assert scored["censored"]["mart_buy_turn"] is True
+
