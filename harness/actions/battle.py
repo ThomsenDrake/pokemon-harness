@@ -1655,7 +1655,9 @@ class BattleController:
                 _after_state, after, after_pk = self._state_and_status()
                 self.note_battle_wipe(after)
             elif not self._is_settled_overworld_after_run(after, after_pk):
-                if self._has_gen1_box_or_control_labels(after, after_pk):
+                if gen1_rom_loaded(_after_state) or self._has_gen1_box_or_control_labels(
+                    after, after_pk
+                ):
                     self._drain_run_exit_wait_only()
                 else:
                     for _ in range(2):

@@ -1182,3 +1182,57 @@ def test_run_away_no_a_press_during_gen1_mid_fade_with_in_battle_zero() -> None:
         assert sim.font_loaded == 0
         assert sim.window_y == WINDOW_HIDDEN_Y
 
+
+def test_run_away_no_a_press_on_unlabeled_gen1_rom_after_in_battle_zero() -> None:
+    class _UnlabeledGen1RunSim:
+        def __init__(self) -> None:
+            self.in_battle = True
+            self.presses_after_battle_zero: list[str] = []
+
+        def state(self) -> dict[str, Any]:
+            return {
+                "rom": {"filename": "pokeblue.gb"},
+                "pokemon": {"in_battle": 1 if self.in_battle else 0},
+                "status": {
+                    "map_id": 17,
+                    "money": 1000,
+                    "battle": _wild_battle() if self.in_battle else None,
+                    "battle_result": 2 if not self.in_battle else 0,
+                    "party": [
+                        {
+                            "slot": 1,
+                            "species": "Blastoise",
+                            "nickname": "Chonk",
+                            "level": 36,
+                            "hp": 40,
+                            "max_hp": 80,
+                        }
+                    ],
+                },
+            }
+
+        def press(self, button: str) -> None:
+            if not self.in_battle:
+                self.presses_after_battle_zero.append(button)
+                return
+            if button == "A":
+                self.in_battle = False
+
+        def sequence(self, _steps: list[dict[str, Any]]) -> None:
+            return None
+
+    sim = _UnlabeledGen1RunSim()
+    ctrl = BattleController(
+        BattleEnv(
+            state=sim.state,
+            status=lambda: sim.state()["status"],
+            press=sim.press,
+            sequence=sim.sequence,
+            should_stop=lambda: False,
+        )
+    )
+    res = ctrl.run_away()
+    assert res == {"attempts": 1, "escaped": True, "outcome": "escaped"}
+    assert sim.presses_after_battle_zero == []
+
+
