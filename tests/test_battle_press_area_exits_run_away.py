@@ -934,3 +934,251 @@ def test_run_away_preserves_out_of_battle_and_trainer_guards() -> None:
         res = trainer_ctrl.run_away()
         assert "trainer" in str(res.get("error", ""))
         assert trainer_presses == []
+
+
+def test_run_away_no_a_press_when_stale_got_away_safely_persists_after_in_battle_zero() -> None:
+    class _StaleTilemapEscapeSim:
+        def __init__(self, *, drop_battle_immediately_on_run_a: bool) -> None:
+            self.drop_battle_immediately_on_run_a = drop_battle_immediately_on_run_a
+            self.phase = "action_menu"
+            self.in_battle = True
+            self.control = "BATTLE"
+            self.screen_text: str | None = None
+            self.font_loaded = BIT_FONT_LOADED
+            self.window_y = 0x60
+            self.top_menu_x = BATTLE_ACTION_MENU_LEFT_X
+            self.top_menu_y = BATTLE_ACTION_MENU_Y
+            self.menu_state = 0
+            self.max_menu_item = 1
+            self.text_state = 0
+            self.battle_result = 0
+            self.frame = 1000
+            self.stale_frames_left = 0
+            self.presses_after_battle_zero: list[str] = []
+
+        def state(self) -> dict[str, Any]:
+            return {
+                "frame": self.frame,
+                "rom": {"filename": "pokeblue.gb"},
+                "pokemon": {
+                    "x": 10,
+                    "y": 10,
+                    "in_battle": 1 if self.in_battle else 0,
+                    "top_menu_x": self.top_menu_x,
+                    "top_menu_y": self.top_menu_y,
+                    "menu_state": self.menu_state,
+                    "max_menu_item": self.max_menu_item,
+                    "text_state": self.text_state,
+                    "font_loaded": self.font_loaded,
+                    "window_y": self.window_y,
+                },
+                "status": {
+                    "game_started": True,
+                    "map_id": 17,
+                    "map_name": "Route 6",
+                    "money": 1000,
+                    "control": self.control,
+                    "screen_text": self.screen_text,
+                    "menu": (
+                        {"kind": "battle_action", "cursor": 0, "selected": "FIGHT", "items": ["FIGHT", "PKMN", "ITEM", "RUN"]}
+                        if self.phase == "action_menu"
+                        else None
+                    ),
+                    "battle": _wild_battle() if self.in_battle else None,
+                    "battle_result": self.battle_result,
+                    "party": [
+                        {
+                            "slot": 1,
+                            "species": "Blastoise",
+                            "nickname": "Chonk",
+                            "level": 36,
+                            "hp": 40,
+                            "max_hp": 80,
+                        }
+                    ],
+                    "badges": [],
+                },
+            }
+
+        def press(self, button: str) -> None:
+            if not self.in_battle:
+                self.presses_after_battle_zero.append(button)
+                return
+            if self.phase == "action_menu":
+                if button == "RIGHT":
+                    self.top_menu_x = BATTLE_ACTION_MENU_RIGHT_X
+                elif button == "DOWN":
+                    self.menu_state = 1
+                elif (
+                    button == "A"
+                    and self.top_menu_x == BATTLE_ACTION_MENU_RIGHT_X
+                    and self.menu_state == 1
+                ):
+                    self.text_state = TEXT_BOX_MESSAGE
+                    self.screen_text = "Got away safely!"
+                    if self.drop_battle_immediately_on_run_a:
+                        self.in_battle = False
+                        self.battle_result = 2
+                        self.control = "DIALOGUE"
+                        self.phase = "stale_tilemap"
+                        self.stale_frames_left = 45
+                    else:
+                        self.phase = "got_away"
+            elif self.phase == "got_away" and button == "A":
+                self.in_battle = False
+                self.battle_result = 2
+                self.control = "DIALOGUE"
+                self.font_loaded = BIT_FONT_LOADED
+                self.window_y = 0x60
+                self.screen_text = "Got away safely!"
+                self.phase = "stale_tilemap"
+                self.stale_frames_left = 45
+
+        def sequence(self, steps: list[dict[str, Any]]) -> None:
+            for step in steps:
+                if step.get("type") != "wait":
+                    continue
+                frames = int(step.get("frames") or 0)
+                self.frame += frames
+                if self.phase == "stale_tilemap":
+                    self.stale_frames_left -= frames
+                    if self.stale_frames_left <= 0:
+                        self.control = "OVERWORLD"
+                        self.font_loaded = 0
+                        self.window_y = WINDOW_HIDDEN_Y
+                        self.screen_text = None
+                        self.text_state = 0
+                        self.phase = "settled"
+
+    for drop_immediately in (False, True):
+        sim = _StaleTilemapEscapeSim(
+            drop_battle_immediately_on_run_a=drop_immediately
+        )
+        ctrl = BattleController(
+            BattleEnv(
+                state=sim.state,
+                status=lambda s=sim: s.state()["status"],
+                press=sim.press,
+                sequence=sim.sequence,
+                should_stop=lambda: False,
+            )
+        )
+        res = ctrl.run_away()
+        assert res == {"attempts": 1, "escaped": True, "outcome": "escaped"}
+        assert sim.presses_after_battle_zero == []
+        assert sim.phase == "settled"
+        assert sim.control == "OVERWORLD"
+        assert sim.screen_text is None
+        assert sim.font_loaded == 0
+        assert sim.window_y == WINDOW_HIDDEN_Y
+
+
+def test_run_away_no_a_press_during_gen1_mid_fade_with_in_battle_zero() -> None:
+    class _MidFadeBattleEndSim:
+        def __init__(self, *, blackout: bool) -> None:
+            self.blackout = blackout
+            self.in_battle = True
+            self.my_hp = 40
+            self.control = "BATTLE"
+            self.font_loaded = BIT_FONT_LOADED
+            self.window_y = 0x60
+            self.screen_text: str | None = ""
+            self.battle_result = 0
+            self.frame = 2000
+            self.fade_frames_left = 0
+            self.phase = "battle"
+            self.presses_after_battle_zero: list[str] = []
+
+        def state(self) -> dict[str, Any]:
+            return {
+                "frame": self.frame,
+                "rom": {"filename": "pokeblue.gb"},
+                "pokemon": {
+                    "x": 4,
+                    "y": 3,
+                    "in_battle": 1 if self.in_battle else 0,
+                    "font_loaded": self.font_loaded,
+                    "window_y": self.window_y,
+                },
+                "status": {
+                    "game_started": True,
+                    "map_id": 41 if (self.blackout and not self.in_battle) else 17,
+                    "map_name": "Vermilion Pokecenter" if (self.blackout and not self.in_battle) else "Route 6",
+                    "money": 500 if (self.blackout and not self.in_battle) else 1000,
+                    "control": self.control,
+                    "screen_text": self.screen_text,
+                    "menu": None,
+                    "battle": _wild_battle(my_hp=self.my_hp) if self.in_battle else None,
+                    "battle_result": self.battle_result,
+                    "party": [
+                        {
+                            "slot": 1,
+                            "species": "Blastoise",
+                            "nickname": "Chonk",
+                            "level": 36,
+                            "hp": self.my_hp,
+                            "max_hp": 80,
+                        }
+                    ],
+                    "badges": [],
+                },
+            }
+
+        def press(self, button: str) -> None:
+            if not self.in_battle:
+                self.presses_after_battle_zero.append(button)
+                return
+            if button == "A":
+                self.in_battle = False
+                self.screen_text = ""
+                self.control = "DIALOGUE"
+                self.font_loaded = BIT_FONT_LOADED
+                self.window_y = 0x60
+                self.phase = "mid_fade"
+                self.fade_frames_left = 45
+                if self.blackout:
+                    self.my_hp = 0
+                else:
+                    self.battle_result = 2
+
+        def sequence(self, steps: list[dict[str, Any]]) -> None:
+            for step in steps:
+                if step.get("type") != "wait":
+                    continue
+                frames = int(step.get("frames") or 0)
+                self.frame += frames
+                if self.phase == "mid_fade":
+                    self.fade_frames_left -= frames
+                    if self.fade_frames_left <= 0:
+                        self.control = "OVERWORLD"
+                        self.font_loaded = 0
+                        self.window_y = WINDOW_HIDDEN_Y
+                        self.screen_text = None
+                        self.phase = "settled"
+
+    for blackout, expected_escaped, expected_outcome in (
+        (False, True, "escaped"),
+        (True, False, "blackout"),
+    ):
+        sim = _MidFadeBattleEndSim(blackout=blackout)
+        ctrl = BattleController(
+            BattleEnv(
+                state=sim.state,
+                status=lambda s=sim: s.state()["status"],
+                press=sim.press,
+                sequence=sim.sequence,
+                should_stop=lambda: False,
+            )
+        )
+        res = ctrl.run_away()
+        assert res == {
+            "attempts": 1,
+            "escaped": expected_escaped,
+            "outcome": expected_outcome,
+        }
+        assert sim.presses_after_battle_zero == []
+        assert sim.phase == "settled"
+        assert sim.control == "OVERWORLD"
+        assert sim.font_loaded == 0
+        assert sim.window_y == WINDOW_HIDDEN_Y
+

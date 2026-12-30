@@ -1249,6 +1249,16 @@ class BattleController:
         return state, status, pokemon
 
     @staticmethod
+    def _has_gen1_box_or_control_labels(
+        status: Mapping[str, Any], pokemon: Mapping[str, Any]
+    ) -> bool:
+        return (
+            isinstance(status.get("control"), str)
+            or label_int(pokemon, "font_loaded") is not None
+            or label_int(pokemon, "window_y") is not None
+        )
+
+    @staticmethod
     def _is_settled_overworld_after_run(
         status: Mapping[str, Any], pokemon: Mapping[str, Any]
     ) -> bool:
@@ -1266,6 +1276,51 @@ class BattleController:
             or label_int(pokemon, "window_y") is not None
         )
         return has_box_labels and not battle_text_box_up(pokemon)
+
+    def _drain_run_exit_wait_only(self) -> bool:
+        state, _status, _pokemon = self._state_and_status()
+        raw_frame = state.get("frame")
+        prev_frame = (
+            raw_frame
+            if isinstance(raw_frame, int) and not isinstance(raw_frame, bool)
+            else None
+        )
+        for _ in range(MAX_RUN_EXIT_DRAIN_POLLS):
+            if self._env.should_stop():
+                break
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            in_battle = bool(status.get("battle")) or bool(
+                label_int(pokemon, "in_battle")
+            )
+            norm_text = _normalize_screen_text(status.get("screen_text"))
+            if not in_battle:
+                if self._is_settled_overworld_after_run(status, pokemon):
+                    return True
+                if (
+                    not self._has_gen1_box_or_control_labels(status, pokemon)
+                    and not norm_text
+                ):
+                    return True
+            self._env.sequence(
+                [{"type": "wait", "frames": RUN_EXIT_DRAIN_STEP_FRAMES}]
+            )
+            next_state = self._env.state()
+            next_frame_raw = next_state.get("frame")
+            cur_frame = (
+                next_frame_raw
+                if isinstance(next_frame_raw, int)
+                and not isinstance(next_frame_raw, bool)
+                else None
+            )
+            if prev_frame is not None and cur_frame is not None and cur_frame == prev_frame:
+                break
+            prev_frame = cur_frame
+        _st, final_status, final_pk = self._state_and_status()
+        self.note_battle_wipe(final_status)
+        return not bool(final_status.get("battle")) and not bool(
+            label_int(final_pk, "in_battle")
+        )
 
     def _wait_run_message_finish(
         self, pattern: re.Pattern[str]
@@ -1319,20 +1374,18 @@ class BattleController:
             )
             norm_text = _normalize_screen_text(status.get("screen_text"))
             escape_text_up = bool(_RUN_ESCAPED_TEXT_RE.search(norm_text))
-            if not in_battle and not escape_text_up:
+            if not in_battle:
                 if self._is_settled_overworld_after_run(status, pokemon):
                     return True
-                labeled = (
-                    isinstance(status.get("control"), str)
-                    or label_int(pokemon, "font_loaded") is not None
-                    or label_int(pokemon, "window_y") is not None
-                )
-                if not labeled and not norm_text:
+                if (
+                    not self._has_gen1_box_or_control_labels(status, pokemon)
+                    and not norm_text
+                ):
                     return True
                 self._env.sequence(
                     [{"type": "wait", "frames": RUN_EXIT_DRAIN_STEP_FRAMES}]
                 )
-            elif escape_text_up or (in_battle and dismiss_presses == 0):
+            elif in_battle and (escape_text_up or dismiss_presses == 0):
                 if (
                     dismiss_presses < MAX_RUN_DISMISS_PRESSES
                     and not self._env.two_option_menu_ready(pokemon)
@@ -1597,18 +1650,22 @@ class BattleController:
             if _RUN_ESCAPED_TEXT_RE.search(
                 _normalize_screen_text(after.get("screen_text"))
             ):
-                self._settle_run_escape_text()
+                self.run_confirmed = True
+                self._drain_run_exit_wait_only()
                 _after_state, after, after_pk = self._state_and_status()
                 self.note_battle_wipe(after)
             elif not self._is_settled_overworld_after_run(after, after_pk):
-                for _ in range(2):
-                    _st, cur_after, cur_pk = self._state_and_status()
-                    if self._env.two_option_menu_ready(cur_pk):
-                        break
-                    if self._is_settled_overworld_after_run(cur_after, cur_pk):
-                        break
-                    self._env.press("A")
-                    self._env.sequence([{"type": "wait", "frames": 45}])
+                if self._has_gen1_box_or_control_labels(after, after_pk):
+                    self._drain_run_exit_wait_only()
+                else:
+                    for _ in range(2):
+                        _st, cur_after, cur_pk = self._state_and_status()
+                        if self._env.two_option_menu_ready(cur_pk):
+                            break
+                        if self._is_settled_overworld_after_run(cur_after, cur_pk):
+                            break
+                        self._env.press("A")
+                        self._env.sequence([{"type": "wait", "frames": 45}])
                 _after_state, after, after_pk = self._state_and_status()
                 self.note_battle_wipe(after)
         if after.get("battle"):
