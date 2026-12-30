@@ -814,3 +814,80 @@ def test_stream_preset_preserves_legacy_exit_order_and_connection_label() -> Non
     assert exits[1].startswith("(1,1) -> Near Exit reachable")
     assert conns == ["north -> Route 4 (reachable)"]
 
+
+def test_h1_find_discovered_route_prefers_verified_multihop_over_inferred_return() -> None:
+    mem = WorldMemory()
+    mem.record_warp(71, 5, 5, 70, 2, 2, "Silph 2F", inferred_return=True)
+    mem.record_warp(71, 9, 9, 72, 3, 3, "Silph 4F")
+    mem.record_warp(72, 4, 4, 70, 8, 8, "Silph 2F")
+
+    verified_route = mem.find_discovered_route(71, 70, start_pos=(5, 5))
+    assert verified_route is not None
+    assert len(verified_route) == 2
+    assert [hop["to_map"] for hop in verified_route] == [72, 70]
+    assert (verified_route[0]["x"], verified_route[0]["y"]) == (9, 9)
+
+    fallback_mem = WorldMemory()
+    fallback_mem.record_warp(61, 15, 27, 60, 13, 27, "Mt Moon B1F", inferred_return=True)
+    fallback_route = fallback_mem.find_discovered_route(61, 60, start_pos=(15, 27))
+    assert fallback_route is not None
+    assert len(fallback_route) == 1
+    assert (fallback_route[0]["x"], fallback_route[0]["y"]) == (15, 27)
+    assert fallback_route[0]["to_map"] == 60
+
+
+def test_h4_transient_bag_unreadable_does_not_reset_route_epoch_or_clear_route_loop() -> None:
+    turn = 0
+    diag = LoopDiagnostics(DiagnosticsEnv(turn_counter=lambda: turn))
+    bag_items = [
+        {"name": "Potion", "quantity": 2},
+        {"name": "Helix Fossil", "quantity": 1, "key_item": True},
+    ]
+
+    def _status(
+        map_id: int,
+        *,
+        bag_readable: bool = True,
+        bag: list[dict[str, Any]] | None = None,
+        badges: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "game_started": True,
+            "battle": None,
+            "map_id": map_id,
+            "map_name": f"map {map_id}",
+            "bag_readable": bag_readable,
+            "bag": bag if bag is not None else (list(bag_items) if bag_readable else []),
+            "badges": list(badges) if badges is not None else [],
+        }
+
+    diag.sync_route_loop(_status(60), 13, 27)
+    epoch_start = diag.route_epoch
+
+    for step in range(ROUTE_LOOP_PINGPONG_TRIPS):
+        turn += 1
+        diag.sync_route_loop(_status(61, bag_readable=(step != 1)), 15, 27)
+        assert diag.route_epoch == epoch_start
+        turn += 1
+        diag.sync_route_loop(_status(60, bag_readable=True), 13, 27)
+        assert diag.route_epoch == epoch_start
+
+    assert diag.route_loop_note is not None
+    assert "60<->61 via (13,27)/(15,27)" in diag.route_loop_note["line"]
+
+    turn += 1
+    diag.sync_route_loop(_status(60, bag_readable=False), 13, 27)
+    assert diag.route_epoch == epoch_start
+    assert diag.route_loop_note is not None
+
+    turn += 1
+    diag.sync_route_loop(_status(60, bag_readable=True), 13, 27)
+    assert diag.route_epoch == epoch_start
+    assert diag.route_loop_note is not None
+
+    turn += 1
+    diag.sync_route_loop(_status(60, bag_readable=False, badges=["Boulder"]), 13, 27)
+    assert diag.route_epoch == epoch_start + 1
+    assert diag.route_loop_note is None
+
+

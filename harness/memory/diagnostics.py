@@ -86,12 +86,24 @@ def turn_span(segment: list[dict[str, Any]]) -> int:
     return span if span > 0 else len(segment)
 
 
+RouteProgressSignature = tuple[
+    tuple[tuple[str, int], ...] | None,
+    tuple[str, ...] | None,
+    tuple[str, ...],
+    tuple[str, ...],
+]
+
+
 def _route_progress_signature(
     status: Mapping[str, Any],
-) -> tuple[tuple[tuple[str, int], ...], tuple[str, ...], tuple[str, ...]]:
-    bag_counts: dict[str, int] = {}
-    key_items: set[str] = set()
-    if status.get("bag_readable") is not False:
+    prev: RouteProgressSignature | None = None,
+) -> RouteProgressSignature:
+    if status.get("bag_readable") is False:
+        bag_tuple: tuple[tuple[str, int], ...] | None = prev[0] if prev is not None else None
+        bag_keys_tuple: tuple[str, ...] | None = prev[1] if prev is not None else None
+    else:
+        bag_counts: dict[str, int] = {}
+        bag_keys: set[str] = set()
         raw_bag = status.get("bag")
         if isinstance(raw_bag, list):
             for item in raw_bag:
@@ -105,35 +117,44 @@ def _route_progress_signature(
                     qty if isinstance(qty, int) else 1
                 )
                 if item.get("key_item"):
-                    key_items.add(name)
+                    bag_keys.add(name)
+        bag_tuple = tuple(sorted(bag_counts.items()))
+        bag_keys_tuple = tuple(sorted(bag_keys))
     raw_keys = status.get("key_items")
-    if isinstance(raw_keys, list):
-        for entry in raw_keys:
-            if isinstance(entry, str) and entry:
-                key_items.add(entry)
+    status_keys = (
+        tuple(sorted(entry for entry in raw_keys if isinstance(entry, str) and entry))
+        if isinstance(raw_keys, list)
+        else ()
+    )
     raw_badges = status.get("badges")
     badges = (
         tuple(sorted(entry for entry in raw_badges if isinstance(entry, str) and entry))
         if isinstance(raw_badges, list)
         else ()
     )
-    return tuple(sorted(bag_counts.items())), tuple(sorted(key_items)), badges
+    return bag_tuple, bag_keys_tuple, status_keys, badges
 
 
 def _route_progress_advanced(
-    prev: tuple[tuple[tuple[str, int], ...], tuple[str, ...], tuple[str, ...]],
-    curr: tuple[tuple[tuple[str, int], ...], tuple[str, ...], tuple[str, ...]],
+    prev: RouteProgressSignature,
+    curr: RouteProgressSignature,
 ) -> bool:
     if prev == curr:
         return False
-    prev_bag, prev_keys, prev_badges = prev
-    curr_bag, curr_keys, curr_badges = curr
-    if curr_keys != prev_keys:
+    prev_bag, prev_bag_keys, prev_status_keys, prev_badges = prev
+    curr_bag, curr_bag_keys, curr_status_keys, curr_badges = curr
+    if curr_status_keys != prev_status_keys:
         return True
     if set(curr_badges) - set(prev_badges):
         return True
-    prev_map = dict(prev_bag)
-    return any(qty > prev_map.get(name, 0) for name, qty in curr_bag)
+    if prev_bag_keys is not None and curr_bag_keys is not None:
+        if curr_bag_keys != prev_bag_keys:
+            return True
+    if prev_bag is not None and curr_bag is not None:
+        prev_map = dict(prev_bag)
+        if any(qty > prev_map.get(name, 0) for name, qty in curr_bag):
+            return True
+    return False
 
 
 def detect_pingpong(
@@ -376,9 +397,7 @@ class LoopDiagnostics:
         self.last_settled_pose: tuple[int, int, int] | None = None
         self.pending_warp_transition: dict[str, int] | None = None
         self.route_crossed: bool = False
-        self._last_route_progress: (
-            tuple[tuple[tuple[str, int], ...], tuple[str, ...], tuple[str, ...]] | None
-        ) = None
+        self._last_route_progress: RouteProgressSignature | None = None
 
     def clear(self) -> None:
         self.recent_actions = []
@@ -599,7 +618,7 @@ class LoopDiagnostics:
         map_id = status.get("map_id")
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
             return note
-        progress = _route_progress_signature(status)
+        progress = _route_progress_signature(status, prev=self._last_route_progress)
         if self._last_route_progress is not None and _route_progress_advanced(
             self._last_route_progress, progress
         ):

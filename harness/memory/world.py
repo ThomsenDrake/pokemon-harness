@@ -623,12 +623,16 @@ class WorldMemory:
             return substring_matches[0]
         return None
 
-    def _discovered_adjacency(self) -> dict[int, list[dict[str, Any]]]:
+    def _discovered_adjacency(
+        self, *, include_inferred: bool = True
+    ) -> dict[int, list[dict[str, Any]]]:
         names = self.discovered_map_names()
         adjacency: dict[int, list[dict[str, Any]]] = {}
 
         warp_rows: list[tuple[int, bool, int, int, int, dict[str, Any]]] = []
         for key, dest in self.warps.items():
+            if not include_inferred and dest.get("inferred_return"):
+                continue
             parts = key.split(",")
             if len(parts) != 3:
                 continue
@@ -749,49 +753,50 @@ class WorldMemory:
             return None
         if src_map == dst_map:
             return []
-        adjacency = self._discovered_adjacency()
-        start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
-        seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
-        parent: dict[
-            tuple[int, tuple[int, int] | None],
-            tuple[tuple[int, tuple[int, int] | None], dict[str, Any]],
-        ] = {}
-        queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
-        while queue:
-            cur_map, cur_pos = queue.popleft()
-            for edge in adjacency.get(cur_map, ()):
-                if can_reach_exit is not None and not can_reach_exit(
-                    cur_map, cur_pos, edge
-                ):
-                    continue
-                nxt_map = int(edge["to_map"])
-                if edge["kind"] == "warp":
-                    nxt_pos: tuple[int, int] | None = (
-                        int(edge["land_x"]),
-                        int(edge["land_y"]),
-                    )
-                else:
-                    raw_land = edge.get("land_tile")
-                    nxt_pos = (
-                        (int(raw_land[0]), int(raw_land[1]))
-                        if isinstance(raw_land, tuple) and len(raw_land) == 2
-                        else None
-                    )
-                nxt_state = (nxt_map, nxt_pos)
-                if nxt_state in seen:
-                    continue
-                seen.add(nxt_state)
-                parent[nxt_state] = ((cur_map, cur_pos), edge)
-                if nxt_map == dst_map:
-                    path: list[dict[str, Any]] = []
-                    node: tuple[int, tuple[int, int] | None] = nxt_state
-                    while node in parent:
-                        prev, step_edge = parent[node]
-                        path.append(dict(step_edge))
-                        node = prev
-                    path.reverse()
-                    return path
-                queue.append(nxt_state)
+        for include_inferred in (False, True):
+            adjacency = self._discovered_adjacency(include_inferred=include_inferred)
+            start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
+            seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
+            parent: dict[
+                tuple[int, tuple[int, int] | None],
+                tuple[tuple[int, tuple[int, int] | None], dict[str, Any]],
+            ] = {}
+            queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
+            while queue:
+                cur_map, cur_pos = queue.popleft()
+                for edge in adjacency.get(cur_map, ()):
+                    if can_reach_exit is not None and not can_reach_exit(
+                        cur_map, cur_pos, edge
+                    ):
+                        continue
+                    nxt_map = int(edge["to_map"])
+                    if edge["kind"] == "warp":
+                        nxt_pos: tuple[int, int] | None = (
+                            int(edge["land_x"]),
+                            int(edge["land_y"]),
+                        )
+                    else:
+                        raw_land = edge.get("land_tile")
+                        nxt_pos = (
+                            (int(raw_land[0]), int(raw_land[1]))
+                            if isinstance(raw_land, tuple) and len(raw_land) == 2
+                            else None
+                        )
+                    nxt_state = (nxt_map, nxt_pos)
+                    if nxt_state in seen:
+                        continue
+                    seen.add(nxt_state)
+                    parent[nxt_state] = ((cur_map, cur_pos), edge)
+                    if nxt_map == dst_map:
+                        path: list[dict[str, Any]] = []
+                        node: tuple[int, tuple[int, int] | None] = nxt_state
+                        while node in parent:
+                            prev, step_edge = parent[node]
+                            path.append(dict(step_edge))
+                            node = prev
+                        path.reverse()
+                        return path
+                    queue.append(nxt_state)
         return None
 
     def reachable_discovered_maps(
