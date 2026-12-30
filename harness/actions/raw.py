@@ -130,6 +130,45 @@ def _is_free_overworld(
     )
 
 
+def _has_active_menu_cursor(
+    state: Mapping[str, Any],
+    st_dict: Mapping[str, Any],
+    pk_dict: Mapping[str, Any],
+    text: str,
+) -> bool:
+    if st_dict.get("menu") is not None:
+        return True
+    if two_option_menu_ready(pk_dict):
+        return True
+    ctrl, _ = _extract_control_and_text(st_dict, pk_dict)
+    if ctrl == "MENU":
+        return True
+    in_battle = (
+        bool(st_dict.get("battle"))
+        or bool(pk_dict.get("in_battle"))
+        or ctrl == "BATTLE"
+    )
+    if in_battle and not battle_message_box_up(pk_dict):
+        effective_state: Mapping[str, Any] = (
+            state
+            if state.get("status") is st_dict
+            else {"status": st_dict, "pokemon": pk_dict}
+        )
+        wram_battle_menu = safari_battle_menu_open(pk_dict) or (
+            active_battle_mon_loaded(effective_state)
+            and (
+                battle_action_menu_open(pk_dict)
+                or battle_move_menu_open(pk_dict)
+            )
+        )
+        if wram_battle_menu:
+            if not text.strip():
+                return True
+            if "▶" in text or "▷" in text:
+                return True
+    return False
+
+
 def _is_empty_transition(
     state: Mapping[str, Any], st_dict: Mapping[str, Any]
 ) -> bool:
@@ -140,27 +179,8 @@ def _is_empty_transition(
         return False
     if text.strip():
         return False
-    if st_dict.get("menu") is not None:
+    if _has_active_menu_cursor(state, st_dict, pk_dict, text):
         return False
-    if two_option_menu_ready(pk_dict):
-        return False
-    in_battle = (
-        bool(st_dict.get("battle"))
-        or bool(pk_dict.get("in_battle"))
-        or ctrl == "BATTLE"
-    )
-    if in_battle and not battle_message_box_up(pk_dict):
-        if safari_battle_menu_open(pk_dict):
-            return False
-        effective_state: Mapping[str, Any] = (
-            state
-            if state.get("status") is st_dict
-            else {"status": st_dict, "pokemon": pk_dict}
-        )
-        if active_battle_mon_loaded(effective_state) and (
-            battle_action_menu_open(pk_dict) or battle_move_menu_open(pk_dict)
-        ):
-            return False
     return True
 
 
@@ -219,9 +239,11 @@ class RawActionController:
                 dict(start_pk_raw) if isinstance(start_pk_raw, Mapping) else {}
             )
             started_in_dialogue = _is_plain_dialogue(start_status, start_pk)
+            started_in_overworld = _is_free_overworld(start_status, start_pk)
         else:
             start_map = self._env.status().get("map_id")
             started_in_dialogue = False
+            started_in_overworld = False
         capped = buttons[:MAX_PRESS_BUTTONS]
         pressed: list[str] = []
         stopped_reason: str | None = None
@@ -327,7 +349,8 @@ class RawActionController:
                         dialogue_closed_in_batch = True
                 elif dialogue_closed_in_batch and button != "B":
                     dialogue_closed_in_batch = False
-        if settle:
+        last_button = pressed[-1] if pressed else None
+        if settle and (last_button in {"A", "B"} or started_in_overworld):
             after_state = self._env.state()
             after_status_raw = after_state.get("status")
             after_status_dict = (
@@ -501,28 +524,26 @@ class RawActionController:
         state: dict[str, Any],
         status: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        def _is_dialogue_active(
+        def _is_text_settle_active(
+            st_full: Mapping[str, Any],
             st_dict: Mapping[str, Any],
             pk_dict: Mapping[str, Any],
             ctrl: str | None,
             text: str,
         ) -> bool:
-            if st_dict.get("battle") or bool(pk_dict.get("in_battle")) or ctrl == "BATTLE":
+            if not text.strip() or "▼" in text:
                 return False
-            if st_dict.get("menu") is not None or ctrl == "MENU":
+            if _has_active_menu_cursor(st_full, st_dict, pk_dict, text):
                 return False
-            if ctrl in {"OVERWORLD", "FREE"}:
+            if ctrl in {"OVERWORLD", "FREE", "MENU"}:
                 return False
-            return ctrl == "DIALOGUE" or bool(text.strip())
+            return ctrl in {"DIALOGUE", "BATTLE"} or bool(text.strip())
 
         pokemon_raw = state.get("pokemon")
         pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
         ctrl, last_text = _extract_control_and_text(status, pk)
-        if (
-            self._env.should_stop()
-            or not last_text.strip()
-            or not _is_dialogue_active(status, pk, ctrl, last_text)
-            or "▼" in last_text
+        if self._env.should_stop() or not _is_text_settle_active(
+            state, status, pk, ctrl, last_text
         ):
             return state, status
 
@@ -541,7 +562,7 @@ class RawActionController:
             pokemon_raw = state.get("pokemon")
             pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
             ctrl, cur_text = _extract_control_and_text(status, pk)
-            if not _is_dialogue_active(status, pk, ctrl, cur_text) or "▼" in cur_text:
+            if not _is_text_settle_active(state, status, pk, ctrl, cur_text):
                 break
             if cur_text == last_text:
                 stable += 1
@@ -558,7 +579,12 @@ class RawActionController:
         status: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         state, status = self._drain_empty_transition(state, status)
+        raw_text = status.get("screen_text")
+        had_text = isinstance(raw_text, str) and bool(raw_text.strip())
         state, status = self._settle_interact_dialogue(state, status)
+        if had_text and _is_empty_transition(state, status):
+            state, status = self._drain_empty_transition(state, status)
+            state, status = self._settle_interact_dialogue(state, status)
         return state, status
 
     def tool_interact(
