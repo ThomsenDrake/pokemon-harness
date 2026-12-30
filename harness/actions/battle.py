@@ -805,7 +805,17 @@ class BattleController:
                 continue
             if phase in BATTLE_CHOICE_PHASES:
                 return "transition"
-            if not dialogue and phase in BATTLE_BACK_OUT_PHASES:
+            backout_menu_live = (
+                not dialogue
+                or (
+                    isinstance(menu, Mapping)
+                    and (
+                        (phase == "party_menu" and menu.get("kind") == "party")
+                        or (phase == "item_menu" and menu.get("kind") == "bag")
+                    )
+                )
+            )
+            if backout_menu_live and phase in BATTLE_BACK_OUT_PHASES:
                 self._press_battle("B")
                 continue
             if dialogue or phase in {"intro", "text", "resolving"}:
