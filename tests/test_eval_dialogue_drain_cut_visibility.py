@@ -13,10 +13,13 @@ from env.symbols import SymbolMap
 from harness.actions import (
     BATTLE_ACTION_MENU_LEFT_X,
     BATTLE_ACTION_MENU_Y,
+    BATTLE_MOVE_MENU_X,
+    BATTLE_MOVE_MENU_Y,
     EMPTY_TRANSITION_STEP_FRAMES,
     INTERACT_SETTLE_STEP_FRAMES,
     MAX_VISIBLE_CUT_TREES,
     PRESS_SETTLE_FRAMES,
+    TEXT_BOX_MESSAGE,
     RawActionController,
     RawActionEnv,
     visible_cut_trees,
@@ -297,6 +300,8 @@ class _TimedTransitionGame:
         self.top_menu_y = 0
         self.top_menu_x = 0
         self.max_menu_item = 0
+        self.menu_state = 0
+        self.text_state: int | None = None
         self.frame = frame
         self.advance_frame = advance_frame
         self.on_press = on_press
@@ -306,20 +311,24 @@ class _TimedTransitionGame:
         self.elapsed_after_press = 0
 
     def state(self) -> dict[str, Any]:
+        pokemon: dict[str, Any] = {
+            "map_id": self.map_id,
+            "x": self.x,
+            "y": self.y,
+            "facing": self.facing,
+            "in_battle": self.in_battle,
+            "font_loaded": 1 if self.control in {"DIALOGUE", "MENU"} else 0,
+            "window_y": 0x60 if self.control in {"DIALOGUE", "MENU"} else 0x90,
+            "top_menu_y": self.top_menu_y,
+            "top_menu_x": self.top_menu_x,
+            "max_menu_item": self.max_menu_item,
+            "menu_state": self.menu_state,
+            "party_count": 1,
+        }
+        if self.text_state is not None:
+            pokemon["text_state"] = self.text_state
         payload: dict[str, Any] = {
-            "pokemon": {
-                "map_id": self.map_id,
-                "x": self.x,
-                "y": self.y,
-                "facing": self.facing,
-                "in_battle": self.in_battle,
-                "font_loaded": 1 if self.control in {"DIALOGUE", "MENU"} else 0,
-                "window_y": 0x60 if self.control in {"DIALOGUE", "MENU"} else 0x90,
-                "top_menu_y": self.top_menu_y,
-                "top_menu_x": self.top_menu_x,
-                "max_menu_item": self.max_menu_item,
-                "party_count": 1,
-            },
+            "pokemon": pokemon,
             "status": {
                 "map_id": self.map_id,
                 "map_name": self.map_name,
@@ -416,7 +425,11 @@ def test_eval_empty_screen_drain_stops_on_battle_action_menu_and_settles_follow_
             game.top_menu_y = BATTLE_ACTION_MENU_Y
             game.top_menu_x = BATTLE_ACTION_MENU_LEFT_X
             game.max_menu_item = 1
-            game.battle = {"kind": "wild", "enemy_species": "Pidgey"}
+            game.battle = {
+                "kind": "wild",
+                "enemy_species": "Pidgey",
+                "my": {"species": "Squirtle", "hp": 25, "max_hp": 25},
+            }
 
     menu_game = _TimedTransitionGame(
         on_press=on_press_battle_menu, on_wait=on_wait_battle_menu
@@ -425,6 +438,100 @@ def test_eval_empty_screen_drain_stops_on_battle_action_menu_and_settles_follow_
     assert menu_game.presses == ["A"]
     assert res_menu["in_battle"] is True
     assert menu_game.waits == [30, 20, 20, 20]
+
+
+def test_empty_screen_drain_ignores_stale_gen1_battle_menu_wram() -> None:
+    def start_overworld_wipe(game: _TimedTransitionGame, _button: str) -> None:
+        game.control = "DIALOGUE"
+        game.in_battle = 0
+        game.battle = None
+        game.screen_text = None
+        game.top_menu_y = BATTLE_MOVE_MENU_Y
+        game.top_menu_x = BATTLE_MOVE_MENU_X
+        game.menu_state = 1
+        game.max_menu_item = 2
+
+    def finish_overworld_wipe(game: _TimedTransitionGame, _frames: int) -> None:
+        if game.elapsed_after_press >= 110:
+            game.control = "BATTLE"
+            game.in_battle = 2
+            game.battle = {
+                "kind": "trainer",
+                "enemy_species": "Geodude",
+                "my": {"species": "Squirtle", "hp": 28, "max_hp": 28},
+            }
+            game.screen_text = "BROCK wants / to fight! ▼"
+
+    stale_ow_game = _TimedTransitionGame(
+        on_press=start_overworld_wipe, on_wait=finish_overworld_wipe
+    )
+    res_ow = _run_press(_make_agent(HarnessConfig.eval_preset()), stale_ow_game, ["A"])
+    assert stale_ow_game.presses == ["A"]
+    assert res_ow["in_battle"] is True
+    assert stale_ow_game.screen_text == "BROCK wants / to fight! ▼"
+    assert stale_ow_game.waits == [30, 20, 20, 20, 20]
+
+    def start_unloaded_intro(game: _TimedTransitionGame, _button: str) -> None:
+        game.control = "BATTLE"
+        game.in_battle = 2
+        game.battle = None
+        game.screen_text = None
+        game.top_menu_y = BATTLE_MOVE_MENU_Y
+        game.top_menu_x = BATTLE_MOVE_MENU_X
+        game.menu_state = 2
+        game.max_menu_item = 3
+
+    def step_unloaded_intro(game: _TimedTransitionGame, _frames: int) -> None:
+        if 70 <= game.elapsed_after_press < 130:
+            game.top_menu_y = BATTLE_ACTION_MENU_Y
+            game.top_menu_x = BATTLE_ACTION_MENU_LEFT_X
+            game.max_menu_item = 1
+            game.battle = {"kind": "trainer", "enemy_species": "Geodude"}
+        elif game.elapsed_after_press >= 130:
+            game.battle = {
+                "kind": "trainer",
+                "enemy_species": "Geodude",
+                "my": {"species": "Squirtle", "hp": 28, "max_hp": 28},
+            }
+            game.screen_text = "BROCK wants / to fight! ▼"
+
+    stale_intro_game = _TimedTransitionGame(
+        on_press=start_unloaded_intro, on_wait=step_unloaded_intro
+    )
+    res_intro = _run_press(
+        _make_agent(HarnessConfig.eval_preset()), stale_intro_game, ["A"]
+    )
+    assert stale_intro_game.presses == ["A"]
+    assert res_intro["in_battle"] is True
+    assert stale_intro_game.screen_text == "BROCK wants / to fight! ▼"
+    assert stale_intro_game.waits == [30, 20, 20, 20, 20, 20]
+
+    def start_message_box_wipe(game: _TimedTransitionGame, _button: str) -> None:
+        game.control = "BATTLE"
+        game.in_battle = 2
+        game.screen_text = None
+        game.text_state = TEXT_BOX_MESSAGE
+        game.top_menu_y = BATTLE_ACTION_MENU_Y
+        game.top_menu_x = BATTLE_ACTION_MENU_LEFT_X
+        game.max_menu_item = 1
+        game.battle = {
+            "kind": "trainer",
+            "enemy_species": "Geodude",
+            "my": {"species": "Squirtle", "hp": 28, "max_hp": 28},
+        }
+
+    def finish_message_box_wipe(game: _TimedTransitionGame, _frames: int) -> None:
+        if game.elapsed_after_press >= 90:
+            game.screen_text = "BROCK sent / out GEODUDE! ▼"
+
+    msg_box_game = _TimedTransitionGame(
+        on_press=start_message_box_wipe, on_wait=finish_message_box_wipe
+    )
+    res_msg = _run_press(_make_agent(HarnessConfig.eval_preset()), msg_box_game, ["A"])
+    assert msg_box_game.presses == ["A"]
+    assert res_msg["in_battle"] is True
+    assert msg_box_game.screen_text == "BROCK sent / out GEODUDE! ▼"
+    assert msg_box_game.waits == [30, 20, 20, 20]
 
     def on_press_cutscene(game: _TimedTransitionGame, _button: str) -> None:
         game.control = "DIALOGUE"
@@ -592,6 +699,29 @@ def test_eval_press_stops_before_trailing_a_when_dialogue_closes_to_overworld() 
     assert multi_res["pressed"] == ["A", "A"]
     assert multi_res["stopped_reason"] == "dialogue_closed"
 
+    def close_and_noop_b(game: _TimedTransitionGame, button: str) -> None:
+        if button == "A":
+            if game.control == "DIALOGUE":
+                game.control = "OVERWORLD"
+                game.screen_text = None
+            else:
+                game.control = "DIALOGUE"
+                game.screen_text = "REOPENED!"
+
+    aba_game = _TimedTransitionGame(
+        control="DIALOGUE",
+        screen_text="Last line ▼",
+        on_press=close_and_noop_b,
+    )
+    aba_res = _run_press(
+        _make_agent(HarnessConfig.eval_preset()), aba_game, ["A", "B", "A"]
+    )
+    assert aba_game.presses == ["A", "B"]
+    assert aba_res["pressed"] == ["A", "B"]
+    assert aba_res["stopped_reason"] == "dialogue_closed"
+    assert aba_game.control == "OVERWORLD"
+    assert aba_game.screen_text is None
+
 
 def test_eval_press_continues_non_a_after_dialogue_close_and_keeps_overworld_and_menu_unchanged() -> None:
     def close_then_walk(game: _TimedTransitionGame, button: str) -> None:
@@ -613,6 +743,31 @@ def test_eval_press_continues_non_a_after_dialogue_close_and_keeps_overworld_and
     assert walk_res["pressed"] == ["A", "DOWN"]
     assert "stopped_reason" not in walk_res
     assert walk_game.y == 4
+
+    def close_walk_and_talk(game: _TimedTransitionGame, button: str) -> None:
+        if button == "A":
+            if game.control == "DIALOGUE":
+                game.control = "OVERWORLD"
+                game.screen_text = None
+            else:
+                game.control = "DIALOGUE"
+                game.screen_text = "Second NPC ▼"
+        elif button == "DOWN" and game.control == "OVERWORLD":
+            game.y += 1
+
+    walk_then_a_game = _TimedTransitionGame(
+        control="DIALOGUE",
+        screen_text="First NPC ▼",
+        on_press=close_walk_and_talk,
+    )
+    walk_then_a_res = _run_press(
+        _make_agent(HarnessConfig.eval_preset()), walk_then_a_game, ["A", "DOWN", "A"]
+    )
+    assert walk_then_a_game.presses == ["A", "DOWN", "A"]
+    assert walk_then_a_res["pressed"] == ["A", "DOWN", "A"]
+    assert "stopped_reason" not in walk_then_a_res
+    assert walk_then_a_game.y == 4
+    assert walk_then_a_game.screen_text == "Second NPC ▼"
 
     def overworld_open_close(game: _TimedTransitionGame, button: str) -> None:
         if button == "A":
