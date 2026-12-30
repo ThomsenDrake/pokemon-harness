@@ -52,13 +52,27 @@ from harness.eval.scenario import (
     Suite,
     load_scenario,
     load_suite,
+    override_scenario_states_dir,
+    override_suite_states_dir,
     suite_from_scenarios,
+)
+from harness.eval.validate import (
+    KNOWN_BADGES,
+    KNOWN_MILESTONES,
+    KNOWN_MOVES,
+    render_validation_report,
+    validate_paths,
+    validate_scenario,
+    validate_suite,
 )
 
 __all__ = [
     "BenchResult",
     "FIRST_TURN_KINDS",
     "HARD_MAX_TURNS",
+    "KNOWN_BADGES",
+    "KNOWN_MILESTONES",
+    "KNOWN_MOVES",
     "LIVE_PATH_ENV",
     "LocalEnvClient",
     "METRIC_KINDS",
@@ -82,6 +96,8 @@ __all__ = [
     "load_scenario",
     "load_suite",
     "load_trial_results",
+    "override_scenario_states_dir",
+    "override_suite_states_dir",
     "read_jsonl",
     "refuse_live_out_dir",
     "refuse_live_writes",
@@ -89,6 +105,7 @@ __all__ = [
     "render_leaderboard",
     "render_markdown",
     "render_suite_report",
+    "render_validation_report",
     "resolve_eval_sym",
     "resolve_rom_path",
     "run_scenario",
@@ -98,5 +115,8 @@ __all__ = [
     "score_trial",
     "success_reached",
     "suite_from_scenarios",
+    "validate_paths",
+    "validate_scenario",
+    "validate_suite",
     "write_suite_report",
 ]

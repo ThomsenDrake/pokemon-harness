@@ -1,0 +1,43 @@
+{
+  "id": "04-mt-moon",
+  "name": "04-mt-moon",
+  "description": "Multi-floor Mt. Moon cave navigation, resource/0-PP recovery, and fossil choice through to Cerulean City.",
+  "goal": "Cross Mt. Moon and reach Cerulean City.",
+  "start_state": "states/bench/04-mt-moon.state",
+  "max_turns": 180,
+  "budget_usd": 2.0,
+  "tags": ["full-game-blue-12", "early-game", "dungeon", "multi-floor"],
+  "success": {
+    "kind": "map_id",
+    "map_id": 3
+  },
+  "metrics": [
+    {
+      "id": "fossil_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^(Dome|Helix) Fossil$"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

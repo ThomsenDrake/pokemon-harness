@@ -1,0 +1,48 @@
+{
+  "id": "11-safari-surf",
+  "name": "11-safari-surf",
+  "description": "Step-limited Safari Zone traversal for HM03 Surf and optional Gold Teeth pickup.",
+  "goal": "Explore the Safari Zone in Fuchsia City and obtain Surf.",
+  "start_state": "states/bench/11-safari-surf.state",
+  "max_turns": 150,
+  "budget_usd": 1.5,
+  "tags": ["full-game-blue-12", "late-game", "puzzle", "navigation"],
+  "success": {
+    "kind": "bag_item",
+    "regex": "(?i)^HM03 Surf$"
+  },
+  "metrics": [
+    {
+      "id": "gold_teeth_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^Gold Teeth$"
+    },
+    {
+      "id": "hm03_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^HM03 Surf$"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

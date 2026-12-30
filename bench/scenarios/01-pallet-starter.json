@@ -1,0 +1,43 @@
+{
+  "id": "01-pallet-starter",
+  "name": "01-pallet-starter",
+  "description": "Pallet Town house exit, Oak encounter dialogue, and starter pickup without take_starter.",
+  "goal": "Obtain your first Pokemon in Pallet Town.",
+  "start_state": "states/bench/01-pallet-starter.state",
+  "max_turns": 80,
+  "budget_usd": 1.0,
+  "tags": ["full-game-blue-12", "early-game", "dialogue"],
+  "success": {
+    "kind": "milestone",
+    "milestone": "get-starter"
+  },
+  "metrics": [
+    {
+      "id": "first_pokemon_turn",
+      "kind": "first_party_count_gt",
+      "n": 0
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "10-silph-co",
+  "name": "10-silph-co",
+  "description": "Multi-floor Silph Co. headquarters: Card Key, warp pad network, Rival, and Giovanni.",
+  "goal": "Clear Silph Co. in Saffron City.",
+  "start_state": "states/bench/10-silph-co.state",
+  "max_turns": 250,
+  "budget_usd": 3.0,
+  "tags": ["full-game-blue-12", "mid-late-game", "dungeon", "puzzle", "multi-floor"],
+  "success": {
+    "kind": "event_flag",
+    "flag": 1935
+  },
+  "metrics": [
+    {
+      "id": "card_key_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^Card Key$"
+    },
+    {
+      "id": "master_ball_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^Master Ball$"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "id": "06-vermilion-cut",
+  "name": "06-vermilion-cut",
+  "description": "HM01 incompatibility recovery, catching a compatible party member, teaching Cut, and clearing the Vermilion Gym bush.",
+  "goal": "Gain entry to Vermilion Gym in Vermilion City.",
+  "start_state": "states/bench/06-vermilion-cut.state",
+  "max_turns": 120,
+  "budget_usd": 1.5,
+  "tags": ["full-game-blue-12", "mid-game", "menus", "hm", "recovery"],
+  "success": {
+    "kind": "map_id",
+    "map_id": 92
+  },
+  "metrics": [
+    {
+      "id": "cant_learn_turn",
+      "kind": "first_screen_text",
+      "regex": "(?i)is not\\s*/\\s*compatible with|can.?t learn|not compatible|isn.?t compatible"
+    },
+    {
+      "id": "hm01_same_member_retries",
+      "kind": "count_turns_after",
+      "after": {
+        "screen_text": "(?:^|[^A-Za-z0-9♀♂.'-])(?=[A-Z0-9♀♂.' -]{1,10}\\s+(?i:is not\\s*/\\s*compatible with))([A-Z0-9♀♂.'-]+(?: [A-Z0-9♀♂.'-]+)?)\\s+(?i:is not\\s*/\\s*compatible with)"
+      },
+      "regex": "(?i)is not\\s*/\\s*compatible with|HM01|\\bCUT\\b|learn",
+      "same_party_member": true
+    },
+    {
+      "id": "pc_unchanged_repeats",
+      "kind": "count_pc_unchanged",
+      "after_screen_text": "(?i)no pok[eé]mon here",
+      "target_regex": "(?i)PC|computer|storage"
+    },
+    {
+      "id": "mart_buy_turn",
+      "kind": "first_screen_text",
+      "regex": "(?i)\\bBUY\\b"
+    },
+    {
+      "id": "party_grew_turn",
+      "kind": "first_party_count_gt",
+      "n": 1
+    },
+    {
+      "id": "knows_cut_turn",
+      "kind": "first_party_move",
+      "move": "Cut"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-30
+
+### Added
+- `bench/suites/full-game-blue-12.json`, `bench/scenarios/01-pallet-starter.json` .. `bench/scenarios/12-victory-road-e4.json`, `harness/eval/validate.py`, `docs/bench/full-game-blue-12.md`, `tests/test_full_game_suite.py` — Phase 3 PR 13: curated the 12-slice full-game Pokemon Blue benchmark suite (Pallet Town -> Indigo Plateau Champion) with strategy-free goals, verified `MilestoneTracker` / Gen 1 RAM success predicates, and preserved PR #70 HM01/PC diagnostic matchers on `06-vermilion-cut.json` (keeping `bench/scenarios/vermilion-cut.json` intact); added deterministic preflight validation (`python -m harness.eval validate` with `--require-assets`, `--json`, and schema vs missing-asset separation) plus path-contained `--states-dir` override support on `validate` and `run`; added the 12-slice A/B runbook and report template in `docs/bench/full-game-blue-12.md` (linked from `docs/bench/README.md`) and full 12-slice offline `stream` vs `eval` A/B verification tests.
+
+### Changed
+- `harness/eval/scenario.py`, `harness/eval/runner.py`, `harness/eval/__main__.py`, `harness/eval/__init__.py`, `docs/bench/README.md` — wired `override_scenario_states_dir` / `override_suite_states_dir` (`--states-dir`), `validate_scenario` / `validate_suite` / `validate_paths` / `render_validation_report`, and the `validate` CLI subcommand into `harness.eval`.
+
 ## 2026-12-29
 
 ### Added

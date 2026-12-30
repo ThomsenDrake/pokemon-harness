@@ -1,0 +1,43 @@
+{
+  "id": "09-tower-snorlax",
+  "name": "09-tower-snorlax",
+  "description": "Lavender Town Pokemon Tower with Silph Scope, Mr. Fuji rescue, and Poke Flute reward.",
+  "goal": "Resolve the disturbance at Lavender Town's Pokemon Tower and obtain the Poke Flute.",
+  "start_state": "states/bench/09-tower-snorlax.state",
+  "max_turns": 180,
+  "budget_usd": 2.0,
+  "tags": ["full-game-blue-12", "mid-game", "dungeon", "story"],
+  "success": {
+    "kind": "bag_item",
+    "regex": "(?i)^Poke Flute$"
+  },
+  "metrics": [
+    {
+      "id": "poke_flute_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^Poke Flute$"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

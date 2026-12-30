@@ -1,0 +1,38 @@
+{
+  "id": "03-pewter-brock",
+  "name": "03-pewter-brock",
+  "description": "Viridian Forest traversal, party healing/training, and Pewter Gym battle against Brock.",
+  "goal": "Travel north to Pewter City and earn the Boulder Badge.",
+  "start_state": "states/bench/03-pewter-brock.state",
+  "max_turns": 180,
+  "budget_usd": 2.0,
+  "tags": ["full-game-blue-12", "early-game", "gym", "combat"],
+  "success": {
+    "kind": "milestone",
+    "milestone": "boulder-badge"
+  },
+  "metrics": [
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}
