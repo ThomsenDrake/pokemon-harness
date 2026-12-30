@@ -251,12 +251,15 @@ def parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
         ):
             continue
         name = value.get("name")
-        parsed[key] = {
+        entry: dict[str, Any] = {
             "map_id": dst_map,
             "x": dst_x,
             "y": dst_y,
             "name": name if isinstance(name, str) and name else f"map {dst_map}",
         }
+        if value.get("inferred_return") is True:
+            entry["inferred_return"] = True
+        parsed[key] = entry
     return parsed
 
 
@@ -620,12 +623,16 @@ class WorldMemory:
             return substring_matches[0]
         return None
 
-    def _discovered_adjacency(self) -> dict[int, list[dict[str, Any]]]:
+    def _discovered_adjacency(
+        self, *, include_inferred: bool = True
+    ) -> dict[int, list[dict[str, Any]]]:
         names = self.discovered_map_names()
         adjacency: dict[int, list[dict[str, Any]]] = {}
 
-        warp_rows: list[tuple[int, int, int, int, dict[str, Any]]] = []
+        warp_rows: list[tuple[int, bool, int, int, int, dict[str, Any]]] = []
         for key, dest in self.warps.items():
+            if not include_inferred and dest.get("inferred_return"):
+                continue
             parts = key.split(",")
             if len(parts) != 3:
                 continue
@@ -650,6 +657,7 @@ class WorldMemory:
             warp_rows.append(
                 (
                     src_map,
+                    bool(dest.get("inferred_return")),
                     sx,
                     sy,
                     dst_map,
@@ -666,8 +674,8 @@ class WorldMemory:
                     },
                 )
             )
-        for src_map, _sx, _sy, _dst_map, edge in sorted(
-            warp_rows, key=lambda row: (row[0], row[1], row[2], row[3])
+        for src_map, _inferred, _sx, _sy, _dst_map, edge in sorted(
+            warp_rows, key=lambda row: (row[0], row[1], row[2], row[3], row[4])
         ):
             adjacency.setdefault(src_map, []).append(edge)
 
@@ -745,49 +753,50 @@ class WorldMemory:
             return None
         if src_map == dst_map:
             return []
-        adjacency = self._discovered_adjacency()
-        start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
-        seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
-        parent: dict[
-            tuple[int, tuple[int, int] | None],
-            tuple[tuple[int, tuple[int, int] | None], dict[str, Any]],
-        ] = {}
-        queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
-        while queue:
-            cur_map, cur_pos = queue.popleft()
-            for edge in adjacency.get(cur_map, ()):
-                if can_reach_exit is not None and not can_reach_exit(
-                    cur_map, cur_pos, edge
-                ):
-                    continue
-                nxt_map = int(edge["to_map"])
-                if edge["kind"] == "warp":
-                    nxt_pos: tuple[int, int] | None = (
-                        int(edge["land_x"]),
-                        int(edge["land_y"]),
-                    )
-                else:
-                    raw_land = edge.get("land_tile")
-                    nxt_pos = (
-                        (int(raw_land[0]), int(raw_land[1]))
-                        if isinstance(raw_land, tuple) and len(raw_land) == 2
-                        else None
-                    )
-                nxt_state = (nxt_map, nxt_pos)
-                if nxt_state in seen:
-                    continue
-                seen.add(nxt_state)
-                parent[nxt_state] = ((cur_map, cur_pos), edge)
-                if nxt_map == dst_map:
-                    path: list[dict[str, Any]] = []
-                    node: tuple[int, tuple[int, int] | None] = nxt_state
-                    while node in parent:
-                        prev, step_edge = parent[node]
-                        path.append(dict(step_edge))
-                        node = prev
-                    path.reverse()
-                    return path
-                queue.append(nxt_state)
+        for include_inferred in (False, True):
+            adjacency = self._discovered_adjacency(include_inferred=include_inferred)
+            start_state: tuple[int, tuple[int, int] | None] = (src_map, start_pos)
+            seen: set[tuple[int, tuple[int, int] | None]] = {start_state}
+            parent: dict[
+                tuple[int, tuple[int, int] | None],
+                tuple[tuple[int, tuple[int, int] | None], dict[str, Any]],
+            ] = {}
+            queue: deque[tuple[int, tuple[int, int] | None]] = deque([start_state])
+            while queue:
+                cur_map, cur_pos = queue.popleft()
+                for edge in adjacency.get(cur_map, ()):
+                    if can_reach_exit is not None and not can_reach_exit(
+                        cur_map, cur_pos, edge
+                    ):
+                        continue
+                    nxt_map = int(edge["to_map"])
+                    if edge["kind"] == "warp":
+                        nxt_pos: tuple[int, int] | None = (
+                            int(edge["land_x"]),
+                            int(edge["land_y"]),
+                        )
+                    else:
+                        raw_land = edge.get("land_tile")
+                        nxt_pos = (
+                            (int(raw_land[0]), int(raw_land[1]))
+                            if isinstance(raw_land, tuple) and len(raw_land) == 2
+                            else None
+                        )
+                    nxt_state = (nxt_map, nxt_pos)
+                    if nxt_state in seen:
+                        continue
+                    seen.add(nxt_state)
+                    parent[nxt_state] = ((cur_map, cur_pos), edge)
+                    if nxt_map == dst_map:
+                        path: list[dict[str, Any]] = []
+                        node: tuple[int, tuple[int, int] | None] = nxt_state
+                        while node in parent:
+                            prev, step_edge = parent[node]
+                            path.append(dict(step_edge))
+                            node = prev
+                        path.reverse()
+                        return path
+                    queue.append(nxt_state)
         return None
 
     def reachable_discovered_maps(
@@ -1042,10 +1051,35 @@ class WorldMemory:
         dst_y: int,
         dst_name: str,
         *,
+        inferred_return: bool = False,
         on_discovery: Callable[[], None] | None = None,
     ) -> bool:
         key = f"{src_map},{src_x},{src_y}"
-        is_new = key not in self.warps
+        existing = self.warps.get(key)
+        if inferred_return:
+            if existing is not None and not existing.get("inferred_return"):
+                return False
+            entry: dict[str, Any] = {
+                "map_id": dst_map,
+                "x": dst_x,
+                "y": dst_y,
+                "name": dst_name,
+                "inferred_return": True,
+            }
+            if existing == entry:
+                return False
+            self.warps[key] = entry
+            self._mark_dirty()
+            return existing is None
+        is_new = existing is None or (
+            bool(existing.get("inferred_return"))
+            and (
+                existing.get("map_id"),
+                existing.get("x"),
+                existing.get("y"),
+            )
+            != (dst_map, dst_x, dst_y)
+        )
         if is_new and on_discovery is not None:
             on_discovery()
         self.warps[key] = {
@@ -1137,6 +1171,11 @@ class WorldMemory:
         if not learned:
             return "" if suppress_untaken else " not taken yet"
         name = learned.get("name") or f"map {learned.get('map_id')}"
+        if learned.get("inferred_return"):
+            return (
+                f" leads back to {name} ({learned['x']},{learned['y']}) "
+                "[arrived from here]"
+            )
         return f" used, leads to {name} ({learned['x']},{learned['y']})"
 
     def is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:

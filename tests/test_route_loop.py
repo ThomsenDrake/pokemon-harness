@@ -137,14 +137,16 @@ def test_single_pokecenter_round_trip_does_not_fire() -> None:
     assert _route_line(text) is None
 
 
-def test_new_tile_clears_the_route_loop() -> None:
+def test_stray_floor_tile_does_not_clear_the_route_loop() -> None:
     agent = make_agent()
     text = _pingpong(agent, ROUTE_LOOP_PINGPONG_TRIPS)
     assert _route_line(text) is not None
+    epoch_before = agent._route_epoch
     agent._remember_tile(MAP_A, 4, 4)
+    assert agent._route_epoch == epoch_before
     text = _observe(agent, MAP_A, TILE_A[0], TILE_A[1])
-    assert _route_line(text) is None
-    assert agent._route_loop_note is None
+    assert _route_line(text) is not None
+    assert agent._route_loop_note is not None
 
 
 def test_new_map_clears_the_route_loop() -> None:

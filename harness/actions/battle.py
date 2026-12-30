@@ -1251,11 +1251,25 @@ class BattleController:
         while attempts < 3 and self._env.status().get("battle"):
             attempts += 1
             for button in ("B", "UP", "LEFT"):
+                mid = self._env.status()
+                self.note_battle_wipe(mid)
+                if not mid.get("battle"):
+                    self.run_confirmed = True
+                    break
                 self._env.press(button)
                 self._env.sequence([{"type": "wait", "frames": 20}])
+            if self.run_confirmed:
+                break
             for button in ("DOWN", "RIGHT", "A"):
+                mid = self._env.status()
+                self.note_battle_wipe(mid)
+                if not mid.get("battle"):
+                    self.run_confirmed = True
+                    break
                 self._env.press(button)
                 self._env.sequence([{"type": "wait", "frames": 30}])
+            if self.run_confirmed:
+                break
             for _ in range(8):
                 mid = self._env.status()
                 self.note_battle_wipe(mid)

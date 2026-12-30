@@ -12,7 +12,7 @@ CIRCUIT_BREAKER_IDLE_TURNS = 24
 ROUTE_LOOP_PREFIX = "ROUTE LOOP:"
 ROUTE_LOOP_HISTORY = 40
 ROUTE_LOOP_WINDOW = 30
-ROUTE_LOOP_PINGPONG_TRIPS = 4
+ROUTE_LOOP_PINGPONG_TRIPS = 3
 ROUTE_LOOP_CYCLE_MIN = 2
 ROUTE_LOOP_CYCLE_MAX = 6
 ROUTE_LOOP_CYCLE_REPEATS = 3
@@ -86,11 +86,88 @@ def turn_span(segment: list[dict[str, Any]]) -> int:
     return span if span > 0 else len(segment)
 
 
+RouteProgressSignature = tuple[
+    tuple[tuple[str, int], ...] | None,
+    tuple[str, ...] | None,
+    tuple[str, ...],
+    tuple[str, ...],
+]
+
+
+def _route_progress_signature(
+    status: Mapping[str, Any],
+    prev: RouteProgressSignature | None = None,
+) -> RouteProgressSignature:
+    if status.get("bag_readable") is False:
+        bag_tuple: tuple[tuple[str, int], ...] | None = prev[0] if prev is not None else None
+        bag_keys_tuple: tuple[str, ...] | None = prev[1] if prev is not None else None
+    else:
+        bag_counts: dict[str, int] = {}
+        bag_keys: set[str] = set()
+        raw_bag = status.get("bag")
+        if isinstance(raw_bag, list):
+            for item in raw_bag:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                qty = item.get("quantity")
+                bag_counts[name] = bag_counts.get(name, 0) + (
+                    qty if isinstance(qty, int) else 1
+                )
+                if item.get("key_item"):
+                    bag_keys.add(name)
+        bag_tuple = tuple(sorted(bag_counts.items()))
+        bag_keys_tuple = tuple(sorted(bag_keys))
+    raw_keys = status.get("key_items")
+    status_keys = (
+        tuple(sorted(entry for entry in raw_keys if isinstance(entry, str) and entry))
+        if isinstance(raw_keys, list)
+        else ()
+    )
+    raw_badges = status.get("badges")
+    badges = (
+        tuple(sorted(entry for entry in raw_badges if isinstance(entry, str) and entry))
+        if isinstance(raw_badges, list)
+        else ()
+    )
+    return bag_tuple, bag_keys_tuple, status_keys, badges
+
+
+def _route_progress_advanced(
+    prev: RouteProgressSignature,
+    curr: RouteProgressSignature,
+) -> bool:
+    if prev == curr:
+        return False
+    prev_bag, prev_bag_keys, prev_status_keys, prev_badges = prev
+    curr_bag, curr_bag_keys, curr_status_keys, curr_badges = curr
+    if curr_status_keys != prev_status_keys:
+        return True
+    if set(curr_badges) - set(prev_badges):
+        return True
+    if prev_bag_keys is not None and curr_bag_keys is not None:
+        if curr_bag_keys != prev_bag_keys:
+            return True
+    if prev_bag is not None and curr_bag is not None:
+        prev_map = dict(prev_bag)
+        if any(qty > prev_map.get(name, 0) for name, qty in curr_bag):
+            return True
+    return False
+
+
 def detect_pingpong(
     window: list[dict[str, Any]], route_epoch: int
 ) -> dict[str, Any] | None:
+    clean_tail: list[dict[str, Any]] = []
+    for item in reversed(window):
+        if item.get("epoch") != route_epoch:
+            break
+        clean_tail.append(item)
+    clean_tail.reverse()
     groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
-    for item in window:
+    for item in clean_tail:
         a, b = item["from_map"], item["to_map"]
         if a == b:
             continue
@@ -102,8 +179,6 @@ def detect_pingpong(
         back = [item for item in items if item["from_map"] == hi]
         trips = min(len(forward), len(back))
         if trips < ROUTE_LOOP_PINGPONG_TRIPS:
-            continue
-        if not segment_clean(items, route_epoch):
             continue
         forward_tiles = {(item["from_x"], item["from_y"]) for item in forward}
         back_tiles = {(item["from_x"], item["from_y"]) for item in back}
@@ -322,6 +397,7 @@ class LoopDiagnostics:
         self.last_settled_pose: tuple[int, int, int] | None = None
         self.pending_warp_transition: dict[str, int] | None = None
         self.route_crossed: bool = False
+        self._last_route_progress: RouteProgressSignature | None = None
 
     def clear(self) -> None:
         self.recent_actions = []
@@ -337,6 +413,7 @@ class LoopDiagnostics:
         self.last_settled_pose = None
         self.pending_warp_transition = None
         self.route_crossed = False
+        self._last_route_progress = None
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -361,6 +438,7 @@ class LoopDiagnostics:
         self.last_settled_pose = None
         self.pending_warp_transition = None
         self.route_crossed = False
+        self._last_route_progress = None
 
     def record_recent_action(self, summary: str) -> None:
         if summary:
@@ -540,6 +618,13 @@ class LoopDiagnostics:
         map_id = status.get("map_id")
         if not (isinstance(map_id, int) and isinstance(x, int) and isinstance(y, int)):
             return note
+        progress = _route_progress_signature(status, prev=self._last_route_progress)
+        if self._last_route_progress is not None and _route_progress_advanced(
+            self._last_route_progress, progress
+        ):
+            self.mark_route_discovery()
+            note = self.route_loop_note
+        self._last_route_progress = progress
         self.route_tick += 1
         self.record_settled_transition(map_id, x, y)
         crossed = self.route_crossed

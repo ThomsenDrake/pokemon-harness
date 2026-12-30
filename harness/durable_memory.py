@@ -244,7 +244,16 @@ def merge_learned_warps(
     merged = dict(committed)
     added = 0
     for key, value in live.items():
-        if key not in merged:
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = value
+            added += 1
+        elif (
+            isinstance(existing, dict)
+            and existing.get("inferred_return") is True
+            and isinstance(value, dict)
+            and not value.get("inferred_return")
+        ):
             merged[key] = value
             added += 1
     return merged, added
