@@ -36,6 +36,8 @@ from harness.eval.report import (
 )
 from harness.eval.runner import (
     HARD_MAX_TURNS,
+    required_sym_labels_for_scenario,
+    required_sym_labels_for_success,
     resolve_eval_sym,
     resolve_rom_path,
     run_scenario,
@@ -106,6 +108,8 @@ __all__ = [
     "render_markdown",
     "render_suite_report",
     "render_validation_report",
+    "required_sym_labels_for_scenario",
+    "required_sym_labels_for_success",
     "resolve_eval_sym",
     "resolve_rom_path",
     "run_scenario",

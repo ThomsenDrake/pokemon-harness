@@ -111,20 +111,29 @@ class _FakeLLM:
         )
 
 
-def _write_sym(path: Path, base: Path) -> None:
-    path.write_text(
-        base.read_text(encoding="utf-8")
-        + "\n".join(
+def _write_sym(path: Path, base: Path, *, include_predicate_labels: bool = True) -> None:
+    extra = [
+        "",
+        f"00:{_FAKE_FONT:04X} wFontLoaded",
+        f"00:{_FAKE_HWY:04X} hWY",
+        f"00:{_FAKE_FACING:04X} wSpritePlayerStateData1FacingDirection",
+        f"00:{_FAKE_PLAY_HOURS:04X} wPlayTimeHours",
+        f"00:{_FAKE_PLAY_MINUTES:04X} wPlayTimeMinutes",
+    ]
+    if include_predicate_labels:
+        extra.extend(
             [
-                "",
-                f"00:{_FAKE_FONT:04X} wFontLoaded",
-                f"00:{_FAKE_HWY:04X} hWY",
-                f"00:{_FAKE_FACING:04X} wSpritePlayerStateData1FacingDirection",
-                f"00:{_FAKE_PLAY_HOURS:04X} wPlayTimeHours",
-                f"00:{_FAKE_PLAY_MINUTES:04X} wPlayTimeMinutes",
-                "",
+                "00:D16B wPartyMon1",
+                "00:D31D wNumBagItems",
+                "00:D31E wBagItems",
+                "00:D356 wObtainedBadges",
+                "00:D747 wEventFlags",
+                "00:C3A0 wTileMap",
             ]
-        ),
+        )
+    extra.append("")
+    path.write_text(
+        base.read_text(encoding="utf-8") + "\n".join(extra),
         encoding="utf-8",
     )
 
@@ -239,8 +248,15 @@ def test_all_12_success_predicates_are_verified_and_fire() -> None:
 
 
 def test_validate_cli_assets_json_and_invalid_milestone(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    fake_rom: Path,
+    fake_sym: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("POKEMON_ROM_PATH", raising=False)
+    monkeypatch.delenv("POKEMON_SYM_PATH", raising=False)
+
     rc_default = eval_cli_main(["validate", "--suite", str(SUITE_PATH), "--json"])
     assert rc_default == 0
     parsed = json.loads(capsys.readouterr().out)
@@ -248,7 +264,7 @@ def test_validate_cli_assets_json_and_invalid_milestone(
     assert parsed["schema_valid"] is True
     assert parsed["assets_ready"] is False
     assert parsed["scenario_count"] == 12
-    assert parsed["missing_asset_count"] == 12
+    assert parsed["missing_asset_count"] >= 12
 
     rc_missing = eval_cli_main(
         ["validate", "--suite", str(SUITE_PATH), "--require-assets", "--json"]
@@ -264,6 +280,48 @@ def test_validate_cli_assets_json_and_invalid_milestone(
     for sid in EXPECTED_SLICE_IDS:
         (states_dir / f"{sid}.state").write_bytes(b"fake-state")
 
+    rc_no_rom = eval_cli_main(
+        [
+            "validate",
+            "--suite",
+            str(SUITE_PATH),
+            "--states-dir",
+            str(states_dir),
+            "--require-assets",
+            "--json",
+        ]
+    )
+    assert rc_no_rom == 1
+    parsed_no_rom = json.loads(capsys.readouterr().out)
+    assert parsed_no_rom["schema_valid"] is True
+    assert parsed_no_rom["assets_ready"] is False
+
+    rom = tmp_path / "pokeblue.gb"
+    rom.write_bytes(fake_rom.read_bytes())
+
+    rc_no_sym = eval_cli_main(
+        [
+            "validate",
+            "--suite",
+            str(SUITE_PATH),
+            "--states-dir",
+            str(states_dir),
+            "--rom",
+            str(rom),
+            "--require-assets",
+            "--json",
+        ]
+    )
+    assert rc_no_sym == 1
+    parsed_no_sym = json.loads(capsys.readouterr().out)
+    assert parsed_no_sym["schema_valid"] is True
+    assert parsed_no_sym["assets_ready"] is False
+    assert parsed_no_sym["rom"]["exists"] is True
+    assert parsed_no_sym["rom"]["sym_exists"] is False
+
+    sym = tmp_path / "pokeblue.sym"
+    _write_sym(sym, fake_sym, include_predicate_labels=True)
+
     rc_ready = eval_cli_main(
         [
             "validate",
@@ -271,6 +329,8 @@ def test_validate_cli_assets_json_and_invalid_milestone(
             str(SUITE_PATH),
             "--states-dir",
             str(states_dir),
+            "--rom",
+            str(rom),
             "--require-assets",
             "--json",
         ]
@@ -362,6 +422,167 @@ def test_validate_cli_assets_json_and_invalid_milestone(
     assert any("event_flag" in e for e in errs)
     assert any("not a valid regex" in e for e in errs)
     assert any("no capture group" in e for e in errs)
+
+
+def test_validate_predicate_sym_labels_and_sym_errors_stay_out_of_schema_valid(
+    tmp_path: Path,
+    fake_rom: Path,
+    fake_sym: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rom = tmp_path / "pokeblue.gb"
+    rom.write_bytes(fake_rom.read_bytes())
+    sym = tmp_path / "pokeblue.sym"
+    _write_sym(sym, fake_sym, include_predicate_labels=False)
+
+    states_dir = tmp_path / "states"
+    states_dir.mkdir()
+    for sid in EXPECTED_SLICE_IDS:
+        (states_dir / f"{sid}.state").write_bytes(b"fake-state")
+
+    report = validate_paths(
+        suite_path=SUITE_PATH,
+        rom_path=rom,
+        states_dir=states_dir,
+        require_assets=False,
+    )
+    assert report["schema_valid"] is True
+    assert report["ok"] is True
+    assert report["assets_ready"] is False
+    assert report["errors"] == []
+
+    by_id = {item["id"]: item for item in report["scenarios"]}
+    assert by_id["10-silph-co"]["ok"] is True
+    assert by_id["10-silph-co"]["assets_ready"] is False
+    assert "wEventFlags" in by_id["10-silph-co"]["assets"]["sym"]["missing_labels"]
+    assert by_id["04-mt-moon"]["assets_ready"] is True
+
+    report_req = validate_paths(
+        suite_path=SUITE_PATH,
+        rom_path=rom,
+        states_dir=states_dir,
+        require_assets=True,
+    )
+    assert report_req["schema_valid"] is True
+    assert report_req["assets_ready"] is False
+    assert report_req["ok"] is False
+
+    import harness.eval.validate as validate_mod
+
+    monkeypatch.setattr(
+        validate_mod,
+        "parse_sym_file",
+        lambda _path: (_ for _ in ()).throw(OSError("corrupt sym")),
+    )
+    broken_report = validate_paths(
+        suite_path=SUITE_PATH,
+        rom_path=rom,
+        states_dir=states_dir,
+        require_assets=False,
+    )
+    assert broken_report["schema_valid"] is True
+    assert broken_report["ok"] is True
+    assert broken_report["assets_ready"] is False
+    assert broken_report["errors"] == []
+    assert any("corrupt sym" in err for err in broken_report["asset_errors"])
+
+
+def test_validate_rom_precedence_unhashable_fields_and_gen1_map_bounds(
+    tmp_path: Path,
+    fake_rom: Path,
+    fake_sym: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    valid_rom = tmp_path / "override.gb"
+    valid_rom.write_bytes(fake_rom.read_bytes())
+    valid_sym = tmp_path / "override.sym"
+    _write_sym(valid_sym, fake_sym, include_predicate_labels=True)
+    state_file = tmp_path / "s.state"
+    state_file.write_bytes(b"state")
+
+    scenario_with_bad_rom = tmp_path / "bad-rom-scenario.json"
+    scenario_with_bad_rom.write_text(
+        json.dumps(
+            {
+                "id": "rom-override-slice",
+                "start_state": str(state_file),
+                "rom": str(tmp_path / "does-not-exist.gb"),
+                "max_turns": 20,
+                "success": {"kind": "event_flag", "flag": 1935},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    overridden = validate_paths(
+        scenario_paths=[scenario_with_bad_rom],
+        rom_path=valid_rom,
+        require_assets=True,
+    )
+    assert overridden["schema_valid"] is True
+    assert overridden["assets_ready"] is True
+    assert overridden["ok"] is True
+    assert overridden["scenarios"][0]["assets"]["rom"]["path"] == str(valid_rom)
+
+    not_overridden = validate_paths(
+        scenario_paths=[scenario_with_bad_rom],
+        require_assets=True,
+    )
+    assert not_overridden["schema_valid"] is True
+    assert not_overridden["assets_ready"] is False
+    assert not_overridden["ok"] is False
+
+    unhashable_scenario = tmp_path / "unhashable.json"
+    unhashable_scenario.write_text(
+        json.dumps(
+            {
+                "id": "unhashable-slice",
+                "start_state": str(state_file),
+                "max_turns": 10,
+                "success": {"kind": ["map_id"], "map_id": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_unhashable = eval_cli_main(
+        ["validate", "--scenario", str(unhashable_scenario), "--json"]
+    )
+    assert rc_unhashable == 1
+    parsed_unhashable = json.loads(capsys.readouterr().out)
+    assert parsed_unhashable["ok"] is False
+    assert parsed_unhashable["schema_valid"] is False
+
+    unhashable_suite = tmp_path / "unhashable-suite.json"
+    unhashable_suite.write_text(
+        json.dumps(
+            {
+                "name": "bad-suite",
+                "default_preset": ["eval"],
+                "scenarios": [str(scenario_with_bad_rom)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    suite_err = validate_paths(suite_path=unhashable_suite)
+    assert suite_err["schema_valid"] is False
+    assert suite_err["ok"] is False
+
+    high_map = tmp_path / "high-map.json"
+    high_map.write_text(
+        json.dumps(
+            {
+                "id": "high-map-slice",
+                "start_state": str(state_file),
+                "max_turns": 10,
+                "success": {"kind": "map_id", "map_id": 300},
+            }
+        ),
+        encoding="utf-8",
+    )
+    high_map_report = validate_paths(scenario_paths=[high_map])
+    assert high_map_report["schema_valid"] is False
+    assert high_map_report["ok"] is False
+    assert any("0..255" in err for err in high_map_report["scenarios"][0]["errors"])
 
 
 def test_states_dir_override_and_path_traversal_guard(tmp_path: Path) -> None:
