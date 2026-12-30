@@ -113,6 +113,7 @@ from harness.memory.working import (
     validate_note_index,
 )
 from harness.memory.world import (
+    ObservedComponent,
     WorldMemory,
     destination_from_hops,
     encode_failed_gotos,
@@ -324,6 +325,9 @@ class PokemonRunner(PokemonAgent):
                 input_locked=lambda: self._input_locked(),
                 two_option_menu_ready=lambda pk: self._two_option_menu_ready(pk),
                 nav_result=lambda st, x, y: self._nav_result(st, x, y),
+                observe_current_component=lambda st, x, y, pk=None: self._nav.observe_current_component(
+                    st, x, y, pokemon=pk
+                ),
                 format_exits=lambda st, x, y, exits: self._format_exits(st, x, y, exits),
                 format_area_exits=lambda st, x, y, exits, conns: self._format_area_exits(
                     st, x, y, exits, conns
@@ -843,6 +847,14 @@ class PokemonRunner(PokemonAgent):
     @_warps.setter
     def _warps(self, value: dict[str, dict[str, Any]]) -> None:
         self._world_memory.warps = value
+
+    @property
+    def _map_components(self) -> dict[int, list[ObservedComponent]]:
+        return self._world_memory.map_components
+
+    @_map_components.setter
+    def _map_components(self, value: dict[int, list[ObservedComponent]]) -> None:
+        self._world_memory.map_components = value
 
     @property
     def _tiles(self) -> dict[int, set[tuple[int, int]]]:

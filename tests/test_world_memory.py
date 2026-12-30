@@ -406,6 +406,7 @@ def test_serialize_restore_parity_and_gym_agent_property_sync() -> None:
         "world": {},
         "warps": {},
         "crossed_connections": {},
+        "map_components": {},
         "tiles": {},
         "failed_gotos": [],
         "pending_goto": None,
