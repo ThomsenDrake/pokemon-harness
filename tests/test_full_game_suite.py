@@ -15,7 +15,7 @@ from env.emulator import FakeEmulator
 from harness.eval.__main__ import main as eval_cli_main
 from harness.eval.matchers import success_reached
 from harness.eval.report import compare_runs
-from harness.eval.runner import HARD_MAX_TURNS, run_suite
+from harness.eval.runner import HARD_MAX_TURNS, run_suite, run_trial
 from harness.eval.scenario import (
     _SAFE_ID_RE,
     load_scenario,
@@ -531,6 +531,46 @@ def test_validate_rom_precedence_unhashable_fields_and_gen1_map_bounds(
     assert not_overridden["schema_valid"] is True
     assert not_overridden["assets_ready"] is False
     assert not_overridden["ok"] is False
+
+    scenario_with_good_rom = tmp_path / "good-rom-scenario.json"
+    scenario_with_good_rom.write_text(
+        json.dumps(
+            {
+                "id": "good-rom-slice",
+                "start_state": str(state_file),
+                "rom": str(valid_rom),
+                "max_turns": 20,
+                "success": {"kind": "map_id", "map_id": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mixed_report = validate_paths(
+        scenario_paths=[scenario_with_good_rom, scenario_with_bad_rom],
+        require_assets=True,
+    )
+    assert mixed_report["schema_valid"] is True
+    assert mixed_report["assets_ready"] is False
+    assert mixed_report["rom"]["exists"] is False
+    assert mixed_report["rom"]["sym_exists"] is False
+
+    partial_sym = tmp_path / "partial.sym"
+    _write_sym(partial_sym, fake_sym, include_predicate_labels=False)
+    silph_scenario = load_scenario(REPO_ROOT / "bench" / "scenarios" / "10-silph-co.json")
+    silph_states_dir = tmp_path / "silph-states"
+    silph_states_dir.mkdir()
+    (silph_states_dir / "10-silph-co.state").write_bytes(b"state")
+    silph_ready_state = override_scenario_states_dir(silph_scenario, silph_states_dir)
+    with pytest.raises(SystemExit, match="wEventFlags"):
+        run_trial(
+            scenario=silph_ready_state,
+            trial_index=1,
+            run_dir=tmp_path / "silph-run",
+            rom_path=valid_rom,
+            sym_path=partial_sym,
+            emulator_factory=lambda r, s: _SuiteFakeEmulator(r, s),
+            llm=_FakeLLM(),
+        )
 
     unhashable_scenario = tmp_path / "unhashable.json"
     unhashable_scenario.write_text(

@@ -349,7 +349,11 @@ def run_trial(
     if sav_path is not None:
         refuse_live_writes([sav_path, sav_writeback or sav_path], resolved_live)
 
-    resolved_sym = resolve_eval_sym(rom_path, sym_path)
+    resolved_sym = resolve_eval_sym(
+        rom_path,
+        sym_path,
+        required_labels=required_sym_labels_for_scenario(scenario),
+    )
     symbols = parse_sym_file(resolved_sym)
 
     effective_budget = budget_usd if budget_usd is not None else scenario.budget_usd

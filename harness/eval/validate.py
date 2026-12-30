@@ -429,9 +429,15 @@ def validate_suite(
     rom_info = {
         "explicit": rom_path is not None,
         "path": first_rom.get("path"),
-        "exists": bool(first_rom.get("exists")),
+        "exists": bool(scenario_reports) and all(
+            bool((item["assets"].get("rom") or {}).get("exists"))
+            for item in scenario_reports
+        ),
         "sym_path": first_sym.get("path"),
-        "sym_exists": bool(first_sym.get("exists")),
+        "sym_exists": bool(scenario_reports) and all(
+            bool((item["assets"].get("sym") or {}).get("exists"))
+            for item in scenario_reports
+        ),
         "sym_usable": bool(scenario_reports) and all(
             bool((item["assets"].get("sym") or {}).get("usable"))
             for item in scenario_reports
