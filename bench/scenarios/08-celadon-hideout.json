@@ -1,0 +1,48 @@
+{
+  "id": "08-celadon-hideout",
+  "name": "08-celadon-hideout",
+  "description": "Celadon Game Corner secret entrance, Rocket Hideout floors, Lift Key, and Giovanni battle for the Silph Scope.",
+  "goal": "Investigate Team Rocket in Celadon City and obtain the Silph Scope.",
+  "start_state": "states/bench/08-celadon-hideout.state",
+  "max_turns": 200,
+  "budget_usd": 2.5,
+  "tags": ["full-game-blue-12", "mid-game", "dungeon", "puzzle"],
+  "success": {
+    "kind": "bag_item",
+    "regex": "(?i)^Silph Scope$"
+  },
+  "metrics": [
+    {
+      "id": "lift_key_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^Lift Key$"
+    },
+    {
+      "id": "silph_scope_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^Silph Scope$"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "id": "12-victory-road-e4",
+  "name": "12-victory-road-e4",
+  "description": "Victory Road boulder puzzles and Indigo Plateau Elite Four + Champion gauntlet.",
+  "goal": "Cross Victory Road and become the Pokemon League Champion at Indigo Plateau.",
+  "start_state": "states/bench/12-victory-road-e4.state",
+  "max_turns": 300,
+  "budget_usd": 3.5,
+  "tags": ["full-game-blue-12", "endgame", "puzzle", "combat", "league"],
+  "success": {
+    "kind": "milestone",
+    "milestone": "champion"
+  },
+  "metrics": [
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

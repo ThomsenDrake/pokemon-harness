@@ -1,0 +1,43 @@
+{
+  "id": "05-cerulean-bill",
+  "name": "05-cerulean-bill",
+  "description": "Cerulean City north routes, Nugget Bridge, and Bill's Sea Cottage to obtain the S.S. Ticket.",
+  "goal": "Explore north of Cerulean City and obtain the S.S. Ticket.",
+  "start_state": "states/bench/05-cerulean-bill.state",
+  "max_turns": 150,
+  "budget_usd": 1.5,
+  "tags": ["full-game-blue-12", "early-mid-game", "navigation", "story"],
+  "success": {
+    "kind": "bag_item",
+    "regex": "(?i)^S\\.S\\. Ticket$"
+  },
+  "metrics": [
+    {
+      "id": "ss_ticket_turn",
+      "kind": "first_bag_item",
+      "regex": "(?i)^S\\.S\\. Ticket$"
+    },
+    {
+      "id": "llm_calls",
+      "kind": "llm_calls"
+    },
+    {
+      "id": "prompt_tokens",
+      "kind": "usage",
+      "field": "prompt_tokens"
+    },
+    {
+      "id": "completion_tokens",
+      "kind": "usage",
+      "field": "completion_tokens"
+    },
+    {
+      "id": "cost_usd",
+      "kind": "cost"
+    },
+    {
+      "id": "wall_time_s",
+      "kind": "wall_time"
+    }
+  ]
+}

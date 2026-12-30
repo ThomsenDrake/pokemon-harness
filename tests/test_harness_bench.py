@@ -270,6 +270,7 @@ def _write_eval_sym(path: Path, base: Path) -> None:
                 f"00:{_FAKE_FACING:04X} wSpritePlayerStateData1FacingDirection",
                 f"00:{_FAKE_PLAY_HOURS:04X} wPlayTimeHours",
                 f"00:{_FAKE_PLAY_MINUTES:04X} wPlayTimeMinutes",
+                "00:D16B wPartyMon1",
                 "",
             ]
         ),

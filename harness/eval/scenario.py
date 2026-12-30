@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -180,28 +181,32 @@ def _resolve_path(anchor_path: Path, value: str) -> Path:
     return repo_relative
 
 
+def _non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _parse_success(raw: Any) -> SuccessDef:
     if not isinstance(raw, dict):
         raise ValueError("scenario success must be an object")
     kind = raw.get("kind")
-    if kind not in SUCCESS_KINDS:
+    if not isinstance(kind, str) or kind not in SUCCESS_KINDS:
         known = ", ".join(sorted(SUCCESS_KINDS))
         raise ValueError(f"unknown success kind {kind!r}; known: {known}")
-    if kind == "party_knows_move" and not str(raw.get("move") or "").strip():
+    if kind == "party_knows_move" and not _non_empty_str(raw.get("move")):
         raise ValueError("success party_knows_move requires move")
     if kind == "party_count_gt":
         _parse_int_ge(raw.get("n"), name="success party_count_gt n", minimum=0)
-    if kind == "bag_item" and not str(raw.get("regex") or "").strip():
+    if kind == "bag_item" and not _non_empty_str(raw.get("regex")):
         raise ValueError("success bag_item requires regex")
-    if kind == "screen_text" and not str(raw.get("regex") or "").strip():
+    if kind == "screen_text" and not _non_empty_str(raw.get("regex")):
         raise ValueError("success screen_text requires regex")
     if kind == "map_id":
         _parse_int_ge(raw.get("map_id"), name="success map_id", minimum=0)
     if kind == "badge_count_gte":
         _parse_int_ge(raw.get("n"), name="success badge_count_gte n", minimum=1)
-    if kind == "badge" and not str(raw.get("badge") or "").strip():
+    if kind == "badge" and not _non_empty_str(raw.get("badge")):
         raise ValueError("success badge requires badge")
-    if kind == "milestone" and not str(raw.get("milestone") or "").strip():
+    if kind == "milestone" and not _non_empty_str(raw.get("milestone")):
         raise ValueError("success milestone requires milestone")
     if kind == "event_flag":
         _parse_int_ge(raw.get("flag"), name="success event_flag flag", minimum=0)
@@ -215,20 +220,20 @@ def _parse_metric(raw: Any, index: int) -> MetricDef:
     kind = raw.get("kind")
     if not isinstance(metric_id, str) or not metric_id.strip():
         raise ValueError(f"metrics[{index}] needs a non-empty id")
-    if kind not in METRIC_KINDS:
+    if not isinstance(kind, str) or kind not in METRIC_KINDS:
         known = ", ".join(sorted(METRIC_KINDS))
         raise ValueError(f"metrics[{index}] unknown kind {kind!r}; known: {known}")
     spec = dict(raw)
-    if kind in {"first_screen_text", "first_bag_item"} and not str(spec.get("regex") or "").strip():
+    if kind in {"first_screen_text", "first_bag_item"} and not _non_empty_str(spec.get("regex")):
         raise ValueError(f"metric {metric_id} requires regex")
     if kind == "first_party_count_gt":
         _parse_int_ge(spec.get("n"), name=f"metric {metric_id} n", minimum=0)
-    if kind == "first_party_move" and not str(spec.get("move") or "").strip():
+    if kind == "first_party_move" and not _non_empty_str(spec.get("move")):
         raise ValueError(f"metric {metric_id} requires move")
-    if kind == "tool_count" and not str(spec.get("tool") or "").strip():
+    if kind == "tool_count" and not _non_empty_str(spec.get("tool")):
         raise ValueError(f"metric {metric_id} requires tool")
     if kind == "count_actions_after":
-        if not str(spec.get("action") or "").strip():
+        if not _non_empty_str(spec.get("action")):
             raise ValueError(f"metric {metric_id} requires action")
         after = spec.get("after")
         if not isinstance(after, dict) or not after:
@@ -237,13 +242,17 @@ def _parse_metric(raw: Any, index: int) -> MetricDef:
         after = spec.get("after")
         if not isinstance(after, dict) or not after:
             raise ValueError(f"metric {metric_id} requires after")
-        if not str(spec.get("regex") or "").strip():
+        if not _non_empty_str(spec.get("regex")):
             raise ValueError(f"metric {metric_id} requires regex")
-    if kind == "count_pc_unchanged" and not str(spec.get("after_screen_text") or "").strip():
+    if kind == "count_pc_unchanged" and not _non_empty_str(spec.get("after_screen_text")):
         raise ValueError(f"metric {metric_id} requires after_screen_text")
     if kind == "usage":
         field_name = spec.get("field")
-        if field_name not in {"prompt_tokens", "completion_tokens", "total_tokens"}:
+        if not isinstance(field_name, str) or field_name not in {
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+        }:
             raise ValueError(
                 f"metric {metric_id} usage field must be prompt_tokens, "
                 "completion_tokens, or total_tokens"
@@ -418,7 +427,9 @@ def load_suite(path: Path) -> Suite:
         name="suite default_budget_usd",
     )
     preset_raw = payload.get("default_preset", payload.get("preset"))
-    if preset_raw is not None and preset_raw not in {"eval", "stream"}:
+    if preset_raw is not None and (
+        not isinstance(preset_raw, str) or preset_raw not in {"eval", "stream"}
+    ):
         raise ValueError(f"unknown suite preset {preset_raw!r}; expected 'eval' or 'stream'")
 
     entries = payload.get("scenarios")
@@ -461,3 +472,50 @@ def load_suite(path: Path) -> Suite:
         default_preset=preset_raw,
         raw=payload,
     )
+
+
+def override_scenario_states_dir(scenario: Scenario, states_dir: Path) -> Scenario:
+    base = states_dir.expanduser().resolve()
+    if base.exists() and not base.is_dir():
+        raise ValueError(f"states_dir must be a directory: {states_dir}")
+
+    raw_start = scenario.raw.get("start_state")
+    if isinstance(raw_start, str):
+        raw_parts = Path(raw_start).parts
+        if ".." in raw_parts:
+            raise ValueError(
+                f"scenario {scenario.id!r} start_state contains path traversal: {raw_start!r}"
+            )
+        filename = Path(raw_start).name
+    else:
+        filename = scenario.start_state.name
+
+    if (
+        not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+    ):
+        raise ValueError(
+            f"scenario {scenario.id!r} has invalid state filename for --states-dir: {filename!r}"
+        )
+
+    candidate = (base / filename).resolve()
+    if candidate == base or candidate.parent != base:
+        raise ValueError(
+            f"resolved state path {candidate} escapes --states-dir {base}"
+        )
+    if os.path.commonpath([str(base), str(candidate)]) != str(base):
+        raise ValueError(
+            f"resolved state path {candidate} escapes --states-dir {base}"
+        )
+    return replace(scenario, start_state=candidate)
+
+
+def override_suite_states_dir(suite: Suite, states_dir: Path) -> Suite:
+    updated = tuple(
+        override_scenario_states_dir(scenario, states_dir)
+        for scenario in suite.scenarios
+    )
+    return replace(suite, scenarios=updated)
+

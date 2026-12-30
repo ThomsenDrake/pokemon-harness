@@ -9,7 +9,7 @@ import shutil
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Mapping, cast
+from typing import Any, Callable, Mapping, Sequence, cast
 
 from env.emulator import PyBoyEmulator
 from env.paths import configured_rom_path, default_rom_path, resolve_sym_path
@@ -33,7 +33,14 @@ from harness.eval.local_env import LocalEnvClient
 from harness.eval.matchers import read_jsonl, success_reached
 from harness.eval.metrics import compute_trial_metrics
 from harness.eval.report import write_suite_report
-from harness.eval.scenario import Scenario, Suite, load_scenario, suite_from_scenarios
+from harness.eval.scenario import (
+    Scenario,
+    SuccessDef,
+    Suite,
+    load_scenario,
+    override_suite_states_dir,
+    suite_from_scenarios,
+)
 from harness.runtime.loop import PokemonRunner
 
 HARD_MAX_TURNS = 500
@@ -46,6 +53,46 @@ REQUIRED_EVAL_LABELS = (
     "hWY",
     "wSpritePlayerStateData1FacingDirection",
 )
+
+
+def required_sym_labels_for_success(success: SuccessDef) -> tuple[str, ...]:
+    labels: list[str] = list(REQUIRED_EVAL_LABELS)
+
+    def _add(*names: str) -> None:
+        for name in names:
+            if name not in labels:
+                labels.append(name)
+
+    kind = success.kind
+    spec = success.spec
+    if kind == "event_flag":
+        _add("wEventFlags")
+    elif kind == "bag_item":
+        _add("wNumBagItems", "wBagItems")
+    elif kind in {"badge", "badge_count_gte"}:
+        _add("wObtainedBadges")
+    elif kind in {"party_knows_move", "party_count_gt"}:
+        _add("wPartyCount", "wPartyMon1")
+    elif kind == "screen_text":
+        _add("wTileMap")
+    elif kind == "milestone":
+        raw_key = spec.get("milestone")
+        key = raw_key.strip().lower() if isinstance(raw_key, str) else ""
+        if key == "get-starter":
+            _add("wPartyCount", "wPartyMon1", "wEventFlags")
+        elif key in {"deliver-parcel", "route-2"}:
+            _add("wPartyCount", "wPartyMon1", "wEventFlags", "wNumBagItems", "wBagItems")
+        elif key == "ready-for-gym":
+            _add("wPartyCount", "wPartyMon1")
+        elif key.endswith("-badge"):
+            _add("wObtainedBadges")
+        elif key in {"elite-four", "champion"}:
+            _add("wObtainedBadges", "wEventFlags")
+    return tuple(labels)
+
+
+def required_sym_labels_for_scenario(scenario: Scenario) -> tuple[str, ...]:
+    return required_sym_labels_for_success(scenario.success)
 
 
 def resolve_rom_path(explicit: Path | None, scenario_rom: Path | None = None) -> Path:
@@ -63,7 +110,12 @@ def resolve_rom_path(explicit: Path | None, scenario_rom: Path | None = None) ->
     raise SystemExit("ROM not found; pass --rom or set POKEMON_ROM_PATH")
 
 
-def resolve_eval_sym(rom_path: Path, sym_path: Path | None) -> Path:
+def resolve_eval_sym(
+    rom_path: Path,
+    sym_path: Path | None,
+    *,
+    required_labels: Sequence[str] | None = None,
+) -> Path:
     if sym_path is not None:
         if not sym_path.is_file():
             raise SystemExit(f"symbol file not found: {sym_path}")
@@ -75,7 +127,8 @@ def resolve_eval_sym(rom_path: Path, sym_path: Path | None) -> Path:
                 f"no .sym labels file found for {rom_path.name}; pass --sym or set POKEMON_SYM_PATH"
             )
     symbols = parse_sym_file(resolved)
-    missing = [label for label in REQUIRED_EVAL_LABELS if symbols.address(label) is None]
+    needed = REQUIRED_EVAL_LABELS if required_labels is None else tuple(required_labels)
+    missing = [label for label in needed if symbols.address(label) is None]
     if missing:
         raise SystemExit(
             f"symbol file {resolved} is missing RAM labels required for replay metrics: "
@@ -296,7 +349,11 @@ def run_trial(
     if sav_path is not None:
         refuse_live_writes([sav_path, sav_writeback or sav_path], resolved_live)
 
-    resolved_sym = resolve_eval_sym(rom_path, sym_path)
+    resolved_sym = resolve_eval_sym(
+        rom_path,
+        sym_path,
+        required_labels=required_sym_labels_for_scenario(scenario),
+    )
     symbols = parse_sym_file(resolved_sym)
 
     effective_budget = budget_usd if budget_usd is not None else scenario.budget_usd
@@ -570,6 +627,7 @@ def run_suite(
     config_factory: Callable[..., HarnessConfig] | None = None,
     rom_path: Path | None = None,
     sym_path: Path | None = None,
+    states_dir: Path | None = None,
     model: str | None = None,
     provider: str | None = None,
     max_turns: int | None = None,
@@ -591,6 +649,12 @@ def run_suite(
         raise SystemExit("--trials must be >= 1")
     if workers < 1:
         raise SystemExit("--workers must be >= 1")
+
+    if states_dir is not None:
+        try:
+            suite = override_suite_states_dir(suite, states_dir)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
 
     resolved_preset = _resolve_suite_preset(preset, suite, config)
     env_snapshot = dict(os.environ) if environ is None else dict(environ)
@@ -680,6 +744,7 @@ def run_scenario(
     out_dir: Path,
     preset: PresetName | None = None,
     rom_path: Path | None = None,
+    states_dir: Path | None = None,
     model: str | None = None,
     provider: str | None = None,
     budget_usd: float | None = None,
@@ -700,6 +765,7 @@ def run_scenario(
         preset=preset,
         rom_path=rom_path,
         sym_path=sym_path,
+        states_dir=states_dir,
         model=model,
         provider=provider,
         max_turns=max_turns,

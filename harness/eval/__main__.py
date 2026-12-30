@@ -1,4 +1,4 @@
-"""Unified eval CLI: ``python -m harness.eval <run|report|compare|replay>``."""
+"""Unified eval CLI: ``python -m harness.eval <run|validate|report|compare|replay>``."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,7 @@ from harness.eval.replay import main as replay_main
 from harness.eval.report import compare_runs, render_suite_report, write_suite_report
 from harness.eval.runner import run_suite
 from harness.eval.scenario import load_scenario, load_suite, suite_from_scenarios
+from harness.eval.validate import render_validation_report, validate_paths
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,6 +40,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--out", type=Path, required=True, help="Output directory for run artifacts")
     run_p.add_argument("--rom", type=Path, default=None, help="ROM path override")
     run_p.add_argument("--sym", type=Path, default=None, help="Optional .sym labels file")
+    run_p.add_argument(
+        "--states-dir",
+        type=Path,
+        default=None,
+        dest="states_dir",
+        help="Optional directory overriding scenario start_state paths by filename",
+    )
     run_p.add_argument("--seed", type=int, default=None, help="Optional RNG seed")
     run_p.add_argument(
         "--guidance-mode",
@@ -83,6 +91,39 @@ def build_parser() -> argparse.ArgumentParser:
         dest="free_memory_turn",
     )
 
+    validate_p = sub.add_parser(
+        "validate", help="Validate scenario/suite schemas, predicates, and local asset readiness"
+    )
+    validate_p.add_argument("--suite", type=Path, default=None, help="Suite JSON/YAML file path")
+    validate_p.add_argument(
+        "--scenario",
+        type=Path,
+        action="append",
+        default=[],
+        help="Scenario JSON/YAML file path (repeatable)",
+    )
+    validate_p.add_argument("--rom", type=Path, default=None, help="Optional ROM path to verify")
+    validate_p.add_argument("--sym", type=Path, default=None, help="Optional .sym labels file")
+    validate_p.add_argument(
+        "--states-dir",
+        type=Path,
+        default=None,
+        dest="states_dir",
+        help="Optional directory overriding scenario start_state paths by filename",
+    )
+    validate_p.add_argument(
+        "--require-assets",
+        action="store_true",
+        dest="require_assets",
+        help="Exit non-zero if any required ROM/state/memory asset is missing on disk",
+    )
+    validate_p.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print pure JSON validation report to stdout",
+    )
+
     report_p = sub.add_parser("report", help="Render report.md from an existing run directory")
     report_p.add_argument("run_dir", nargs="?", type=Path, default=None, help="Run directory")
     report_p.add_argument("--out", type=Path, default=None, help="Run directory (alias for positional)")
@@ -109,6 +150,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--trials must be >= 1")
         if args.workers < 1:
             parser.error("--workers must be >= 1")
+    elif args.subcommand == "validate":
+        if args.suite is not None and args.scenario:
+            parser.error("pass either --suite or --scenario, not both")
+        if args.suite is None and not args.scenario:
+            parser.error("validate requires --suite or at least one --scenario")
     elif args.subcommand == "report":
         target = args.out or args.run_dir
         if target is None:
@@ -132,6 +178,7 @@ def _run_command(args: argparse.Namespace) -> int:
         preset=args.preset,
         rom_path=args.rom,
         sym_path=args.sym,
+        states_dir=args.states_dir,
         model=args.model,
         provider=args.provider,
         max_turns=args.max_turns,
@@ -148,6 +195,22 @@ def _run_command(args: argparse.Namespace) -> int:
     print(render_suite_report(result["summary"]))
     print(f"wrote {args.out / 'report.md'} and {args.out / 'metrics.json'}")
     return 0
+
+
+def _validate_command(args: argparse.Namespace) -> int:
+    report = validate_paths(
+        suite_path=args.suite,
+        scenario_paths=args.scenario,
+        rom_path=args.rom,
+        sym_path=args.sym,
+        states_dir=args.states_dir,
+        require_assets=bool(args.require_assets),
+    )
+    if args.as_json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_validation_report(report))
+    return 0 if report["ok"] else 1
 
 
 def _report_command(args: argparse.Namespace) -> int:
@@ -178,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(raw)
     if args.subcommand == "run":
         return _run_command(args)
+    if args.subcommand == "validate":
+        return _validate_command(args)
     if args.subcommand == "report":
         return _report_command(args)
     if args.subcommand == "compare":

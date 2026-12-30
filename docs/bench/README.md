@@ -1,5 +1,7 @@
 # Gym Agent benchmark & saved runs
 
+> **Full-game 12-slice suite (`full-game-blue-12`):** For the unified `python -m harness.eval` 12-slice Pokemon Blue benchmark suite, preflight validation (`validate`), and `stream` vs `eval` A/B runbook, see [`docs/bench/full-game-blue-12.md`](full-game-blue-12.md).
+
 This folder holds leaderboard results comparing LLM models on the Gym Agent's journey
 toward the Boulder Badge, plus self-contained HTML traces of the notable runs.
 

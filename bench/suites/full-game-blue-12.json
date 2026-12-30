@@ -1,0 +1,21 @@
+{
+  "name": "full-game-blue-12",
+  "description": "12-slice full-game Pokemon Blue benchmark suite from Pallet Town to the Indigo Plateau Champion.",
+  "default_preset": "eval",
+  "default_max_turns": 120,
+  "default_budget_usd": 1.5,
+  "scenarios": [
+    "bench/scenarios/01-pallet-starter.json",
+    "bench/scenarios/02-viridian-parcel.json",
+    "bench/scenarios/03-pewter-brock.json",
+    "bench/scenarios/04-mt-moon.json",
+    "bench/scenarios/05-cerulean-bill.json",
+    "bench/scenarios/06-vermilion-cut.json",
+    "bench/scenarios/07-vermilion-gym.json",
+    "bench/scenarios/08-celadon-hideout.json",
+    "bench/scenarios/09-tower-snorlax.json",
+    "bench/scenarios/10-silph-co.json",
+    "bench/scenarios/11-safari-surf.json",
+    "bench/scenarios/12-victory-road-e4.json"
+  ]
+}
