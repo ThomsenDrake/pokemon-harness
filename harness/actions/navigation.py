@@ -23,6 +23,7 @@ from harness.actions.pathfinding import (
     collision_constraints,
     connection_edge_tiles,
     cut_tree_tile,
+    cut_tree_tiles,
     facing_direction_from_pokemon,
     is_exit_near,
     listed_exit_tiles,
@@ -2153,6 +2154,31 @@ class NavigationController:
             parts.append(item)
         return parts
 
+    def _is_settled_overworld_for_area_exits(
+        self,
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any],
+    ) -> bool:
+        if status.get("game_started") is False:
+            return False
+        if status.get("battle") or bool(pokemon.get("in_battle")):
+            return False
+        if status.get("menu") is not None:
+            return False
+        screen_text = status.get("screen_text")
+        if isinstance(screen_text, str) and screen_text.strip():
+            return False
+        ctrl = status.get("control")
+        if not isinstance(ctrl, str) or not ctrl:
+            ctrl = classify_control(dict(pokemon), dict(status))
+        if ctrl is not None and ctrl not in {"OVERWORLD", "FREE"}:
+            return False
+        if text_box_holds_control(pokemon):
+            return False
+        if warp_in_progress(pokemon) or self.script_holds_movement(dict(pokemon)):
+            return False
+        return True
+
     def format_area_exits(
         self,
         status: dict[str, Any],
@@ -2163,24 +2189,26 @@ class NavigationController:
     ) -> str:
         if not exits or self.nav_result(status, x, y) is not None:
             return ""
+        pokemon = self._pokemon_labels(None)
+        if not self._is_settled_overworld_for_area_exits(status, pokemon):
+            return ""
         reachable = self.current_reachable_tiles(status, x, y)
         if reachable is None:
             return ""
         map_id = status.get("map_id")
-        if conns:
-            _walls, _hops, bounds = self.pathing_walls(status, map_id)
-            if bounds is not None:
-                learned_walls = (
-                    self._world.walls.get(map_id, set())
-                    if isinstance(map_id, int)
-                    else set()
+        live_walls, live_hops, bounds = self.pathing_walls(status, map_id)
+        if conns and bounds is not None:
+            learned_walls = (
+                self._world.walls.get(map_id, set())
+                if isinstance(map_id, int)
+                else set()
+            )
+            for direction in conns:
+                tiles = connection_edge_tiles(
+                    status, direction, bounds, learned_walls
                 )
-                for direction in conns:
-                    tiles = connection_edge_tiles(
-                        status, direction, bounds, learned_walls
-                    )
-                    if any(tile in reachable for tile in tiles):
-                        return ""
+                if any(tile in reachable for tile in tiles):
+                    return ""
         seen_coords: set[tuple[int, int]] = set()
         reachable_exits: list[tuple[int, int]] = []
         unreachable_exits: list[tuple[int, int]] = []
@@ -2198,6 +2226,50 @@ class NavigationController:
                 unreachable_exits.append(coord)
         if len(reachable_exits) > 1:
             return ""
+        if (
+            bounds is not None
+            and isinstance(x, int)
+            and isinstance(y, int)
+            and (unreachable_exits or conns)
+        ):
+            cut_trees = cut_tree_tiles(status)
+            learned_walls = (
+                self._world.walls.get(map_id, set())
+                if isinstance(map_id, int)
+                else set()
+            )
+            object_walls = self.object_blocker_edges(status, map_id, live_hops)
+            if cut_trees or learned_walls or object_walls:
+                static_walls, static_hops, static_bounds = collision_constraints(
+                    status, ignore_cut_trees=True
+                )
+                if static_bounds is not None and (
+                    static_walls != live_walls
+                    or static_hops != live_hops
+                    or bool(cut_trees)
+                ):
+                    static_reachable = reachable_tiles(
+                        (x, y),
+                        static_walls,
+                        avoid=warp_tiles(status),
+                        hops=static_hops,
+                        bounds=static_bounds,
+                    )
+                    if conns:
+                        for direction in conns:
+                            static_conn_tiles = connection_edge_tiles(
+                                status,
+                                direction,
+                                static_bounds,
+                                None,
+                                ignore_cut_trees=True,
+                            )
+                            if any(
+                                tile in static_reachable for tile in static_conn_tiles
+                            ):
+                                return ""
+                    if any(coord in static_reachable for coord in unreachable_exits):
+                        return ""
         n_unreach = len(unreachable_exits)
         noun = "exit" if n_unreach == 1 else "exits"
         verb = "is" if n_unreach == 1 else "are"

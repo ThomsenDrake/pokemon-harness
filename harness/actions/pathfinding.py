@@ -223,7 +223,9 @@ def astar(
     return None
 
 
-def collision_constraints(status: Mapping[str, Any]) -> CollisionConstraints:
+def collision_constraints(
+    status: Mapping[str, Any], *, ignore_cut_trees: bool = False
+) -> CollisionConstraints:
     """Turn live collision tiles, ledge hops, and tile-pair edges into A* walls."""
     collision = status.get("collision")
     if not isinstance(collision, dict):
@@ -236,6 +238,8 @@ def collision_constraints(status: Mapping[str, Any]) -> CollisionConstraints:
         for tile in (collision.get("impassable") or [])
         if isinstance(tile, (list, tuple)) and len(tile) >= 2
     }
+    if ignore_cut_trees:
+        impassable -= cut_tree_tiles(status)
     hops: dict[tuple[int, int, str], tuple[int, int]] = {}
     for hop in collision.get("hops") or []:
         if not isinstance(hop, dict):
@@ -368,6 +372,42 @@ def bg_pc_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
         ):
             return True
     return False
+
+
+def cut_tree_tiles(status: Mapping[str, Any]) -> set[tuple[int, int]]:
+    found: set[tuple[int, int]] = set()
+    collision = status.get("collision")
+    if isinstance(collision, dict):
+        for tile in collision.get("cut_trees") or []:
+            tx: Any = None
+            ty: Any = None
+            if isinstance(tile, (list, tuple)) and len(tile) >= 2:
+                tx, ty = tile[0], tile[1]
+            elif isinstance(tile, dict):
+                tx, ty = tile.get("x"), tile.get("y")
+            if (
+                isinstance(tx, int)
+                and not isinstance(tx, bool)
+                and isinstance(ty, int)
+                and not isinstance(ty, bool)
+            ):
+                found.add((tx, ty))
+    raw_bg = status.get("bg_objects")
+    if isinstance(raw_bg, list):
+        for item in raw_bg:
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") not in {"cut_tree", "bush"}:
+                continue
+            tx, ty = item.get("x"), item.get("y")
+            if (
+                isinstance(tx, int)
+                and not isinstance(tx, bool)
+                and isinstance(ty, int)
+                and not isinstance(ty, bool)
+            ):
+                found.add((tx, ty))
+    return found
 
 
 def cut_tree_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
@@ -544,18 +584,24 @@ def connection_edge_tiles(
     direction: str,
     bounds: tuple[int, int],
     learned: set[str] | None = None,
+    *,
+    ignore_cut_trees: bool = False,
 ) -> list[tuple[int, int]]:
     """Walkable edge tiles whose outward step can enter the neighboring map."""
     width, height = bounds
     collision = status.get("collision")
     impassable: set[tuple[int, int]] = set()
     crossings: dict[str, Any] | None = None
+    cut_trees: set[tuple[int, int]] = set()
     if isinstance(collision, dict):
         impassable = {
             (int(tile[0]), int(tile[1]))
             for tile in (collision.get("impassable") or [])
             if isinstance(tile, (list, tuple)) and len(tile) >= 2
         }
+        if ignore_cut_trees:
+            cut_trees = cut_tree_tiles(status)
+            impassable -= cut_trees
         raw_crossings = collision.get("crossings")
         if isinstance(raw_crossings, dict):
             crossings = raw_crossings
@@ -576,6 +622,8 @@ def connection_edge_tiles(
             for tile in (crossings.get(direction) or [])
             if isinstance(tile, (list, tuple)) and len(tile) >= 2
         }
+        if ignore_cut_trees:
+            allowed |= cut_trees
         tiles = [tile for tile in tiles if tile in allowed]
     outward = CONNECTION_OUT.get(direction)
     if learned and outward:
@@ -745,6 +793,7 @@ __all__ = [
     "collision_constraints",
     "connection_edge_tiles",
     "cut_tree_tile",
+    "cut_tree_tiles",
     "destination_from_hops",
     "facing_direction_from_pokemon",
     "is_exit_near",

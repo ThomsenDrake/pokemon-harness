@@ -46,6 +46,11 @@ MAX_BATTLE_RESOLVE_POLLS = 32
 MAX_BATTLE_PARTY_CURSOR_STEPS = 12
 MAX_BATTLE_ITEM_SCROLL_STEPS = 48
 MAX_BATTLE_ITEM_CONFIRM_POLLS = 8
+RUN_TEXT_SETTLE_STEP_FRAMES = 10
+MAX_RUN_TEXT_SETTLE_POLLS = 12
+RUN_EXIT_DRAIN_STEP_FRAMES = 15
+MAX_RUN_EXIT_DRAIN_POLLS = 20
+MAX_RUN_DISMISS_PRESSES = 4
 POKE_BALL_ITEM_IDS = frozenset({0x01, 0x02, 0x03, 0x04, 0x08})
 POKE_BALL_NORMALIZED_NAMES = frozenset(
     {"pokeball", "greatball", "ultraball", "masterball", "safariball"}
@@ -59,6 +64,10 @@ _SWITCH_REJECT_RE = re.compile(
     r"(?i)(?:already out|no will to fight|can't switch)"
 )
 _CATCH_TEXT_RE = re.compile(r"(?i)(?:gotcha|was caught)")
+_RUN_ESCAPED_TEXT_RE = re.compile(r"(?i)got\s+away\s+safely")
+_RUN_FAILED_TEXT_RE = re.compile(
+    r"(?i)(?:can't\s+escape|cannot\s+escape|no!\s+there's\s+no\s+running)"
+)
 _SWITCH_PROMPT_TEXT_RE = re.compile(
     r"(?i)(?:change\s+(?:#|pk|pok[eé])?mon|use\s+next\s+(?:#|pk|pok[eé])?mon|\bswitch\b)"
 )
@@ -1227,15 +1236,295 @@ class BattleController:
             before_status=status,
         )
 
+    def _state_and_status(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        state = self._env.state()
+        raw_status = state.get("status")
+        status = (
+            dict(raw_status)
+            if isinstance(raw_status, Mapping)
+            else self._env.status()
+        )
+        raw_pokemon = state.get("pokemon")
+        pokemon = dict(raw_pokemon) if isinstance(raw_pokemon, Mapping) else {}
+        return state, status, pokemon
+
+    @staticmethod
+    def _has_gen1_box_or_control_labels(
+        status: Mapping[str, Any], pokemon: Mapping[str, Any]
+    ) -> bool:
+        return (
+            isinstance(status.get("control"), str)
+            or label_int(pokemon, "font_loaded") is not None
+            or label_int(pokemon, "window_y") is not None
+        )
+
+    @staticmethod
+    def _is_settled_overworld_after_run(
+        status: Mapping[str, Any], pokemon: Mapping[str, Any]
+    ) -> bool:
+        if status.get("battle") or bool(label_int(pokemon, "in_battle")):
+            return False
+        if status.get("menu") is not None:
+            return False
+        if _normalize_screen_text(status.get("screen_text")):
+            return False
+        ctrl = status.get("control")
+        if isinstance(ctrl, str) and ctrl:
+            return ctrl in {"OVERWORLD", "FREE"} and not battle_text_box_up(pokemon)
+        has_box_labels = (
+            label_int(pokemon, "font_loaded") is not None
+            or label_int(pokemon, "window_y") is not None
+        )
+        return has_box_labels and not battle_text_box_up(pokemon)
+
+    def _drain_run_exit_wait_only(self) -> bool:
+        state, _status, _pokemon = self._state_and_status()
+        raw_frame = state.get("frame")
+        prev_frame = (
+            raw_frame
+            if isinstance(raw_frame, int) and not isinstance(raw_frame, bool)
+            else None
+        )
+        for _ in range(MAX_RUN_EXIT_DRAIN_POLLS):
+            if self._env.should_stop():
+                break
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            in_battle = bool(status.get("battle")) or bool(
+                label_int(pokemon, "in_battle")
+            )
+            norm_text = _normalize_screen_text(status.get("screen_text"))
+            if not in_battle:
+                if self._is_settled_overworld_after_run(status, pokemon):
+                    return True
+                if (
+                    not self._has_gen1_box_or_control_labels(status, pokemon)
+                    and not norm_text
+                ):
+                    return True
+            self._env.sequence(
+                [{"type": "wait", "frames": RUN_EXIT_DRAIN_STEP_FRAMES}]
+            )
+            next_state = self._env.state()
+            next_frame_raw = next_state.get("frame")
+            cur_frame = (
+                next_frame_raw
+                if isinstance(next_frame_raw, int)
+                and not isinstance(next_frame_raw, bool)
+                else None
+            )
+            if prev_frame is not None and cur_frame is not None and cur_frame == prev_frame:
+                break
+            prev_frame = cur_frame
+        _st, final_status, final_pk = self._state_and_status()
+        self.note_battle_wipe(final_status)
+        return not bool(final_status.get("battle")) and not bool(
+            label_int(final_pk, "in_battle")
+        )
+
+    def _wait_run_message_finish(
+        self, pattern: re.Pattern[str]
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        state, status, pokemon = self._state_and_status()
+        raw_text = str(status.get("screen_text") or "")
+        last_text = _normalize_screen_text(raw_text)
+        if not status.get("battle") or "▼" in raw_text:
+            return state, status, pokemon
+        stable = 0
+        for _ in range(MAX_RUN_TEXT_SETTLE_POLLS):
+            if self._env.should_stop():
+                break
+            self._env.sequence(
+                [{"type": "wait", "frames": RUN_TEXT_SETTLE_STEP_FRAMES}]
+            )
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            if not status.get("battle"):
+                break
+            raw_text = str(status.get("screen_text") or "")
+            cur_text = _normalize_screen_text(raw_text)
+            if "▼" in raw_text or not cur_text or not pattern.search(cur_text):
+                break
+            if cur_text == last_text:
+                stable += 1
+                if stable >= 2:
+                    break
+            else:
+                stable = 0
+                last_text = cur_text
+        return state, status, pokemon
+
+    def _settle_run_escape_text(self) -> bool:
+        self.run_confirmed = True
+        state, status, pokemon = self._wait_run_message_finish(_RUN_ESCAPED_TEXT_RE)
+        dismiss_presses = 0
+        raw_frame = state.get("frame")
+        prev_frame = (
+            raw_frame
+            if isinstance(raw_frame, int) and not isinstance(raw_frame, bool)
+            else None
+        )
+        for _ in range(MAX_RUN_EXIT_DRAIN_POLLS):
+            if self._env.should_stop():
+                break
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            in_battle = bool(status.get("battle")) or bool(
+                label_int(pokemon, "in_battle")
+            )
+            norm_text = _normalize_screen_text(status.get("screen_text"))
+            escape_text_up = bool(_RUN_ESCAPED_TEXT_RE.search(norm_text))
+            if not in_battle:
+                if self._is_settled_overworld_after_run(status, pokemon):
+                    return True
+                if (
+                    not self._has_gen1_box_or_control_labels(status, pokemon)
+                    and not norm_text
+                ):
+                    return True
+                self._env.sequence(
+                    [{"type": "wait", "frames": RUN_EXIT_DRAIN_STEP_FRAMES}]
+                )
+            elif in_battle and (escape_text_up or dismiss_presses == 0):
+                if (
+                    dismiss_presses < MAX_RUN_DISMISS_PRESSES
+                    and not self._env.two_option_menu_ready(pokemon)
+                ):
+                    self._env.press("A")
+                    dismiss_presses += 1
+                    self._env.sequence(
+                        [{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}]
+                    )
+                else:
+                    self._env.sequence(
+                        [{"type": "wait", "frames": RUN_EXIT_DRAIN_STEP_FRAMES}]
+                    )
+            else:
+                self._env.sequence(
+                    [{"type": "wait", "frames": RUN_EXIT_DRAIN_STEP_FRAMES}]
+                )
+            next_state = self._env.state()
+            next_frame_raw = next_state.get("frame")
+            cur_frame = (
+                next_frame_raw
+                if isinstance(next_frame_raw, int)
+                and not isinstance(next_frame_raw, bool)
+                else None
+            )
+            if prev_frame is not None and cur_frame is not None and cur_frame == prev_frame:
+                break
+            prev_frame = cur_frame
+        _st, final_status, final_pk = self._state_and_status()
+        self.note_battle_wipe(final_status)
+        return not bool(final_status.get("battle")) and not bool(
+            label_int(final_pk, "in_battle")
+        )
+
+    def _drain_failed_run_turn(self) -> str:
+        state, status, pokemon = self._wait_run_message_finish(_RUN_FAILED_TEXT_RE)
+        if not status.get("battle"):
+            return "ended"
+        if not self._env.two_option_menu_ready(pokemon):
+            self._press_battle("A")
+        for _ in range(MAX_BATTLE_RESOLVE_POLLS):
+            if self._env.should_stop():
+                break
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            if not status.get("battle"):
+                return "ended"
+            norm_text = _normalize_screen_text(status.get("screen_text"))
+            if _RUN_ESCAPED_TEXT_RE.search(norm_text):
+                return "escaped"
+            menu = status.get("menu")
+            if (
+                isinstance(menu, Mapping)
+                and menu.get("kind") == "battle_action"
+                and not _RUN_FAILED_TEXT_RE.search(norm_text)
+            ):
+                return "action_menu"
+            if not battle_menu_labels_ready(pokemon) and not norm_text:
+                return "action_menu"
+            phase = self.battle_phase(state)
+            dialogue = self._battle_message_box_up(pokemon)
+            if phase in {"ended", "blackout"}:
+                return "ended"
+            if phase in {"faint_switch", "yes_no", "learn_move"}:
+                return "choice"
+            if (
+                (
+                    phase == "action_menu"
+                    or (safari_battle_menu_open(pokemon) and phase == "safari_menu")
+                )
+                and not dialogue
+                and not _RUN_FAILED_TEXT_RE.search(norm_text)
+            ):
+                return "action_menu"
+            if dialogue or phase in {"text", "resolving", "intro"}:
+                self._press_battle("A")
+            else:
+                self._env.sequence(
+                    [{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}]
+                )
+        return "continue"
+
+    def _select_gen1_run(self) -> str:
+        for _ in range(MAX_BATTLE_MENU_POLLS):
+            if self._env.should_stop():
+                return "stop"
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            if not status.get("battle"):
+                if status.get("battle_result") == 2:
+                    self.run_confirmed = True
+                return "ended"
+            norm_text = _normalize_screen_text(status.get("screen_text"))
+            if _RUN_ESCAPED_TEXT_RE.search(norm_text):
+                return "escaped_text"
+            phase = self.battle_phase(state)
+            dialogue = self._battle_message_box_up(pokemon)
+            if phase in {"ended", "blackout"}:
+                return "ended"
+            if phase in {"yes_no", "faint_switch", "learn_move"}:
+                return "choice"
+            if safari_battle_menu_open(pokemon) and not dialogue:
+                if label_int(pokemon, "top_menu_x") != BATTLE_SAFARI_MENU_RIGHT_X:
+                    self._press_battle("RIGHT")
+                    continue
+                if label_int(pokemon, "menu_state") != 1:
+                    self._press_battle("DOWN")
+                    continue
+                self._press_battle("A", frames=30)
+                return "selected"
+            if (
+                self.active_battle_mon_loaded(state)
+                and not dialogue
+                and (phase == "action_menu" or battle_action_menu_open(pokemon))
+            ):
+                if label_int(pokemon, "top_menu_x") != BATTLE_ACTION_MENU_RIGHT_X:
+                    self._press_battle("RIGHT")
+                    continue
+                if label_int(pokemon, "menu_state") != 1:
+                    self._press_battle("DOWN")
+                    continue
+                self._press_battle("A", frames=30)
+                return "selected"
+            if not dialogue and phase in (BATTLE_BACK_OUT_PHASES | {"move_select"}):
+                self._press_battle("B")
+                continue
+            self._press_battle("A")
+        return "timeout"
+
     def run_away(self) -> dict[str, Any]:
-        status = self._env.status()
+        state, status, pokemon = self._state_and_status()
         battle = status.get("battle")
         if not battle:
             return {"error": "not in battle"}
-        if battle.get("kind") == "trainer":
+        if battle.get("kind") == "trainer" or is_trainer_battle(status, pokemon):
             return {"error": "cannot run from a trainer battle — fight with battle_move"}
-        pokemon = self._env.state().get("pokemon") or {}
-        if self._env.two_option_menu_ready(pokemon) or self.battle_phase() == "yes_no":
+        if self._env.two_option_menu_ready(pokemon) or self.battle_phase(state) == "yes_no":
             return {
                 "status": "yes_no",
                 "phase": "yes_no",
@@ -1245,57 +1534,142 @@ class BattleController:
         before = status
         self.battle_wipe_seen = False
         self.run_confirmed = False
-        self.last_enemy_hp = battle.get("enemy_hp") if isinstance(battle.get("enemy_hp"), int) else None
+        self.last_enemy_hp = (
+            battle.get("enemy_hp") if isinstance(battle.get("enemy_hp"), int) else None
+        )
         self.note_battle_wipe(status)
         attempts = 0
-        while attempts < 3 and self._env.status().get("battle"):
-            attempts += 1
-            for button in ("B", "UP", "LEFT"):
+        if _RUN_ESCAPED_TEXT_RE.search(_normalize_screen_text(status.get("screen_text"))):
+            attempts = 1
+            self._settle_run_escape_text()
+        else:
+            while attempts < 3 and self._env.status().get("battle"):
+                if self._env.should_stop():
+                    break
+                attempts += 1
+                cur_state, _cur_status, cur_pk = self._state_and_status()
+                use_gen1_menu = gen1_rom_loaded(cur_state) and battle_menu_labels_ready(
+                    cur_pk
+                )
+                stop_loop = False
+                if use_gen1_menu:
+                    sel = self._select_gen1_run()
+                    if sel == "escaped_text":
+                        self._settle_run_escape_text()
+                        break
+                    if sel in {"ended", "choice", "stop"}:
+                        break
+                    if sel != "selected":
+                        continue
+                else:
+                    saw_escape_text = False
+                    for button in ("B", "UP", "LEFT"):
+                        mid = self._env.status()
+                        self.note_battle_wipe(mid)
+                        if not mid.get("battle"):
+                            self.run_confirmed = True
+                            break
+                        if _RUN_ESCAPED_TEXT_RE.search(
+                            _normalize_screen_text(mid.get("screen_text"))
+                        ):
+                            saw_escape_text = True
+                            break
+                        self._env.press(button)
+                        self._env.sequence([{"type": "wait", "frames": 20}])
+                    if saw_escape_text:
+                        self._settle_run_escape_text()
+                        break
+                    if self.run_confirmed:
+                        break
+                    for button in ("DOWN", "RIGHT", "A"):
+                        mid = self._env.status()
+                        self.note_battle_wipe(mid)
+                        if not mid.get("battle"):
+                            self.run_confirmed = True
+                            break
+                        if _RUN_ESCAPED_TEXT_RE.search(
+                            _normalize_screen_text(mid.get("screen_text"))
+                        ):
+                            saw_escape_text = True
+                            break
+                        self._env.press(button)
+                        self._env.sequence([{"type": "wait", "frames": 30}])
+                    if saw_escape_text:
+                        self._settle_run_escape_text()
+                        break
+                    if self.run_confirmed:
+                        break
+                failed_escape = False
+                for _ in range(10):
+                    if self._env.should_stop():
+                        stop_loop = True
+                        break
+                    mid = self._env.status()
+                    self.note_battle_wipe(mid)
+                    if not mid.get("battle"):
+                        self.run_confirmed = True
+                        break
+                    norm_text = _normalize_screen_text(mid.get("screen_text"))
+                    if _RUN_ESCAPED_TEXT_RE.search(norm_text):
+                        self._settle_run_escape_text()
+                        stop_loop = True
+                        break
+                    if _RUN_FAILED_TEXT_RE.search(norm_text):
+                        failed_escape = True
+                        failed_outcome = self._drain_failed_run_turn()
+                        if failed_outcome == "escaped":
+                            self._settle_run_escape_text()
+                            stop_loop = True
+                        elif failed_outcome in {"choice", "ended"}:
+                            stop_loop = True
+                        break
+                    self._env.sequence([{"type": "wait", "frames": 15}])
+                if self.run_confirmed or stop_loop:
+                    break
+                if failed_escape:
+                    continue
+                self._env.sequence([{"type": "wait", "frames": 180}])
                 mid = self._env.status()
                 self.note_battle_wipe(mid)
-                if not mid.get("battle"):
-                    self.run_confirmed = True
-                    break
-                self._env.press(button)
-                self._env.sequence([{"type": "wait", "frames": 20}])
-            if self.run_confirmed:
-                break
-            for button in ("DOWN", "RIGHT", "A"):
-                mid = self._env.status()
-                self.note_battle_wipe(mid)
-                if not mid.get("battle"):
-                    self.run_confirmed = True
-                    break
-                self._env.press(button)
-                self._env.sequence([{"type": "wait", "frames": 30}])
-            if self.run_confirmed:
-                break
-            for _ in range(8):
-                mid = self._env.status()
-                self.note_battle_wipe(mid)
-                if not mid.get("battle"):
-                    self.run_confirmed = True
-                    break
-                self._env.sequence([{"type": "wait", "frames": 15}])
-            if self.run_confirmed:
-                break
-            self._env.sequence([{"type": "wait", "frames": 180}])
-            mid = self._env.status()
-            self.note_battle_wipe(mid)
-            if mid.get("battle"):
-                enemy_hp = (mid.get("battle") or {}).get("enemy_hp")
-                if isinstance(enemy_hp, int):
-                    self.last_enemy_hp = enemy_hp
-        after = self._env.status()
+                if mid.get("battle"):
+                    self._note_live_enemy_hp(mid)
+                    norm_text = _normalize_screen_text(mid.get("screen_text"))
+                    if _RUN_ESCAPED_TEXT_RE.search(norm_text):
+                        self._settle_run_escape_text()
+                        break
+                    if _RUN_FAILED_TEXT_RE.search(norm_text):
+                        failed_outcome = self._drain_failed_run_turn()
+                        if failed_outcome == "escaped":
+                            self._settle_run_escape_text()
+                            break
+                        if failed_outcome in {"choice", "ended"}:
+                            break
+        _after_state, after, after_pk = self._state_and_status()
         self.note_battle_wipe(after)
         if not after.get("battle"):
-            for _ in range(2):
-                if self._env.two_option_menu_ready(self._env.state().get("pokemon") or {}):
-                    break
-                self._env.press("A")
-                self._env.sequence([{"type": "wait", "frames": 45}])
-            after = self._env.status()
-            self.note_battle_wipe(after)
+            if _RUN_ESCAPED_TEXT_RE.search(
+                _normalize_screen_text(after.get("screen_text"))
+            ):
+                self.run_confirmed = True
+                self._drain_run_exit_wait_only()
+                _after_state, after, after_pk = self._state_and_status()
+                self.note_battle_wipe(after)
+            elif not self._is_settled_overworld_after_run(after, after_pk):
+                if gen1_rom_loaded(_after_state) or self._has_gen1_box_or_control_labels(
+                    after, after_pk
+                ):
+                    self._drain_run_exit_wait_only()
+                else:
+                    for _ in range(2):
+                        _st, cur_after, cur_pk = self._state_and_status()
+                        if self._env.two_option_menu_ready(cur_pk):
+                            break
+                        if self._is_settled_overworld_after_run(cur_after, cur_pk):
+                            break
+                        self._env.press("A")
+                        self._env.sequence([{"type": "wait", "frames": 45}])
+                _after_state, after, after_pk = self._state_and_status()
+                self.note_battle_wipe(after)
         if after.get("battle"):
             return {"attempts": attempts, "escaped": False}
         outcome = self.battle_end_outcome(
