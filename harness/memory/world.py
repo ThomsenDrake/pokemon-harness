@@ -50,6 +50,7 @@ class ObservedComponent:
     warps: set[tuple[int, int]] = field(default_factory=set)
     connections: set[str] = field(default_factory=set)
     complete: bool = True
+    one_way_tokens: frozenset[ComponentToken] = field(default_factory=frozenset)
 
     def tokens(self) -> set[ComponentToken]:
         out: set[ComponentToken] = {("warp", x, y) for x, y in self.warps}
@@ -60,6 +61,9 @@ class ObservedComponent:
         if token[0] == "warp":
             return (token[1], token[2]) in self.warps
         return token[1] in self.connections
+
+    def can_reach(self, token: ComponentToken) -> bool:
+        return self.contains(token) or token in self.one_way_tokens
 
 
 def _normalize_component_warps(raw: Iterable[Any]) -> set[tuple[int, int]]:
@@ -83,6 +87,43 @@ def _normalize_component_connections(raw: Iterable[Any]) -> set[str]:
     }
 
 
+def _normalize_component_tokens(raw: Iterable[Any]) -> set[ComponentToken]:
+    tokens: set[ComponentToken] = set()
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        kind = item[0]
+        if kind == "warp" and len(item) >= 3:
+            x, y = item[1], item[2]
+            if (
+                isinstance(x, int)
+                and not isinstance(x, bool)
+                and isinstance(y, int)
+                and not isinstance(y, bool)
+                and x >= 0
+                and y >= 0
+            ):
+                tokens.add(("warp", x, y))
+        elif kind == "conn" and isinstance(item[1], str):
+            cardinal = item[1].strip().lower()
+            if cardinal in OPPOSITE_CARDINAL:
+                tokens.add(("conn", cardinal))
+    return tokens
+
+
+def _encode_component_tokens(tokens: Iterable[ComponentToken]) -> list[list[Any]]:
+    ordered = sorted(
+        tokens,
+        key=lambda tok: (
+            (0, tok[2], tok[1], "") if tok[0] == "warp" else (1, 0, 0, tok[1])
+        ),
+    )
+    return [
+        ["warp", tok[1], tok[2]] if tok[0] == "warp" else ["conn", tok[1]]
+        for tok in ordered
+    ]
+
+
 def merge_component_into_list(
     existing: list[ObservedComponent],
     candidate: ObservedComponent,
@@ -91,22 +132,41 @@ def merge_component_into_list(
     new_conns = _normalize_component_connections(candidate.connections)
     if not new_warps and not new_conns:
         return existing, False
+    new_undirected = ObservedComponent(new_warps, new_conns).tokens()
+    new_one_way = frozenset(
+        _normalize_component_tokens(candidate.one_way_tokens) - new_undirected
+    )
     new_complete = bool(candidate.complete)
     overlapping = [
         c for c in existing if (c.warps & new_warps) or (c.connections & new_conns)
     ]
     others = [c for c in existing if c not in overlapping]
     if not overlapping:
-        return [*others, ObservedComponent(new_warps, new_conns, new_complete)], True
+        return (
+            [*others, ObservedComponent(new_warps, new_conns, new_complete, new_one_way)],
+            True,
+        )
     merged_warps = set(new_warps).union(*(c.warps for c in overlapping))
     merged_conns = set(new_conns).union(*(c.connections for c in overlapping))
+    merged_undirected = ObservedComponent(merged_warps, merged_conns).tokens()
+    merged_one_way = frozenset(
+        set(new_one_way).union(*(c.one_way_tokens for c in overlapping))
+        - merged_undirected
+    )
+    merged_all = merged_undirected | set(merged_one_way)
     complete = (
-        new_complete and merged_warps <= new_warps and merged_conns <= new_conns
+        new_complete
+        and merged_warps <= new_warps
+        and merged_conns <= new_conns
+        and merged_all <= (new_undirected | set(new_one_way))
     ) or any(
-        c.complete and merged_warps <= c.warps and merged_conns <= c.connections
+        c.complete
+        and merged_warps <= c.warps
+        and merged_conns <= c.connections
+        and merged_all <= (c.tokens() | set(c.one_way_tokens))
         for c in overlapping
     )
-    merged = ObservedComponent(merged_warps, merged_conns, complete)
+    merged = ObservedComponent(merged_warps, merged_conns, complete, merged_one_way)
     if len(overlapping) == 1 and overlapping[0] == merged:
         return existing, False
     return [*others, merged], True
@@ -117,17 +177,27 @@ def encode_map_components(
 ) -> dict[str, list[dict[str, Any]]]:
     encoded: dict[str, list[dict[str, Any]]] = {}
     for map_id in sorted(components):
-        rows = [
-            {
+        rows: list[dict[str, Any]] = []
+        for c in components[map_id]:
+            if not c.warps and not c.connections:
+                continue
+            row: dict[str, Any] = {
                 "warps": [[x, y] for x, y in sorted(c.warps, key=lambda t: (t[1], t[0]))],
                 "connections": sorted(c.connections),
                 "complete": bool(c.complete),
             }
-            for c in components[map_id]
-            if c.warps or c.connections
-        ]
+            if c.one_way_tokens:
+                row["one_way_tokens"] = _encode_component_tokens(c.one_way_tokens)
+            rows.append(row)
         if rows:
-            rows.sort(key=lambda r: (r["warps"], r["connections"], r["complete"]))
+            rows.sort(
+                key=lambda r: (
+                    r["warps"],
+                    r["connections"],
+                    r.get("one_way_tokens") or [],
+                    r["complete"],
+                )
+            )
             encoded[str(map_id)] = rows
     return encoded
 
@@ -149,12 +219,16 @@ def parse_map_components(raw: Any) -> dict[int, list[ObservedComponent]]:
                 continue
             raw_warps = item.get("warps")
             raw_conns = item.get("connections")
+            raw_one_way = item.get("one_way_tokens")
             comps, _ = merge_component_into_list(
                 comps,
                 ObservedComponent(
                     warps=_normalize_component_warps(raw_warps) if isinstance(raw_warps, list) else set(),
                     connections=_normalize_component_connections(raw_conns) if isinstance(raw_conns, list) else set(),
                     complete=item.get("complete") is True,
+                    one_way_tokens=frozenset(_normalize_component_tokens(raw_one_way))
+                    if isinstance(raw_one_way, list)
+                    else frozenset(),
                 ),
             )
         if comps:
@@ -167,7 +241,12 @@ def merge_map_components(
     live: Mapping[int, list[ObservedComponent]],
 ) -> tuple[dict[int, list[ObservedComponent]], int]:
     merged: dict[int, list[ObservedComponent]] = {
-        mid: [ObservedComponent(set(c.warps), set(c.connections), c.complete) for c in comps]
+        mid: [
+            ObservedComponent(
+                set(c.warps), set(c.connections), c.complete, frozenset(c.one_way_tokens)
+            )
+            for c in comps
+        ]
         for mid, comps in committed.items()
     }
     added = 0
@@ -645,6 +724,7 @@ class WorldMemory:
         *,
         warps: Iterable[tuple[int, int]] = (),
         connections: Iterable[str] = (),
+        one_way_tokens: Iterable[ComponentToken] = (),
         complete: bool = True,
     ) -> bool:
         if not isinstance(map_id, int) or isinstance(map_id, bool):
@@ -656,6 +736,7 @@ class WorldMemory:
                 warps=_normalize_component_warps(warps),
                 connections=_normalize_component_connections(connections),
                 complete=bool(complete),
+                one_way_tokens=frozenset(_normalize_component_tokens(one_way_tokens)),
             ),
         )
         if not changed:
@@ -695,7 +776,7 @@ class WorldMemory:
         edge_token = _edge_source_token(edge)
         if edge_token is None:
             return True
-        return comp.contains(edge_token)
+        return comp.can_reach(edge_token)
 
     def visited_map_ids(self) -> set[int]:
         return set(self.world)
@@ -994,7 +1075,9 @@ class WorldMemory:
             queue: deque[_RouteState] = deque([start_state])
             while queue:
                 cur_map, cur_pos, cur_token = queue.popleft()
-                check_comp = (cur_map != src_map) or (can_reach_exit is None)
+                check_comp = (
+                    (cur_map != src_map) or (can_reach_exit is None) or (cur_pos is None)
+                )
                 for edge in adjacency.get(cur_map, ()):
                     if can_reach_exit is not None and not can_reach_exit(
                         cur_map, cur_pos, edge
@@ -1044,7 +1127,9 @@ class WorldMemory:
         queue: deque[_RouteState] = deque([start_state])
         while queue:
             cur_map, cur_pos, cur_token = queue.popleft()
-            check_comp = (cur_map != src_map) or (can_reach_exit is None)
+            check_comp = (
+                (cur_map != src_map) or (can_reach_exit is None) or (cur_pos is None)
+            )
             for edge in adjacency.get(cur_map, ()):
                 if can_reach_exit is not None and not can_reach_exit(
                     cur_map, cur_pos, edge
@@ -1113,49 +1198,64 @@ class WorldMemory:
                 visited.add(nxt_node)
                 queue.append(nxt_node)
 
+        def _process_warp(mid: int, cidx: int, wx: int, wy: int) -> None:
+            token: ComponentToken = ("warp", wx, wy)
+            w = self.warps.get(f"{mid},{wx},{wy}")
+            w_dst_map = w.get("map_id") if w else None
+            w_dst_x = w.get("x") if w else None
+            w_dst_y = w.get("y") if w else None
+            if not (
+                w is not None
+                and isinstance(w_dst_map, int)
+                and isinstance(w_dst_x, int)
+                and isinstance(w_dst_y, int)
+            ):
+                untried_tokens.add((mid, token))
+                return
+            if w.get("inferred_return"):
+                inferred_warps.append(((mid, cidx), token, w_dst_map, w_dst_x, w_dst_y))
+                return
+            _enqueue(
+                w_dst_map,
+                ("warp", w_dst_x, w_dst_y),
+                mid,
+                (wx, wy),
+                skip_unobserved_if_start=(
+                    w_dst_map == src_map and (w_dst_x, w_dst_y) == (src_x, src_y)
+                ),
+            )
+
+        def _process_conn(mid: int, direction: str) -> None:
+            ctoken: ComponentToken = ("conn", direction)
+            conn = self.crossed_connections.get(f"{mid},{direction}")
+            c_dst_map = conn.get("map_id") if conn else None
+            if not isinstance(c_dst_map, int):
+                untried_tokens.add((mid, ctoken))
+                return
+            opp = OPPOSITE_CARDINAL.get(direction)
+            if opp is not None:
+                _enqueue(c_dst_map, ("conn", opp), mid, None)
+
         while queue:
             mid, cidx = queue.popleft()
             comp = self.map_components[mid][cidx]
             if not comp.complete:
                 all_complete = False
             for wx, wy in comp.warps:
-                token: ComponentToken = ("warp", wx, wy)
-                w = self.warps.get(f"{mid},{wx},{wy}")
-                w_dst_map = w.get("map_id") if w else None
-                w_dst_x = w.get("x") if w else None
-                w_dst_y = w.get("y") if w else None
-                if not (
-                    w is not None
-                    and isinstance(w_dst_map, int)
-                    and isinstance(w_dst_x, int)
-                    and isinstance(w_dst_y, int)
-                ):
-                    untried_tokens.add((mid, token))
-                    continue
-                if w.get("inferred_return"):
-                    inferred_warps.append(((mid, cidx), token, w_dst_map, w_dst_x, w_dst_y))
-                    continue
-                if (mid, wx, wy) == (dst_map, dst_x, dst_y) and w_dst_map == src_map:
-                    continue
-                _enqueue(
-                    w_dst_map,
-                    ("warp", w_dst_x, w_dst_y),
-                    mid,
-                    (wx, wy),
-                    skip_unobserved_if_start=(
-                        w_dst_map == src_map and (w_dst_x, w_dst_y) == (src_x, src_y)
-                    ),
-                )
+                _process_warp(mid, cidx, wx, wy)
             for direction in comp.connections:
-                ctoken: ComponentToken = ("conn", direction)
-                conn = self.crossed_connections.get(f"{mid},{direction}")
-                c_dst_map = conn.get("map_id") if conn else None
-                if not isinstance(c_dst_map, int):
-                    untried_tokens.add((mid, ctoken))
-                    continue
-                opp = OPPOSITE_CARDINAL.get(direction)
-                if opp is not None:
-                    _enqueue(c_dst_map, ("conn", opp), mid, None)
+                _process_conn(mid, direction)
+            for ow_tok in comp.one_way_tokens:
+                q_hit = self.component_index_for_token(mid, ow_tok)
+                if q_hit is not None:
+                    q_node = (mid, q_hit[0])
+                    if q_node != blocked_node and q_node not in visited:
+                        visited.add(q_node)
+                        queue.append(q_node)
+                elif ow_tok[0] == "warp":
+                    _process_warp(mid, cidx, ow_tok[1], ow_tok[2])
+                else:
+                    _process_conn(mid, ow_tok[1])
 
         for node, token, w_dst_map, w_dst_x, w_dst_y in inferred_warps:
             if not any(

@@ -42,6 +42,7 @@ from harness.actions.pathfinding import (
     warp_tiles,
 )
 from harness.memory.world import (
+    ComponentToken,
     OPPOSITE_CARDINAL,
     STEP_TO_CARDINAL,
     WorldMemory,
@@ -1985,34 +1986,71 @@ class NavigationController:
         state = self.current_reachable_state(status, x, y)
         if state is None:
             return False
-        reachable, complete = state
-        reachable_warps: set[tuple[int, int]] = set()
-        for exit_tile in exits:
-            if not isinstance(exit_tile, dict):
-                continue
-            ex, ey = exit_tile.get("x"), exit_tile.get("y")
-            if isinstance(ex, int) and isinstance(ey, int) and (ex, ey) in reachable:
-                reachable_warps.add((ex, ey))
-        reachable_conns: set[str] = set()
+        directed_reachable, directed_complete = state
+        walls, hops, bounds = self.pathing_walls(status, map_id)
+        if bounds is None:
+            return False
+        learned = self._world.walls.get(map_id, set())
+        conn_edges: dict[str, list[tuple[int, int]]] = {}
         if isinstance(conns, Mapping) and conns:
-            _walls, _hops, bounds = self.pathing_walls(status, map_id)
-            if bounds is not None:
-                learned = self._world.walls.get(map_id, set())
-                for direction in conns:
-                    if not isinstance(direction, str):
-                        continue
-                    cardinal = direction.strip().lower()
-                    if cardinal not in OPPOSITE_CARDINAL:
-                        continue
-                    tiles = connection_edge_tiles(status, cardinal, bounds, learned)
-                    if any(tile in reachable for tile in tiles):
-                        reachable_conns.add(cardinal)
-        if not reachable_warps and not reachable_conns:
+            for direction in conns:
+                if not isinstance(direction, str):
+                    continue
+                cardinal = direction.strip().lower()
+                if cardinal in OPPOSITE_CARDINAL:
+                    conn_edges[cardinal] = connection_edge_tiles(
+                        status, cardinal, bounds, learned
+                    )
+
+        def _collect(tiles_set: set[tuple[int, int]]) -> tuple[set[tuple[int, int]], set[str]]:
+            w_set: set[tuple[int, int]] = set()
+            for exit_tile in exits:
+                if not isinstance(exit_tile, dict):
+                    continue
+                ex, ey = exit_tile.get("x"), exit_tile.get("y")
+                if isinstance(ex, int) and isinstance(ey, int) and (ex, ey) in tiles_set:
+                    w_set.add((ex, ey))
+            c_set = {
+                cardinal
+                for cardinal, edge_tiles in conn_edges.items()
+                if any(tile in tiles_set for tile in edge_tiles)
+            }
+            return w_set, c_set
+
+        if hops:
+            undirected_walls = walls | {f"{hx},{hy},{d}" for hx, hy, d in hops}
+            undirected_flag: list[bool] = []
+            undirected_reachable = reachable_tiles(
+                (x, y),
+                undirected_walls,
+                avoid=warp_tiles(status),
+                hops={},
+                bounds=bounds,
+                max_nodes=self._reach_max_nodes,
+                complete_out=undirected_flag,
+            )
+            undirected_complete = bool(undirected_flag and undirected_flag[0])
+            undirected_warps, undirected_conns = _collect(undirected_reachable)
+            directed_warps, directed_conns = _collect(directed_reachable)
+            one_way_tokens: set[ComponentToken] = {
+                ("warp", wx, wy) for wx, wy in (directed_warps - undirected_warps)
+            }
+            one_way_tokens.update(
+                ("conn", cardinal) for cardinal in (directed_conns - undirected_conns)
+            )
+            complete = undirected_complete and directed_complete
+        else:
+            undirected_warps, undirected_conns = _collect(directed_reachable)
+            one_way_tokens = set()
+            complete = directed_complete
+
+        if not undirected_warps and not undirected_conns:
             return False
         return self._world.record_component(
             map_id,
-            warps=reachable_warps,
-            connections=reachable_conns,
+            warps=undirected_warps,
+            connections=undirected_conns,
+            one_way_tokens=one_way_tokens,
             complete=complete,
         )
 

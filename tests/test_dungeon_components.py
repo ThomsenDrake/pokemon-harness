@@ -435,3 +435,177 @@ def test_tool_travel_to_uses_intermediate_observed_components() -> None:
     assert res["ok"] is False
     assert "no discovered route" in res["error"]
     assert "Mt Moon B2F" not in res["discovered_maps"]
+
+
+def test_one_way_ledge_separates_upper_and_lower_pockets_for_routing_and_branch_summary() -> None:
+    agent = _make_agent(HarnessConfig.eval_preset())
+    ledge_row = [[x, 3] for x in range(8)] + [[7, y] for y in range(3)]
+    hops = [{"x": 2, "y": 2, "dir": "DOWN", "land_x": 2, "land_y": 4}]
+    route4_status = _dungeon_status(
+        15,
+        "Route 4",
+        width=8,
+        height=7,
+        impassable=ledge_row,
+        exits=[
+            {"x": 1, "y": 1, "to": "Mt Moon B2F"},
+            {"x": 5, "y": 1, "to": "Mt Moon Side Cave"},
+            {"x": 1, "y": 5, "to": "Lower Shack"},
+        ],
+        connections={"east": "Cerulean City"},
+    )
+    route4_status["collision"]["hops"] = hops
+
+    with patch.object(agent, "state", return_value=_state_for(route4_status, 1, 2)):
+        agent._observation_text(route4_status)
+    with patch.object(agent, "state", return_value=_state_for(route4_status, 4, 5)):
+        agent._observation_text(route4_status)
+
+    comps = agent._map_components[15]
+    assert len(comps) == 2
+    upper = agent._world_memory.component_for_token(15, ("warp", 1, 1))
+    lower = agent._world_memory.component_for_token(15, ("conn", "east"))
+    assert upper is not None and lower is not None and upper is not lower
+    assert upper.warps == {(1, 1), (5, 1)}
+    assert upper.connections == set()
+    assert upper.one_way_tokens == frozenset({("conn", "east"), ("warp", 1, 5)})
+    assert upper.complete is True
+    assert lower.warps == {(1, 5)}
+    assert lower.connections == {"east"}
+    assert lower.one_way_tokens == frozenset()
+    assert lower.complete is True
+
+    world = agent._world_memory
+    world.record_warp(61, 27, 3, 15, 1, 1, "Route 4")
+    world.record_warp(15, 1, 1, 61, 27, 3, "Mt Moon B2F")
+    world.record_connection(15, "east", 3, "Cerulean City", src_name="Route 4")
+    world.record_warp(70, 2, 2, 15, 1, 5, "Route 4")
+    world.record_warp(15, 1, 5, 70, 2, 2, "Lower Shack")
+    world.record_component(3, connections={"west"}, complete=True)
+    world.record_component(70, warps={(2, 2)}, complete=True)
+
+    down_route = world.find_discovered_route(61, 3, start_pos=(27, 3))
+    assert down_route is not None
+    assert [(h["kind"], h["from_map"], h["to_map"]) for h in down_route] == [
+        ("warp", 61, 15),
+        ("connection", 15, 3),
+    ]
+
+    assert world.find_discovered_route(3, 61) is None
+
+    assert world.branch_untried_tag(70, 2, 2) == " [0 untried exits found in that branch]"
+    assert world.branch_untried_tag(61, 27, 3) == " [1 untried exit in that branch]"
+
+
+def test_durable_memory_round_trip_and_live_merge_with_one_way_tokens(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "player_name": "RED",
+        "player_id": 77,
+        "play_time": "2:00",
+        "play_minutes": 120,
+        "rom": "pokeblue",
+    }
+    mem = WorldMemory()
+    mem.record_component(
+        15,
+        warps={(1, 1)},
+        one_way_tokens={("conn", "east"), ("warp", 1, 5)},
+        complete=True,
+    )
+    mem.record_component(15, warps={(1, 5)}, connections={"east"}, complete=True)
+
+    payload = durable_payload(mem.serialize(), identity=identity, goal="Reach Cerulean")
+    path = tmp_path / "pokeblue.sav.memory.json"
+    atomic_write_json(path, payload)
+
+    loaded = load_memory_file(path)
+    assert loaded is not None
+    restored = WorldMemory()
+    restored.restore(history_from_payload(loaded))
+    assert restored.map_components == mem.map_components
+
+    legacy_loaded = json.loads(json.dumps(loaded))
+    for row in legacy_loaded["map_components"]["15"]:
+        row.pop("one_way_tokens", None)
+    legacy_restored = WorldMemory()
+    legacy_restored.restore(history_from_payload(legacy_loaded))
+    upper_legacy = legacy_restored.component_for_token(15, ("warp", 1, 1))
+    assert upper_legacy is not None
+    assert upper_legacy.one_way_tokens == frozenset()
+
+    live_payload = json.loads(json.dumps(legacy_loaded))
+    live_payload["play_time"] = "2:15"
+    live_payload["play_minutes"] = 135
+    live_payload["map_components"]["15"] = [
+        {
+            "warps": [[1, 1]],
+            "connections": [],
+            "one_way_tokens": [["conn", "east"], ["warp", True, 2], ["bad", 1]],
+            "complete": True,
+        }
+    ]
+    atomic_write_json(live_memory_path(path), live_payload)
+    report = legacy_restored.merge_live_warps(legacy_loaded, identity, path)
+    assert report["components_added_from_live"] == 1
+    merged_upper = legacy_restored.component_for_token(15, ("warp", 1, 1))
+    assert merged_upper == ObservedComponent(
+        warps={(1, 1)},
+        connections=set(),
+        complete=True,
+        one_way_tokens=frozenset({("conn", "east")}),
+    )
+
+
+def test_reentering_src_map_via_connection_without_land_tile_enforces_component() -> None:
+    world = WorldMemory()
+    world.record_connection(13, "north", 2, "Pewter City", src_name="Route 2")
+    world.record_warp(13, 15, 9, 197, 2, 7, "Digletts Cave")
+    world.record_component(13, warps={(3, 11)}, connections={"north"}, complete=True)
+    world.record_component(13, warps={(15, 9)}, connections=set(), complete=True)
+    world.record_component(2, connections={"south"}, complete=True)
+
+    status = _dungeon_status(
+        13,
+        "Route 2",
+        width=20,
+        height=12,
+        impassable=[[10, y] for y in range(12)],
+        exits=[{"x": 3, "y": 11, "to": "Forest"}, {"x": 15, "y": 9, "to": "Digletts Cave"}],
+        connections={"north": "Pewter City"},
+    )
+    state = _state_for(status, 3, 5)
+    nav = NavigationController(
+        world,
+        NavigationEnv(
+            state=lambda: state,
+            status=lambda: status,
+            press=lambda _b: None,
+            sequence=lambda _s: None,
+            should_stop=lambda: False,
+            rom_oracle_nav=lambda: False,
+        ),
+    )
+    can_reach = nav._current_map_reachability_filter(status, 13)
+    assert world.find_discovered_route(13, 197, start_pos=(3, 5), can_reach_exit=can_reach) is None
+    reachable = {
+        mid
+        for mid, _ in world.reachable_discovered_maps(
+            13, start_pos=(3, 5), can_reach_exit=can_reach
+        )
+    }
+    assert 197 not in reachable
+
+
+def test_branch_summary_explores_asymmetric_return_warp_into_different_pocket_of_src_map() -> None:
+    world = WorldMemory()
+    world.record_component(3, warps={(27, 11)}, complete=True)
+    world.record_component(3, warps={(27, 9)}, connections={"south"}, complete=True)
+    world.record_component(62, warps={(2, 7)}, complete=True)
+
+    world.record_warp(3, 27, 11, 62, 2, 7, "Cerulean Trashed House")
+    world.record_warp(62, 2, 7, 3, 27, 9, "Cerulean City")
+    world.record_warp(3, 27, 9, 62, 2, 7, "Cerulean Trashed House", inferred_return=True)
+
+    assert world.branch_untried_tag(3, 27, 11) == " [1 untried exit in that branch]"
