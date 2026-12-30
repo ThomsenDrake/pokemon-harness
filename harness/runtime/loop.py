@@ -325,6 +325,9 @@ class PokemonRunner(PokemonAgent):
                 two_option_menu_ready=lambda pk: self._two_option_menu_ready(pk),
                 nav_result=lambda st, x, y: self._nav_result(st, x, y),
                 format_exits=lambda st, x, y, exits: self._format_exits(st, x, y, exits),
+                format_area_exits=lambda st, x, y, exits, conns: self._format_area_exits(
+                    st, x, y, exits, conns
+                ),
                 format_connections=lambda st, x, y, conns: self._format_connections(
                     st, x, y, conns
                 ),
@@ -1479,7 +1482,11 @@ class PokemonRunner(PokemonAgent):
         self, status: dict[str, Any], x: Any, y: Any
     ) -> list[str]:
         return format_visible_objects(
-            status, x, y, include_cut_trees=self._include_cut_trees()
+            status,
+            x,
+            y,
+            include_cut_trees=self._include_cut_trees(),
+            reachable=self._nav.current_reachable_tiles(status, x, y),
         )
 
     def _format_puzzle_state(
@@ -1816,9 +1823,7 @@ class PokemonRunner(PokemonAgent):
         self._nav.record_tile_visit(status)
 
     def _remember_tile(self, map_id: int, x: int, y: int) -> None:
-        self._world_memory.remember_tile(
-            map_id, x, y, on_discovery=self._mark_route_discovery
-        )
+        self._world_memory.remember_tile(map_id, x, y)
 
     def _used_warp_sources(self, map_id: int) -> set[tuple[int, int]]:
         return self._world_memory.used_warp_sources(map_id)
@@ -1967,6 +1972,16 @@ class PokemonRunner(PokemonAgent):
         self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
     ) -> list[str]:
         return self._nav.format_exits(status, x, y, exits)
+
+    def _format_area_exits(
+        self,
+        status: dict[str, Any],
+        x: Any,
+        y: Any,
+        exits: list[dict[str, Any]],
+        conns: dict[str, str],
+    ) -> str:
+        return self._nav.format_area_exits(status, x, y, exits, conns)
 
     def _outside_entry(self, map_id: Any) -> tuple[int, int, int] | None:
         return self._nav.outside_entry(map_id)
@@ -2331,7 +2346,10 @@ class PokemonRunner(PokemonAgent):
         status: dict[str, Any] | None = None,
         objective: Any = None,
     ) -> None:
+        prev_key = self._working_memory.notes_objective_key
         self._working_memory.sync_memory_lifecycle(objective_key, status, objective)
+        if prev_key and self._working_memory.notes_objective_key != prev_key:
+            self._mark_route_discovery()
 
     def _format_steer_observation(self, steer: list[str] | None) -> str:
         return self._working_memory.format_steer_observation(steer)
@@ -2519,7 +2537,10 @@ class PokemonRunner(PokemonAgent):
                     counted_turn = self._play_one_turn()
                     self._autoplay_ingame_save()
                     if counted_turn:
+                        prev_reached = len(self._meta.state.reached)
                         verdict = self._meta.observe(self._status(), self._run_cost)
+                        if len(self._meta.state.reached) > prev_reached:
+                            self._mark_route_discovery()
                     else:
                         verdict = {
                             "rolled_back": False,
@@ -2760,7 +2781,10 @@ class PokemonRunner(PokemonAgent):
                     self._loop_count_paused(status, pokemon) or self._warp_in_progress(pokemon)
                     or pokemon.get("sprites_enabled") == 0xFF
                 )
-                self.emit("objective", guidance.tick(objective, objective.bits, self._route_epoch, paused))
+                exploration_epoch = self._route_epoch + sum(
+                    len(tiles) for tiles in self._world_memory.tiles.values()
+                )
+                self.emit("objective", guidance.tick(objective, objective.bits, exploration_epoch, paused))
         except Exception as exc:
             (
                 guidance.key, guidance.exploration_turns, guidance.objective_turns, guidance.tier,

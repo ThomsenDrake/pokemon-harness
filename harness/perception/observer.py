@@ -20,6 +20,7 @@ from harness.actions.navigation import (
 )
 from harness.actions.pathfinding import (
     DELTA,
+    MAX_VISIBLE_CUT_TREES,
     cut_tree_tile,
     object_on_tile,
     visible_cut_trees,
@@ -153,12 +154,25 @@ def format_active_menu_line(menu: Mapping[str, Any] | None) -> str | None:
     return f"ACTIVE MENU ({kind}): " + " | ".join(parts)
 
 
+def _object_reachable(
+    ox: int,
+    oy: int,
+    reachable: set[tuple[int, int]] | frozenset[tuple[int, int]] | None,
+) -> bool:
+    if reachable is None:
+        return True
+    if (ox, oy) in reachable:
+        return True
+    return any((ox + dx, oy + dy) in reachable for dx, dy in DELTA.values())
+
+
 def format_visible_objects(
     status: Mapping[str, Any],
     x: Any,
     y: Any,
     *,
     include_cut_trees: bool = False,
+    reachable: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
 ) -> list[str]:
     lines: list[str] = []
     seen_tiles: set[tuple[int, int]] = set()
@@ -174,13 +188,20 @@ def format_visible_objects(
     if isinstance(x, int) and isinstance(y, int):
         objects.sort(
             key=lambda obj: (
+                0 if _object_reachable(int(obj["x"]), int(obj["y"]), reachable) else 1,
                 abs(int(obj["x"]) - x) + abs(int(obj["y"]) - y),
                 int(obj["y"]),
                 int(obj["x"]),
             )
         )
     else:
-        objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
+        objects.sort(
+            key=lambda obj: (
+                0 if _object_reachable(int(obj["x"]), int(obj["y"]), reachable) else 1,
+                int(obj["y"]),
+                int(obj["x"]),
+            )
+        )
     for obj in objects[:MAX_VISIBLE_OBJECTS]:
         motion = "stationary" if obj.get("stationary") else "moving"
         ox, oy = int(obj["x"]), int(obj["y"])
@@ -189,6 +210,8 @@ def format_visible_objects(
         direction = adjacent_direction(x, y, ox, oy)
         if direction:
             line += f", adjacent {direction}"
+        if not _object_reachable(ox, oy, reachable):
+            line += ", not reachable from here"
         lines.append(line)
     raw_bg = status.get("bg_objects")
     bg_objects: list[dict[str, Any]] = []
@@ -204,13 +227,20 @@ def format_visible_objects(
     if isinstance(x, int) and isinstance(y, int):
         bg_objects.sort(
             key=lambda obj: (
+                0 if _object_reachable(int(obj["x"]), int(obj["y"]), reachable) else 1,
                 abs(int(obj["x"]) - x) + abs(int(obj["y"]) - y),
                 int(obj["y"]),
                 int(obj["x"]),
             )
         )
     else:
-        bg_objects.sort(key=lambda obj: (int(obj["y"]), int(obj["x"])))
+        bg_objects.sort(
+            key=lambda obj: (
+                0 if _object_reachable(int(obj["x"]), int(obj["y"]), reachable) else 1,
+                int(obj["y"]),
+                int(obj["x"]),
+            )
+        )
     for obj in bg_objects[:MAX_VISIBLE_OBJECTS]:
         kind = obj.get("kind")
         if kind not in {"sign", "PC/computer", "bookshelf", "interactable", "exit"}:
@@ -221,10 +251,20 @@ def format_visible_objects(
         direction = adjacent_direction(x, y, bx, by)
         if direction:
             line += f", adjacent {direction}"
+        if not _object_reachable(bx, by, reachable):
+            line += ", not reachable from here"
         lines.append(line)
     if include_cut_trees:
         warps = warp_tiles(status)
-        for tx, ty in visible_cut_trees(status, x, y):
+        if reachable is not None:
+            raw_trees = visible_cut_trees(status, x, y, cap=64)
+            trees = sorted(
+                raw_trees,
+                key=lambda tile: (0 if _object_reachable(tile[0], tile[1], reachable) else 1),
+            )[:MAX_VISIBLE_CUT_TREES]
+        else:
+            trees = visible_cut_trees(status, x, y)
+        for tx, ty in trees:
             if (tx, ty) in seen_tiles or (tx, ty) in warps:
                 continue
             seen_tiles.add((tx, ty))
@@ -232,6 +272,8 @@ def format_visible_objects(
             direction = adjacent_direction(x, y, tx, ty)
             if direction:
                 line += f", adjacent {direction}"
+            if not _object_reachable(tx, ty, reachable):
+                line += ", not reachable from here"
             lines.append(line)
     return lines
 
@@ -505,6 +547,9 @@ class ObserverEnv:
     format_exits: Callable[
         [dict[str, Any], Any, Any, list[dict[str, Any]]], list[str]
     ] = lambda _status, _x, _y, _exits: []
+    format_area_exits: Callable[
+        [dict[str, Any], Any, Any, list[dict[str, Any]], dict[str, str]], str
+    ] = lambda _status, _x, _y, _exits, _conns: ""
     format_connections: Callable[
         [dict[str, Any], Any, Any, dict[str, str]], list[str]
     ] = lambda _status, _x, _y, _conns: []
@@ -727,13 +772,16 @@ class ObservationBuilder:
         if self._env.two_option_menu_ready(pokemon):
             lines.append("MENU: yes_no")
         exits = status.get("exits") or []
+        conns = status.get("connections") or {}
         nav = self._env.nav_result(status, x, y)
         if exits:
             lines.append(
                 "EXITS on this map: "
                 + "; ".join(self._env.format_exits(status, x, y, exits))
             )
-        conns = status.get("connections") or {}
+            area_exits = self._env.format_area_exits(status, x, y, exits, conns)
+            if area_exits:
+                lines.append(area_exits)
         if conns:
             lines.append(
                 "CONNECTIONS: "

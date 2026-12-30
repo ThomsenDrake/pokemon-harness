@@ -251,12 +251,15 @@ def parse_warps(raw: Any) -> dict[str, dict[str, Any]]:
         ):
             continue
         name = value.get("name")
-        parsed[key] = {
+        entry: dict[str, Any] = {
             "map_id": dst_map,
             "x": dst_x,
             "y": dst_y,
             "name": name if isinstance(name, str) and name else f"map {dst_map}",
         }
+        if value.get("inferred_return") is True:
+            entry["inferred_return"] = True
+        parsed[key] = entry
     return parsed
 
 
@@ -624,7 +627,7 @@ class WorldMemory:
         names = self.discovered_map_names()
         adjacency: dict[int, list[dict[str, Any]]] = {}
 
-        warp_rows: list[tuple[int, int, int, int, dict[str, Any]]] = []
+        warp_rows: list[tuple[int, bool, int, int, int, dict[str, Any]]] = []
         for key, dest in self.warps.items():
             parts = key.split(",")
             if len(parts) != 3:
@@ -650,6 +653,7 @@ class WorldMemory:
             warp_rows.append(
                 (
                     src_map,
+                    bool(dest.get("inferred_return")),
                     sx,
                     sy,
                     dst_map,
@@ -666,8 +670,8 @@ class WorldMemory:
                     },
                 )
             )
-        for src_map, _sx, _sy, _dst_map, edge in sorted(
-            warp_rows, key=lambda row: (row[0], row[1], row[2], row[3])
+        for src_map, _inferred, _sx, _sy, _dst_map, edge in sorted(
+            warp_rows, key=lambda row: (row[0], row[1], row[2], row[3], row[4])
         ):
             adjacency.setdefault(src_map, []).append(edge)
 
@@ -1042,10 +1046,35 @@ class WorldMemory:
         dst_y: int,
         dst_name: str,
         *,
+        inferred_return: bool = False,
         on_discovery: Callable[[], None] | None = None,
     ) -> bool:
         key = f"{src_map},{src_x},{src_y}"
-        is_new = key not in self.warps
+        existing = self.warps.get(key)
+        if inferred_return:
+            if existing is not None and not existing.get("inferred_return"):
+                return False
+            entry: dict[str, Any] = {
+                "map_id": dst_map,
+                "x": dst_x,
+                "y": dst_y,
+                "name": dst_name,
+                "inferred_return": True,
+            }
+            if existing == entry:
+                return False
+            self.warps[key] = entry
+            self._mark_dirty()
+            return existing is None
+        is_new = existing is None or (
+            bool(existing.get("inferred_return"))
+            and (
+                existing.get("map_id"),
+                existing.get("x"),
+                existing.get("y"),
+            )
+            != (dst_map, dst_x, dst_y)
+        )
         if is_new and on_discovery is not None:
             on_discovery()
         self.warps[key] = {
@@ -1137,6 +1166,11 @@ class WorldMemory:
         if not learned:
             return "" if suppress_untaken else " not taken yet"
         name = learned.get("name") or f"map {learned.get('map_id')}"
+        if learned.get("inferred_return"):
+            return (
+                f" leads back to {name} ({learned['x']},{learned['y']}) "
+                "[arrived from here]"
+            )
         return f" used, leads to {name} ({learned['x']},{learned['y']})"
 
     def is_wall(self, map_id: Any, x: Any, y: Any, direction: str) -> bool:

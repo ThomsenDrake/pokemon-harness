@@ -25,6 +25,7 @@ from harness.actions.pathfinding import (
     cut_tree_tile,
     facing_direction_from_pokemon,
     is_exit_near,
+    listed_exit_tiles,
     live_objects,
     move_destination,
     nearby_walls,
@@ -233,6 +234,8 @@ class NavigationController:
         )
         self.nav_cache_key: tuple[Any, ...] | None = None
         self.nav_cache: dict[str, Any] | None = None
+        self._reach_cache_key: tuple[Any, ...] | None = None
+        self._reach_cache: set[tuple[int, int]] | None = None
 
     def _pokemon_labels(
         self, snapshot: dict[str, Any] | None = None
@@ -651,7 +654,7 @@ class NavigationController:
             return
         self._world.sync_pending_goto(map_id, x, y)
         self._env.on_tile_visited(status, x, y)
-        self._world.remember_tile(map_id, x, y, on_discovery=self._env.on_discovery)
+        self._world.remember_tile(map_id, x, y)
 
     def wait_warp_settle(
         self, src_map: int
@@ -788,6 +791,22 @@ class NavigationController:
             dst_name,
             on_discovery=self._env.on_discovery,
         )
+        after = self._env.status()
+        if (
+            after.get("map_id") == dst_map
+            and (dst_x, dst_y) in listed_exit_tiles(after)
+        ):
+            src_name = str(src_status.get("map_name") or f"map {src_map}")
+            self._world.record_warp(
+                dst_map,
+                dst_x,
+                dst_y,
+                src_map,
+                src_tile[0],
+                src_tile[1],
+                src_name,
+                inferred_return=True,
+            )
         self._env.on_warp_recorded(
             src_map,
             int(src_tile[0]),
@@ -796,12 +815,7 @@ class NavigationController:
             int(dst_x),
             int(dst_y),
         )
-        self._world.remember_tile(
-            src_map,
-            src_tile[0],
-            src_tile[1],
-            on_discovery=self._env.on_discovery,
-        )
+        self._world.remember_tile(src_map, src_tile[0], src_tile[1])
 
     def wait_move_settle(self) -> None:
         """Wait out a walk or ledge hop. Hops set wJoyIgnore and take two tiles."""
@@ -1891,33 +1905,54 @@ class NavigationController:
     def outside_entry(self, map_id: Any) -> tuple[int, int, int] | None:
         return outside_entry(self._env.map_transitions(), map_id)
 
+    def current_reachable_tiles(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> set[tuple[int, int]] | None:
+        if not (isinstance(x, int) and isinstance(y, int)):
+            return None
+        map_id = status.get("map_id")
+        walls, hops, bounds = self.pathing_walls(status, map_id)
+        if bounds is None:
+            return None
+        warps = warp_tiles(status)
+        key = (
+            map_id,
+            x,
+            y,
+            frozenset(walls),
+            frozenset(hops.items()),
+            bounds,
+            warps,
+        )
+        if self._reach_cache_key == key and self._reach_cache is not None:
+            return self._reach_cache
+        found = reachable_tiles(
+            (x, y),
+            walls,
+            avoid=warps,
+            hops=hops,
+            bounds=bounds,
+        )
+        self._reach_cache_key = key
+        self._reach_cache = found
+        return found
+
     def format_exits(
         self, status: dict[str, Any], x: Any, y: Any, exits: list[dict[str, Any]]
     ) -> list[str]:
-        """Keep listed exit order; append whether goto can reach each tile from here."""
+        """Append whether goto can reach each exit tile from here."""
         reachable: set[tuple[int, int]] | None = None
         unbounded_reach: dict[tuple[int, int], bool] | None = None
+        oracle_nav = self._env.rom_oracle_nav()
         nav = self.nav_result(status, x, y)
         if nav is None and isinstance(x, int) and isinstance(y, int):
-            walls, hops, bounds = self.pathing_walls(status, status.get("map_id"))
-            warps = warp_tiles(status)
-            points = [
-                (e["x"], e["y"])
-                for e in exits
-                if isinstance(e.get("x"), int) and isinstance(e.get("y"), int)
-            ]
-            if bounds is not None:
-                reachable = reachable_tiles(
-                    (x, y),
-                    walls,
-                    avoid=warps,
-                    hops=hops,
-                    bounds=bounds,
-                    extra_points=points,
-                )
-            else:
+            reachable = self.current_reachable_tiles(status, x, y)
+            if reachable is None:
+                walls, hops, _bounds = self.pathing_walls(status, status.get("map_id"))
+                warps = warp_tiles(status)
                 unbounded_reach = {}
-                for exit_tile in exits[:10]:
+                check_pool = exits if not oracle_nav else exits[:10]
+                for exit_tile in check_pool:
                     ex, ey = exit_tile.get("x"), exit_tile.get("y")
                     if isinstance(ex, int) and isinstance(ey, int):
                         unbounded_reach[(ex, ey)] = (ex, ey) in reachable_tiles(
@@ -1928,13 +1963,24 @@ class NavigationController:
                             bounds=None,
                             extra_points=((ex, ey),),
                         )
+        if not oracle_nav and (reachable is not None or unbounded_reach is not None):
+            def _exit_sort_key(exit_tile: dict[str, Any]) -> int:
+                ex, ey = exit_tile.get("x"), exit_tile.get("y")
+                if not (isinstance(ex, int) and isinstance(ey, int)):
+                    return 1
+                if reachable is not None:
+                    return 0 if (ex, ey) in reachable else 1
+                return 0 if (unbounded_reach or {}).get((ex, ey)) else 1
+
+            selected_exits = sorted(exits, key=_exit_sort_key)[:10]
+        else:
+            selected_exits = exits[:10]
         parts: list[str] = []
-        oracle_nav = self._env.rom_oracle_nav()
         suppress_untaken = self._env.objective_targets_current_map(status)
         map_id = status.get("map_id")
         geography = status.get("geography") if oracle_nav else None
         entry = self.outside_entry(map_id) if oracle_nav else None
-        for exit_tile in exits[:10]:
+        for exit_tile in selected_exits:
             ex, ey = exit_tile.get("x"), exit_tile.get("y")
             described = None
             learned = (
@@ -1988,6 +2034,88 @@ class NavigationController:
             parts.append(item)
         return parts
 
+    def format_area_exits(
+        self,
+        status: dict[str, Any],
+        x: Any,
+        y: Any,
+        exits: list[dict[str, Any]],
+        conns: dict[str, str],
+    ) -> str:
+        if not exits or self.nav_result(status, x, y) is not None:
+            return ""
+        reachable = self.current_reachable_tiles(status, x, y)
+        if reachable is None:
+            return ""
+        map_id = status.get("map_id")
+        if conns:
+            _walls, _hops, bounds = self.pathing_walls(status, map_id)
+            if bounds is not None:
+                learned_walls = (
+                    self._world.walls.get(map_id, set())
+                    if isinstance(map_id, int)
+                    else set()
+                )
+                for direction in conns:
+                    tiles = connection_edge_tiles(
+                        status, direction, bounds, learned_walls
+                    )
+                    if any(tile in reachable for tile in tiles):
+                        return ""
+        seen_coords: set[tuple[int, int]] = set()
+        reachable_exits: list[tuple[int, int]] = []
+        unreachable_exits: list[tuple[int, int]] = []
+        for exit_tile in exits:
+            ex, ey = exit_tile.get("x"), exit_tile.get("y")
+            if not (isinstance(ex, int) and isinstance(ey, int)):
+                continue
+            coord = (ex, ey)
+            if coord in seen_coords:
+                continue
+            seen_coords.add(coord)
+            if coord in reachable:
+                reachable_exits.append(coord)
+            else:
+                unreachable_exits.append(coord)
+        if len(reachable_exits) > 1:
+            return ""
+        n_unreach = len(unreachable_exits)
+        noun = "exit" if n_unreach == 1 else "exits"
+        verb = "is" if n_unreach == 1 else "are"
+        if not reachable_exits:
+            if n_unreach == 0:
+                return ""
+            return (
+                f"AREA EXITS: 0 reachable exits from here; {n_unreach} other "
+                f"{noun} on this map {verb} in disconnected areas."
+            )
+        rx, ry = reachable_exits[0]
+        learned = (
+            self._world.warps.get(f"{map_id},{rx},{ry}")
+            if isinstance(map_id, int)
+            else None
+        )
+        if learned is None:
+            return ""
+        dst_name = str(learned.get("name") or f"map {learned.get('map_id')}")
+        if learned.get("inferred_return"):
+            desc = (
+                f"leads back to {dst_name} ({learned['x']},{learned['y']}); "
+                "arrived from here"
+            )
+        else:
+            desc = f"used, leads to {dst_name} ({learned['x']},{learned['y']})"
+        if n_unreach > 0:
+            return (
+                f"AREA EXITS: only 1 reachable exit from here: ({rx},{ry}) "
+                f"({desc}); {n_unreach} other {noun} on this map {verb} in "
+                "disconnected areas."
+            )
+        return (
+            f"AREA EXITS: only 1 reachable exit from here: ({rx},{ry}) "
+            f"({desc}); no other reachable exits or connections."
+        )
+
     def format_connections(
         self, status: dict[str, Any], x: Any, y: Any, conns: dict[str, str]
     ) -> list[str]:
@@ -1996,10 +2124,9 @@ class NavigationController:
         edge_tiles: dict[str, list[tuple[int, int]]] = {}
         nav = self.nav_result(status, x, y)
         if nav is None and isinstance(x, int) and isinstance(y, int):
-            walls, hops, bounds = self.pathing_walls(status, status.get("map_id"))
+            map_id = status.get("map_id")
+            _walls, _hops, bounds = self.pathing_walls(status, map_id)
             if bounds is not None:
-                warps = warp_tiles(status)
-                map_id = status.get("map_id")
                 learned = (
                     self._world.walls.get(map_id, set())
                     if isinstance(map_id, int)
@@ -2009,15 +2136,7 @@ class NavigationController:
                     edge_tiles[direction] = connection_edge_tiles(
                         status, direction, bounds, learned
                     )
-                points = [tile for tiles in edge_tiles.values() for tile in tiles]
-                reachable = reachable_tiles(
-                    (x, y),
-                    walls,
-                    avoid=warps,
-                    hops=hops,
-                    bounds=bounds,
-                    extra_points=points,
-                )
+                reachable = self.current_reachable_tiles(status, x, y)
         parts: list[str] = []
         oracle_nav = self._env.rom_oracle_nav()
         map_id = status.get("map_id")
@@ -2032,11 +2151,22 @@ class NavigationController:
                 item += format_label(nav["connections"][direction], connection=True)
             elif reachable is not None:
                 tiles = edge_tiles.get(direction) or []
-                item += (
-                    " (reachable)"
-                    if any(tile in reachable for tile in tiles)
-                    else " (not reachable from here)"
-                )
+                reach_tiles = [tile for tile in tiles if tile in reachable]
+                if reach_tiles:
+                    if not oracle_nav and isinstance(x, int) and isinstance(y, int):
+                        cx, cy = min(
+                            reach_tiles,
+                            key=lambda tile: (
+                                abs(tile[0] - x) + abs(tile[1] - y),
+                                tile[0],
+                                tile[1],
+                            ),
+                        )
+                        item += f" (reachable at ({cx},{cy}))"
+                    else:
+                        item += " (reachable)"
+                else:
+                    item += " (not reachable from here)"
             parts.append(item)
         return parts
 
@@ -2051,13 +2181,7 @@ class NavigationController:
         if bounds is None:
             return []
         warps = warp_tiles(status)
-        reachable = reachable_tiles(
-            (x, y),
-            walls,
-            avoid=warps,
-            hops=hops,
-            bounds=bounds,
-        )
+        reachable = self.current_reachable_tiles(status, x, y)
         if not reachable:
             return []
         visited = set(self._world.tiles.get(map_id, ()))
