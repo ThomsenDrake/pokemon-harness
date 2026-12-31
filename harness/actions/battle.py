@@ -53,6 +53,7 @@ MAX_RUN_TEXT_SETTLE_POLLS = 12
 RUN_EXIT_DRAIN_STEP_FRAMES = 15
 MAX_RUN_EXIT_DRAIN_POLLS = 20
 MAX_RUN_DISMISS_PRESSES = 4
+MAX_POST_KO_DISMISS_PRESSES = 8
 POKE_BALL_ITEM_IDS = frozenset({0x01, 0x02, 0x03, 0x04, 0x08})
 POKE_BALL_NORMALIZED_NAMES = frozenset(
     {"pokeball", "greatball", "ultraball", "masterball", "safariball"}
@@ -73,6 +74,12 @@ _RUN_FAILED_TEXT_RE = re.compile(
 )
 _SWITCH_PROMPT_TEXT_RE = re.compile(
     r"(?i)(?:change\s+(?:#|pk|pok[eé])?mon|use\s+next\s+(?:#|pk|pok[eé])?mon|\bswitch\b)"
+)
+_LEVEL_UP_STAT_BOX_RE = re.compile(
+    r"(?i)(?:\bATTACK\b.*\bDEFENSE\b|\bSPEED\b.*\bSPECIAL\b)"
+)
+_POST_KO_WAITING_TEXT_RE = re.compile(
+    r"(?i)(?:critical\s+hit|fainted!|gained\s+\d+\s+exp|grew\s+to\s+level|defeated\s+|sent\s+out|\battack\b.*\bdefense\b|\bspeed\b.*\bspecial\b)"
 )
 
 
@@ -1007,8 +1014,9 @@ class BattleController:
             after_state, after, after_pk = self._state_and_status()
             self.note_battle_wipe(after)
             self._note_live_enemy_hp(after)
-            if after.get("battle") or label_int(after_pk, "in_battle"):
+            if self._is_strictly_in_battle(after, after_pk):
                 after_state, after = self._settle_eval_battle_text(after_state, after)
+                after_state, after = self._drain_eval_post_ko_boxes(after_state, after)
             after_state, after, after_pk = self._state_and_status()
             if not after.get("battle") and not label_int(after_pk, "in_battle"):
                 if not self._is_settled_overworld_after_run(after, after_pk):
@@ -1033,6 +1041,16 @@ class BattleController:
                 self._note_live_enemy_hp(after)
         return after_state, after
 
+    @staticmethod
+    def _is_strictly_in_battle(
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any],
+    ) -> bool:
+        raw_in_battle = label_int(pokemon, "in_battle")
+        if raw_in_battle is not None:
+            return raw_in_battle != 0
+        return bool(status.get("battle"))
+
     def _is_corroborated_battle_menu(
         self,
         state: Mapping[str, Any],
@@ -1045,15 +1063,21 @@ class BattleController:
             return True
         raw_text = status.get("screen_text")
         text = raw_text if isinstance(raw_text, str) else ""
+        if "▶" in text or "▷" in text:
+            return True
+        effective_state: Mapping[str, Any] = (
+            state
+            if state.get("status") is status
+            else {"status": status, "pokemon": pokemon}
+        )
+        phase = self.battle_phase(effective_state)
+        if phase in {"faint_switch", "learn_move", "yes_no"}:
+            return True
+        if _is_battle_party_roster(
+            pokemon, None, two_option_ready=self._env.two_option_menu_ready
+        ):
+            return True
         if not self._battle_message_box_up(pokemon):
-            effective_state: Mapping[str, Any] = (
-                state
-                if state.get("status") is status
-                else {"status": status, "pokemon": pokemon}
-            )
-            phase = self.battle_phase(effective_state)
-            if phase in {"faint_switch", "learn_move"}:
-                return True
             wram_battle_menu = safari_battle_menu_open(pokemon) or (
                 active_battle_mon_loaded(effective_state)
                 and (
@@ -1062,8 +1086,6 @@ class BattleController:
                 )
             )
             if wram_battle_menu:
-                if "▶" in text or "▷" in text:
-                    return True
                 battle = status.get("battle")
                 enemy_hp = battle.get("enemy_hp") if isinstance(battle, Mapping) else None
                 if not text.strip() and enemy_hp != 0 and phase in {
@@ -1080,10 +1102,15 @@ class BattleController:
         status: Mapping[str, Any],
         pokemon: Mapping[str, Any],
     ) -> bool:
-        if not (status.get("battle") or label_int(pokemon, "in_battle")):
+        if not self._is_strictly_in_battle(status, pokemon):
             return False
         raw_text = status.get("screen_text")
-        if not isinstance(raw_text, str) or not raw_text.strip() or "▼" in raw_text:
+        if (
+            not isinstance(raw_text, str)
+            or not raw_text.strip()
+            or "▼" in raw_text
+            or bool(_LEVEL_UP_STAT_BOX_RE.search(raw_text))
+        ):
             return False
         if self._is_corroborated_battle_menu(state, status, pokemon):
             return False
@@ -1095,11 +1122,11 @@ class BattleController:
         status: Mapping[str, Any],
         pokemon: Mapping[str, Any],
     ) -> bool:
-        if not (status.get("battle") or label_int(pokemon, "in_battle")):
+        if not self._is_strictly_in_battle(status, pokemon):
             return False
         raw_text = status.get("screen_text")
         text = raw_text if isinstance(raw_text, str) else ""
-        if "▼" in text:
+        if "▼" in text or bool(_LEVEL_UP_STAT_BOX_RE.search(text)):
             return False
         if self._is_corroborated_battle_menu(state, status, pokemon):
             return False
@@ -1107,6 +1134,104 @@ class BattleController:
             return True
         battle = status.get("battle")
         return isinstance(battle, Mapping) and battle.get("enemy_hp") == 0
+
+    def _should_dismiss_post_ko_box(
+        self,
+        state: Mapping[str, Any],
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any],
+        *,
+        saw_ko: bool,
+    ) -> bool:
+        if not self._is_strictly_in_battle(status, pokemon):
+            return False
+        if self._is_corroborated_battle_menu(state, status, pokemon):
+            return False
+        raw_text = status.get("screen_text")
+        text = raw_text if isinstance(raw_text, str) else ""
+        if "▼" not in text and not _LEVEL_UP_STAT_BOX_RE.search(text):
+            return False
+        battle = status.get("battle")
+        enemy_hp = battle.get("enemy_hp") if isinstance(battle, Mapping) else None
+        return (
+            enemy_hp == 0
+            or saw_ko
+            or bool(_POST_KO_WAITING_TEXT_RE.search(text))
+        )
+
+    def _drain_eval_post_ko_boxes(
+        self,
+        state: dict[str, Any],
+        status: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        saw_ko = False
+        unchanged_presses = 0
+        for _ in range(MAX_POST_KO_DISMISS_PRESSES):
+            if self._env.should_stop():
+                break
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            battle = status.get("battle")
+            enemy_hp = battle.get("enemy_hp") if isinstance(battle, Mapping) else None
+            if enemy_hp == 0:
+                saw_ko = True
+            if not self._should_dismiss_post_ko_box(
+                state, status, pokemon, saw_ko=saw_ko
+            ):
+                break
+            raw_frame = state.get("frame")
+            prev_frame = (
+                raw_frame
+                if isinstance(raw_frame, int) and not isinstance(raw_frame, bool)
+                else None
+            )
+            prev_text = str(status.get("screen_text") or "")
+            prev_in_battle = label_int(pokemon, "in_battle")
+            prev_enemy_hp = enemy_hp
+            self._env.press("A")
+            self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            if not self._is_strictly_in_battle(status, pokemon):
+                break
+            state, status = self._settle_eval_battle_text(state, status)
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            if not self._is_strictly_in_battle(status, pokemon):
+                break
+            cur_frame_raw = state.get("frame")
+            cur_frame = (
+                cur_frame_raw
+                if isinstance(cur_frame_raw, int)
+                and not isinstance(cur_frame_raw, bool)
+                else None
+            )
+            if (
+                prev_frame is not None
+                and cur_frame is not None
+                and cur_frame == prev_frame
+            ):
+                break
+            cur_battle = status.get("battle")
+            cur_enemy_hp = (
+                cur_battle.get("enemy_hp") if isinstance(cur_battle, Mapping) else None
+            )
+            cur_text = str(status.get("screen_text") or "")
+            cur_in_battle = label_int(pokemon, "in_battle")
+            if (cur_text, cur_enemy_hp, cur_in_battle) == (
+                prev_text,
+                prev_enemy_hp,
+                prev_in_battle,
+            ):
+                unchanged_presses += 1
+                if unchanged_presses >= 2:
+                    break
+            else:
+                unchanged_presses = 0
+        return state, status
 
     def _settle_eval_battle_text(
         self,

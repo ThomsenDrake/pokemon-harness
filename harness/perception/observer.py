@@ -615,6 +615,9 @@ class ObserverEnv:
     format_connections: Callable[
         [dict[str, Any], Any, Any, dict[str, str]], list[str]
     ] = lambda _status, _x, _y, _conns: []
+    format_tall_grass: Callable[[dict[str, Any], Any, Any], str] = (
+        lambda _status, _x, _y: ""
+    )
     reachability_event: Callable[
         [dict[str, Any], Any, Any, dict[str, Any]], dict[str, Any]
     ] = lambda _status, _x, _y, _nav: {}
@@ -904,6 +907,10 @@ class ObservationBuilder:
                 "CONNECTIONS: "
                 + ", ".join(self._env.format_connections(status, x, y, conns))
             )
+        if guidance_mode == "none" and not battle and not pokemon.get("in_battle"):
+            tall_grass_line = self._env.format_tall_grass(status, x, y)
+            if tall_grass_line:
+                lines.append(tall_grass_line)
         if nav is not None:
             self._env.emit_safe(
                 "reachability", self._env.reachability_event(status, x, y, nav)
