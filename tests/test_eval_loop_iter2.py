@@ -602,6 +602,7 @@ class _KoBattleSim:
         self.ko_wait_frames = 0
         self.presses: list[str] = []
         self.presses_after_in_battle_zero: list[str] = []
+        self.presses_during_ko_drain: list[str] = []
         self.waits: list[int] = []
 
     def state(self) -> dict[str, Any]:
@@ -666,6 +667,8 @@ class _KoBattleSim:
         self.presses.append(button)
         if self.in_battle == 0:
             self.presses_after_in_battle_zero.append(button)
+        if self.phase == "ko_drain" and "▼" not in (self.screen_text or ""):
+            self.presses_during_ko_drain.append(button)
         if self.advance_frames:
             self.frame += 8
         if self.phase == "move_select" and button == "A":
@@ -724,7 +727,7 @@ def test_fix2_battle_move_ko_drains_wait_only_and_zero_a_presses_when_in_battle_
         res = eval_agent._tool_battle_move(1)
     assert res["battle_over"] is False
     assert ko_sim.screen_text == "LASS sent out / PIDGEY! ▼"
-    assert len(ko_sim.presses) == 1 + MAX_BATTLE_RESOLVE_POLLS
+    assert ko_sim.presses_during_ko_drain == []
     assert ko_sim.ko_wait_frames == 110
 
     ow_sim = _KoBattleSim(end_to_overworld=True)

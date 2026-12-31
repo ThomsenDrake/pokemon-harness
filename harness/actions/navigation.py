@@ -28,6 +28,7 @@ from harness.actions.pathfinding import (
     cut_tree_tiles,
     destination_from_hops,
     facing_direction_from_pokemon,
+    format_tall_grass_line,
     is_exit_near,
     listed_exit_tiles,
     live_objects,
@@ -42,6 +43,7 @@ from harness.actions.pathfinding import (
     solid_goto_tile,
     source_warp_tile,
     sprite_occupied_edges,
+    tall_grass_tiles,
     unexplored_edges,
     warp_tiles,
 )
@@ -229,6 +231,7 @@ class NavigationEnv:
     facing_direction: Callable[[], str | None] | None = None
     text_box_holds_control: Callable[[dict[str, Any] | None], bool] | None = None
     rom_oracle_nav: Callable[[], bool] = _default_true
+    eval_mode: Callable[[], bool] | None = None
 
 
 class NavigationController:
@@ -1004,6 +1007,33 @@ class NavigationController:
             and self._call_facing_direction() == direction
         )
 
+    def _is_eval_mode(self) -> bool:
+        if self._env.eval_mode is not None:
+            return bool(self._env.eval_mode())
+        return not self._env.rom_oracle_nav()
+
+    def _settle_eval_navigation_interrupt(self) -> dict[str, Any]:
+        if not self._is_eval_mode() or self._env.should_stop():
+            return self._env.status()
+        from harness.actions.raw import drain_and_settle_wait_only
+
+        state = self._env.state()
+        status_raw = state.get("status")
+        status = (
+            dict(status_raw)
+            if isinstance(status_raw, Mapping)
+            else self._env.status()
+        )
+        _settled_state, settled_status = drain_and_settle_wait_only(
+            self._env.state,
+            self._env.status,
+            self._env.sequence,
+            self._env.should_stop,
+            state,
+            status,
+        )
+        return settled_status
+
     def tool_move(
         self,
         direction: str,
@@ -1052,7 +1082,7 @@ class NavigationController:
                 interrupted_reason = interrupt_check()
                 if interrupted_reason is not None:
                     break
-        after = self._env.status()
+        after = self._settle_eval_navigation_interrupt()
         ax, ay = self._position(after)
         out: dict[str, Any] = {
             "requested": steps,
@@ -1226,6 +1256,8 @@ class NavigationController:
             after = self._env.status()
             ax, ay = self._position(after)
 
+        after = self._settle_eval_navigation_interrupt()
+        ax, ay = self._position(after)
         arrived = (ax, ay) == (tx, ty) and after.get("map_id") == before_map
         entered_new_map = after.get("map_id") != before_map
         in_battle = bool(after.get("battle"))
@@ -2527,6 +2559,20 @@ class NavigationController:
                     item += " (not reachable from here)"
             parts.append(item)
         return parts
+
+    def format_tall_grass(
+        self, status: dict[str, Any], x: Any, y: Any
+    ) -> str:
+        if status.get("game_started") is False or status.get("battle"):
+            return ""
+        pokemon = self._pokemon_labels(None)
+        if pokemon.get("in_battle"):
+            return ""
+        grass = tall_grass_tiles(status)
+        if not grass:
+            return ""
+        reachable = self.current_reachable_tiles(status, x, y)
+        return format_tall_grass_line(grass, x, y, reachable)
 
     def format_explored(
         self, status: dict[str, Any], x: Any, y: Any

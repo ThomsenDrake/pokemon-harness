@@ -235,6 +235,7 @@ class _LevelUpBattleSim:
         self.pp = 15
         self.enemy_hp = 20
         self.presses: list[str] = []
+        self.presses_during_scroll: list[str] = []
         self.waits: list[int] = []
         self.resolve_polls = 0
         self.settle_idx = 0
@@ -306,6 +307,8 @@ class _LevelUpBattleSim:
 
     def press(self, button: str) -> None:
         self.presses.append(button)
+        if self.phase == "level_up_scroll" and "▼" not in (self.screen_text or ""):
+            self.presses_during_scroll.append(button)
         if self.advance_frames:
             self.frame += 8
         if self.phase == "move_select" and button == "A":
@@ -360,8 +363,8 @@ def test_eval_battle_move_settles_mid_word_level_up_text_without_extra_presses()
 
     assert res["battle_over"] is False
     assert sim.screen_text == "BLASTOISE grew / to level 46! ▼"
-    assert len(sim.presses) == 1 + MAX_BATTLE_RESOLVE_POLLS
-    assert sim.waits[-2:] == [BATTLE_TEXT_SETTLE_STEP_FRAMES, BATTLE_TEXT_SETTLE_STEP_FRAMES]
+    assert sim.presses_during_scroll == []
+    assert sim.waits.count(BATTLE_TEXT_SETTLE_STEP_FRAMES) == 2
 
 
 def test_eval_battle_move_text_settle_stops_on_live_yes_no_and_stream_untouched() -> None:

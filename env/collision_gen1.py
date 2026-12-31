@@ -132,6 +132,13 @@ def read_collision_gen1(
     impassable: list[list[int]] = []
     cut_tile = CUT_TREE_TILES_BY_TILESET.get(tileset & 0x7F)
     cut_trees: list[list[int]] = []
+    grass_tile_addr = addr("wGrassTile")
+    grass_tile: int | None = None
+    if grass_tile_addr is not None:
+        raw_grass = read_byte(grass_tile_addr)
+        if raw_grass not in (0x00, 0xFF) and raw_grass in passable_tiles:
+            grass_tile = raw_grass
+    grass_tiles: list[list[int]] = []
     for y in range(height):
         for x in range(width):
             block_x, block_y = x // 2, y // 2
@@ -146,6 +153,8 @@ def read_collision_gen1(
                 impassable.append([x, y])
                 if cut_tile is not None and tile_id == cut_tile:
                     cut_trees.append([x, y])
+            elif grass_tile is not None and tile_id == grass_tile:
+                grass_tiles.append([x, y])
 
     hops: list[dict[str, Any]] = []
     if tileset == OVERWORLD_TILESET:
@@ -190,6 +199,7 @@ def read_collision_gen1(
         "height": height,
         "impassable": impassable,
         "cut_trees": cut_trees,
+        "grass_tiles": grass_tiles,
         "hops": hops,
         "pair_edges": pair_edges,
     }

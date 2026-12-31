@@ -374,6 +374,83 @@ def bg_pc_tile(status: Mapping[str, Any], tx: int, ty: int) -> bool:
     return False
 
 
+def tall_grass_tiles(status: Mapping[str, Any]) -> set[tuple[int, int]]:
+    found: set[tuple[int, int]] = set()
+    collision = status.get("collision")
+    if isinstance(collision, Mapping):
+        for tile in collision.get("grass_tiles") or []:
+            tx: Any = None
+            ty: Any = None
+            if isinstance(tile, (list, tuple)) and len(tile) >= 2:
+                tx, ty = tile[0], tile[1]
+            elif isinstance(tile, Mapping):
+                tx, ty = tile.get("x"), tile.get("y")
+            if (
+                isinstance(tx, int)
+                and not isinstance(tx, bool)
+                and isinstance(ty, int)
+                and not isinstance(ty, bool)
+            ):
+                found.add((tx, ty))
+    return found
+
+
+def format_tall_grass_line(
+    grass: set[tuple[int, int]],
+    x: Any,
+    y: Any,
+    reachable: set[tuple[int, int]] | None,
+) -> str:
+    if not grass or not (isinstance(x, int) and isinstance(y, int)):
+        return ""
+    if reachable is None:
+        ordered = sorted(
+            grass,
+            key=lambda tile: (abs(tile[0] - x) + abs(tile[1] - y), tile[1], tile[0]),
+        )
+        nx, ny = ordered[0]
+        count = len(ordered)
+        noun = "tile" if count == 1 else "tiles"
+        if (x, y) in grass:
+            return (
+                f"TALL GRASS: at ({nx},{ny}) (you are in tall grass) — "
+                f"{count} grass {noun} on this map"
+            )
+        return f"TALL GRASS: near ({nx},{ny}) ({count} grass {noun} on this map)"
+    reachable_grass = sorted(
+        grass & reachable,
+        key=lambda tile: (abs(tile[0] - x) + abs(tile[1] - y), tile[1], tile[0]),
+    )
+    unreachable_grass = sorted(
+        grass - reachable,
+        key=lambda tile: (abs(tile[0] - x) + abs(tile[1] - y), tile[1], tile[0]),
+    )
+    if reachable_grass:
+        nx, ny = reachable_grass[0]
+        n_reach = len(reachable_grass)
+        noun = "tile" if n_reach == 1 else "tiles"
+        if (x, y) in grass:
+            line = (
+                f"TALL GRASS: reachable at ({nx},{ny}) (you are in tall grass) — "
+                f"{n_reach} reachable grass {noun}"
+            )
+        else:
+            line = (
+                f"TALL GRASS: reachable at ({nx},{ny}) "
+                f"(nearest; {n_reach} reachable grass {noun})"
+            )
+        if unreachable_grass:
+            line += f", {len(unreachable_grass)} more unreachable from here"
+        return line
+    ux, uy = unreachable_grass[0]
+    n_unreach = len(unreachable_grass)
+    noun = "tile" if n_unreach == 1 else "tiles"
+    return (
+        f"TALL GRASS: none reachable from here "
+        f"({n_unreach} grass {noun} on this map near ({ux},{uy}) — behind ledges/obstacles)"
+    )
+
+
 def cut_tree_tiles(status: Mapping[str, Any]) -> set[tuple[int, int]]:
     found: set[tuple[int, int]] = set()
     collision = status.get("collision")
@@ -796,6 +873,7 @@ __all__ = [
     "cut_tree_tiles",
     "destination_from_hops",
     "facing_direction_from_pokemon",
+    "format_tall_grass_line",
     "is_exit_near",
     "listed_exit_tiles",
     "live_objects",
@@ -813,6 +891,7 @@ __all__ = [
     "source_warp_tile",
     "sprite_occupied_edges",
     "step_destination",
+    "tall_grass_tiles",
     "unexplored_edges",
     "visible_cut_trees",
     "walk_steps",

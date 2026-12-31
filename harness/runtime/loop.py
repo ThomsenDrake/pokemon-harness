@@ -337,6 +337,9 @@ class PokemonRunner(PokemonAgent):
                 format_connections=lambda st, x, y, conns: self._format_connections(
                     st, x, y, conns
                 ),
+                format_tall_grass=lambda st, x, y: self._nav.format_tall_grass(
+                    st, x, y
+                ),
                 reachability_event=lambda st, x, y, nav: self._reachability_event(
                     st, x, y, nav
                 ),
@@ -436,6 +439,7 @@ class PokemonRunner(PokemonAgent):
                     pokemon
                 ),
                 rom_oracle_nav=lambda: self._config.rom_oracle_nav,
+                eval_mode=self._eval_raw_mode,
             ),
         )
         self._battle = BattleController(
