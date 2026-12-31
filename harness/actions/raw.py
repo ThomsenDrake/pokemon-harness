@@ -5,7 +5,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from env.sprites_gen1 import adjacent_direction
-from env.text_gen1 import classify_control, text_box_open
+from env.text_gen1 import (
+    classify_control,
+    shop_menu_open,
+    start_menu_open,
+    text_box_open,
+)
 from harness.actions.battle import (
     active_battle_mon_loaded,
     battle_action_menu_open,
@@ -110,11 +115,18 @@ def _extract_frame(
     return None
 
 
+def _is_in_battle_state(
+    st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
+) -> bool:
+    ctrl, _text = _extract_control_and_text(st_dict, pk_dict)
+    return bool(st_dict.get("battle")) or bool(pk_dict.get("in_battle")) or ctrl == "BATTLE"
+
+
 def _is_plain_dialogue(
     st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
 ) -> bool:
     ctrl, _text = _extract_control_and_text(st_dict, pk_dict)
-    in_battle = bool(st_dict.get("battle")) or bool(pk_dict.get("in_battle")) or ctrl == "BATTLE"
+    in_battle = _is_in_battle_state(st_dict, pk_dict)
     return ctrl == "DIALOGUE" and st_dict.get("menu") is None and not in_battle
 
 
@@ -122,7 +134,7 @@ def _is_free_overworld(
     st_dict: Mapping[str, Any], pk_dict: Mapping[str, Any]
 ) -> bool:
     ctrl, text = _extract_control_and_text(st_dict, pk_dict)
-    in_battle = bool(st_dict.get("battle")) or bool(pk_dict.get("in_battle")) or ctrl == "BATTLE"
+    in_battle = _is_in_battle_state(st_dict, pk_dict)
     return (
         ctrl in {"OVERWORLD", "FREE"}
         and not in_battle
@@ -141,16 +153,15 @@ def _has_active_menu_cursor(
 ) -> bool:
     if st_dict.get("menu") is not None:
         return True
-    if two_option_menu_ready(pk_dict):
-        return True
     ctrl, _ = _extract_control_and_text(st_dict, pk_dict)
+    has_text = bool(text.strip())
     if ctrl == "MENU":
+        if has_text or start_menu_open(dict(pk_dict)) or shop_menu_open(dict(pk_dict)):
+            return True
+        return not two_option_menu_ready(pk_dict)
+    if has_text and two_option_menu_ready(pk_dict):
         return True
-    in_battle = (
-        bool(st_dict.get("battle"))
-        or bool(pk_dict.get("in_battle"))
-        or ctrl == "BATTLE"
-    )
+    in_battle = _is_in_battle_state(st_dict, pk_dict)
     if in_battle and not battle_message_box_up(pk_dict):
         effective_state: Mapping[str, Any] = (
             state
@@ -165,11 +176,22 @@ def _has_active_menu_cursor(
             )
         )
         if wram_battle_menu:
-            if not text.strip():
+            if not has_text:
                 return True
             if "▶" in text or "▷" in text:
                 return True
     return False
+
+
+def _is_text_advance_context(
+    state: Mapping[str, Any],
+    st_dict: Mapping[str, Any],
+    pk_dict: Mapping[str, Any],
+) -> bool:
+    ctrl, text = _extract_control_and_text(st_dict, pk_dict)
+    if _has_active_menu_cursor(state, st_dict, pk_dict, text):
+        return False
+    return ctrl in {"DIALOGUE", "BATTLE"} or bool(text.strip())
 
 
 def _is_empty_transition(
@@ -184,9 +206,7 @@ def _is_empty_transition(
         return False
     if ctrl in {"DIALOGUE", "BATTLE"}:
         return True
-    if ctrl in {"OVERWORLD", "FREE"} and (
-        text_box_open(pk_dict) or script_holds_movement(pk_dict)
-    ):
+    if text_box_open(pk_dict) or script_holds_movement(pk_dict):
         return True
     return False
 
@@ -255,9 +275,12 @@ class RawActionController:
         pressed: list[str] = []
         stopped_reason: str | None = None
         dialogue_closed_in_batch = False
+        last_settled = False
         for idx, button in enumerate(capped):
             button_started_in_dialogue = False
-            if started_in_dialogue:
+            button_started_in_battle = False
+            button_is_text_advance = False
+            if eval_mode:
                 cur_state = self._env.state()
                 cur_st_raw = cur_state.get("status")
                 cur_st = (
@@ -277,6 +300,11 @@ class RawActionController:
                     else:
                         dialogue_closed_in_batch = False
                 button_started_in_dialogue = _is_plain_dialogue(cur_st, cur_pk)
+                button_started_in_battle = _is_in_battle_state(cur_st, cur_pk)
+                button_is_text_advance = (
+                    button in {"A", "B"}
+                    and _is_text_advance_context(cur_state, cur_st, cur_pk)
+                )
             before_snap = None
             try:
                 before_snap = self._env.perception_snapshot()
@@ -339,8 +367,9 @@ class RawActionController:
                         )
                     except Exception:
                         pass
-            if started_in_dialogue and idx + 1 < len(capped):
-                if button in {"A", "B"} and button_started_in_dialogue:
+            last_settled = False
+            if idx + 1 < len(capped):
+                if settle and button_is_text_advance:
                     check_state = self._env.state()
                     check_st_raw = check_state.get("status")
                     check_st = (
@@ -348,16 +377,56 @@ class RawActionController:
                         if isinstance(check_st_raw, Mapping)
                         else self._env.status()
                     )
+                    check_state, check_st = self._drain_and_settle_after_press(
+                        check_state, check_st
+                    )
+                    last_settled = True
                     check_pk_raw = check_state.get("pokemon")
                     check_pk = (
-                        dict(check_pk_raw) if isinstance(check_pk_raw, Mapping) else {}
+                        dict(check_pk_raw)
+                        if isinstance(check_pk_raw, Mapping)
+                        else {}
                     )
-                    if _is_free_overworld(check_st, check_pk):
+                    _check_ctrl, check_text = _extract_control_and_text(
+                        check_st, check_pk
+                    )
+                    check_in_battle = _is_in_battle_state(check_st, check_pk)
+                    if button_started_in_battle and not check_in_battle:
+                        stopped_reason = "battle_ended"
+                        break
+                    if not button_started_in_battle and check_in_battle:
+                        stopped_reason = "battle_started"
+                        break
+                    if _has_active_menu_cursor(
+                        check_state, check_st, check_pk, check_text
+                    ):
+                        stopped_reason = "menu_opened"
+                        break
+                    if button_started_in_dialogue and _is_free_overworld(
+                        check_st, check_pk
+                    ):
                         dialogue_closed_in_batch = True
-                elif dialogue_closed_in_batch and button != "B":
-                    dialogue_closed_in_batch = False
+                elif started_in_dialogue:
+                    if button in {"A", "B"} and button_started_in_dialogue:
+                        check_state = self._env.state()
+                        check_st_raw = check_state.get("status")
+                        check_st = (
+                            dict(check_st_raw)
+                            if isinstance(check_st_raw, Mapping)
+                            else self._env.status()
+                        )
+                        check_pk_raw = check_state.get("pokemon")
+                        check_pk = (
+                            dict(check_pk_raw)
+                            if isinstance(check_pk_raw, Mapping)
+                            else {}
+                        )
+                        if _is_free_overworld(check_st, check_pk):
+                            dialogue_closed_in_batch = True
+                    elif dialogue_closed_in_batch and button != "B":
+                        dialogue_closed_in_batch = False
         last_button = pressed[-1] if pressed else None
-        if settle and (last_button in {"A", "B"} or started_in_overworld):
+        if settle and not last_settled:
             after_state = self._env.state()
             after_status_raw = after_state.get("status")
             after_status_dict = (
@@ -365,9 +434,16 @@ class RawActionController:
                 if isinstance(after_status_raw, Mapping)
                 else self._env.status()
             )
-            _settled_state, after = self._drain_and_settle_after_press(
-                after_state, after_status_dict
-            )
+            if (
+                last_button in {"A", "B"}
+                or started_in_overworld
+                or _is_empty_transition(after_state, after_status_dict)
+            ):
+                _settled_state, after = self._drain_and_settle_after_press(
+                    after_state, after_status_dict
+                )
+            else:
+                after = after_status_dict
         else:
             after = self._env.status()
         self._env.record_tile_visit(after)
@@ -491,18 +567,20 @@ class RawActionController:
             payload["error"] = error
         return payload
 
-    def _drain_empty_transition(
+    def _drain_empty_transition_tracked(
         self,
         state: dict[str, Any],
         status: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
         if self._env.should_stop() or not _is_empty_transition(state, status):
-            return state, status
+            return state, status, False
 
         prev_frame = _extract_frame(state, status)
         no_frame_polls = 0
+        exhausted = True
         for _ in range(EMPTY_TRANSITION_MAX_POLLS):
             if self._env.should_stop():
+                exhausted = False
                 break
             self._env.sequence([{"type": "wait", "frames": EMPTY_TRANSITION_STEP_FRAMES}])
             state = self._env.state()
@@ -513,6 +591,7 @@ class RawActionController:
                 else self._env.status()
             )
             if not _is_empty_transition(state, status):
+                exhausted = False
                 break
             cur_frame = _extract_frame(state, status)
             if cur_frame is not None:
@@ -524,6 +603,14 @@ class RawActionController:
                 no_frame_polls += 1
                 if no_frame_polls >= 2:
                     break
+        return state, status, exhausted
+
+    def _drain_empty_transition(
+        self,
+        state: dict[str, Any],
+        status: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        state, status, _exhausted = self._drain_empty_transition_tracked(state, status)
         return state, status
 
     def _settle_interact_dialogue(
@@ -585,12 +672,10 @@ class RawActionController:
         state: dict[str, Any],
         status: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        state, status = self._drain_empty_transition(state, status)
-        raw_text = status.get("screen_text")
-        had_text = isinstance(raw_text, str) and bool(raw_text.strip())
+        state, status, exhausted = self._drain_empty_transition_tracked(state, status)
         state, status = self._settle_interact_dialogue(state, status)
-        if had_text and _is_empty_transition(state, status):
-            state, status = self._drain_empty_transition(state, status)
+        if not exhausted and _is_empty_transition(state, status):
+            state, status, _exhausted2 = self._drain_empty_transition_tracked(state, status)
             state, status = self._settle_interact_dialogue(state, status)
         return state, status
 

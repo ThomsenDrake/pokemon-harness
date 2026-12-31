@@ -113,6 +113,26 @@ def story_progress_line(status: Mapping[str, Any]) -> str | None:
     )
 
 
+def _is_ghost_party_entry(mon: Any) -> bool:
+    if not isinstance(mon, Mapping):
+        return True
+    level = mon.get("level")
+    max_hp = mon.get("max_hp")
+    if (level or 0) != 0 or (max_hp or 0) != 0:
+        return False
+    species = mon.get("species")
+    if species is None:
+        nick = mon.get("nickname")
+        return (
+            nick is None
+            or nick == 0
+            or (isinstance(nick, str) and nick.strip() in {"", "#0", "0"})
+        )
+    return species == 0 or (
+        isinstance(species, str) and species.strip() in {"", "#0", "0"}
+    )
+
+
 def format_moves(moves: list[Any]) -> str:
     parts: list[str] = []
     for move in moves:
@@ -782,8 +802,9 @@ class ObservationBuilder:
         if steer_line:
             lines.append(steer_line)
         party = status.get("party") or []
-        if party:
-            for mon in party:
+        visible_party = [mon for mon in party if not _is_ghost_party_entry(mon)]
+        if visible_party:
+            for mon in visible_party:
                 moves = format_moves(mon.get("moves") or [])
                 flag = f" [{mon['status']}]" if mon.get("status") else ""
                 lines.append(

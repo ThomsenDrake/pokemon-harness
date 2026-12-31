@@ -27,6 +27,8 @@ MAX_FLY_STEPS = 24
 MAX_CLERK_GREETING_POLLS = 12
 MAX_PC_OPEN_POLLS = 16
 MAX_PC_BOX_NUM = 12
+SHOP_TEXT_SETTLE_STEP_FRAMES = 10
+SHOP_TEXT_SETTLE_MAX_POLLS = 20
 
 GEN1_FIELD_MOVES: dict[str, str] = {
     "cut": "CUT",
@@ -1592,6 +1594,76 @@ class MenuActionController:
             state=state,
         )
 
+    def _settle_shop_text(self, state: dict[str, Any]) -> dict[str, Any]:
+        def _is_settled(cur_state: Mapping[str, Any]) -> bool:
+            status = cur_state.get("status") or {}
+            pokemon = cur_state.get("pokemon") or {}
+            if _is_in_battle(status, pokemon):
+                return True
+            raw_text = status.get("screen_text")
+            text = raw_text if isinstance(raw_text, str) else ""
+            menu = _menu_dict(status)
+            ctrl = _control_mode(status, pokemon)
+            if ctrl == "OVERWORLD" and menu is None and not text.strip():
+                return True
+            if "▼" in text:
+                return True
+            if self._is_yes_no(status, pokemon):
+                return True
+            if not text.strip() and (
+                _is_mart_buy_list(menu)
+                or _is_bag_scroll_list(menu)
+                or _is_mart_top_menu(menu)
+            ):
+                return True
+            return False
+
+        if self._env.should_stop() or _is_settled(state):
+            return state
+
+        status = state.get("status") or {}
+        last_text = str(status.get("screen_text") or "")
+        raw_frame = state.get("frame")
+        prev_frame = (
+            raw_frame
+            if isinstance(raw_frame, int) and not isinstance(raw_frame, bool)
+            else None
+        )
+        stable = 0
+        no_frame_polls = 0
+        for _ in range(SHOP_TEXT_SETTLE_MAX_POLLS):
+            if self._env.should_stop():
+                break
+            self._env.sequence([{"type": "wait", "frames": SHOP_TEXT_SETTLE_STEP_FRAMES}])
+            state = self._poll_state()
+            if _is_settled(state):
+                break
+            cur_frame_raw = state.get("frame")
+            cur_frame = (
+                cur_frame_raw
+                if isinstance(cur_frame_raw, int) and not isinstance(cur_frame_raw, bool)
+                else None
+            )
+            if cur_frame is not None:
+                if prev_frame is not None and cur_frame == prev_frame:
+                    break
+                prev_frame = cur_frame
+                no_frame_polls = 0
+            else:
+                no_frame_polls += 1
+            cur_status = state.get("status") or {}
+            cur_text = str(cur_status.get("screen_text") or "")
+            if cur_text == last_text:
+                stable += 1
+                if cur_text.strip() and stable >= 2:
+                    break
+                if cur_frame is None and no_frame_polls >= 2:
+                    break
+            else:
+                stable = 0
+                last_text = cur_text
+        return state
+
     def _finish_shop_transaction(
         self,
         *,
@@ -1640,14 +1712,22 @@ class MenuActionController:
             if self._is_yes_no(status, pokemon) and not confirmed:
                 confirmed = True
                 state = self._select_yes_no(yes=True)
+                state = self._settle_shop_text(state)
                 continue
             menu = _menu_dict(status)
+            in_overworld = _control_mode(status, pokemon) == "OVERWORLD" and menu is None
             if confirmed and (
                 _is_mart_buy_list(menu)
                 or _is_bag_scroll_list(menu)
                 or _is_mart_top_menu(menu)
-                or (_control_mode(status, pokemon) == "OVERWORLD" and menu is None)
+                or self._is_yes_no(status, pokemon)
+                or in_overworld
             ):
+                state = self._settle_shop_text(state)
+                status = state.get("status") or {}
+                settled_text = status.get("screen_text")
+                if isinstance(settled_text, str) and settled_text.strip():
+                    last_text = settled_text
                 return self._shop_result(
                     ok=True, action=act, state=state, item=item_name, quantity=quantity,
                     money_before=money_before, money_after=status.get("money"),
@@ -1655,7 +1735,11 @@ class MenuActionController:
                     bag_qty_after=bag_item_quantity(status, item_name, item_id),
                     screen_text_override=last_text,
                 )
+            if in_overworld:
+                break
             state = self._press_menu("A")
+            if confirmed:
+                state = self._settle_shop_text(state)
 
         status = state.get("status") or {}
         return self._shop_result(
