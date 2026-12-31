@@ -40,6 +40,7 @@ TWO_OPTION_CHOSE_SECOND = 2
 
 BATTLE_MENU_SETTLE_FRAMES = 20
 MAX_BATTLE_MENU_POLLS = 48
+MAX_FIGHT_OPEN_STATIC_POLLS = 8
 MAX_BATTLE_MOVE_CURSOR_STEPS = 8
 MAX_BATTLE_MOVE_ATTEMPTS = 2
 MAX_BATTLE_RESOLVE_POLLS = 32
@@ -385,8 +386,13 @@ def battle_phase(
         if label_int(pokemon, "move_menu_type") == 2:
             return "learn_move"
         return "move_select"
-    if battle_action_menu_open(pokemon) and not battle_message_box_up(
-        pokemon, two_option_ready=two_option_ready
+    menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
+    action_menu_corroborated = (
+        isinstance(menu, Mapping) and menu.get("kind") == "battle_action"
+    )
+    if battle_action_menu_open(pokemon) and (
+        action_menu_corroborated
+        or not battle_message_box_up(pokemon, two_option_ready=two_option_ready)
     ):
         return "action_menu"
     if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
@@ -779,6 +785,14 @@ class BattleController:
     def _open_gen1_fight_menu(self) -> str:
         """Drive the battle to the FIGHT list from the live phase."""
         fight_opened = False
+        fight_before_text = ""
+        fight_before_my_hp: Any = None
+        fight_before_enemy_hp: Any = None
+        fight_before_status: Any = None
+        fight_before_enemy_status: Any = None
+        fight_before_pp: tuple[tuple[Any, Any], ...] = ()
+        fight_left_action_menu = False
+        fight_wait_polls = 0
         for _ in range(MAX_BATTLE_MENU_POLLS):
             if self._env.should_stop():
                 return "failed"
@@ -794,20 +808,83 @@ class BattleController:
                 not dialogue
                 or (isinstance(menu, Mapping) and menu.get("kind") == "battle_move")
             )
+            action_menu_live = (
+                not dialogue
+                or (isinstance(menu, Mapping) and menu.get("kind") == "battle_action")
+            )
             if phase in {"ended", "blackout"}:
+                if fight_opened:
+                    self.note_battle_wipe(status)
+                    self._note_live_enemy_hp(status)
+                    if fight_committed_struggle(pokemon, battle):
+                        return "struggle"
+                    return "locked_move"
                 return "ended"
             if loaded and move_menu_live and (
                 phase == "move_select" or battle_move_menu_open(pokemon)
             ):
                 return "moves"
             if fight_opened:
+                self.note_battle_wipe(status)
+                self._note_live_enemy_hp(status)
                 if fight_committed_struggle(pokemon, battle):
                     return "struggle"
+                fight_wait_polls += 1
+                cur_text = _normalize_screen_text(status.get("screen_text"))
+                cur_my_hp = (battle.get("my") or {}).get("hp")
+                cur_enemy_hp = battle.get("enemy_hp")
+                cur_status = (battle.get("my") or {}).get("status")
+                cur_enemy_status = battle.get("enemy_status")
+                cur_pp = tuple(
+                    (m.get("slot"), m.get("pp"))
+                    for m in ((battle.get("my") or {}).get("moves") or [])
+                    if isinstance(m, Mapping)
+                )
+                hp_changed = (
+                    isinstance(fight_before_my_hp, int)
+                    and isinstance(cur_my_hp, int)
+                    and cur_my_hp != fight_before_my_hp
+                ) or (
+                    isinstance(fight_before_enemy_hp, int)
+                    and isinstance(cur_enemy_hp, int)
+                    and cur_enemy_hp != fight_before_enemy_hp
+                )
+                status_changed = (
+                    cur_status != fight_before_status
+                    or cur_enemy_status != fight_before_enemy_status
+                )
+                pp_changed = bool(fight_before_pp) and cur_pp != fight_before_pp
+                action_menu_now = (
+                    loaded
+                    and action_menu_live
+                    and (phase == "action_menu" or battle_action_menu_open(pokemon))
+                )
+                text_changed = bool(fight_before_text) and cur_text != fight_before_text
+                if not action_menu_now or text_changed:
+                    fight_left_action_menu = True
+                if hp_changed or status_changed or pp_changed:
+                    return "locked_move_resolved" if action_menu_now else "locked_move"
+                if phase in BATTLE_CHOICE_PHASES:
+                    return "locked_move"
+                if (dialogue and not action_menu_now) or (
+                    text_changed and bool(cur_text)
+                ):
+                    return "locked_move"
+                if fight_left_action_menu and action_menu_now:
+                    return "locked_move_resolved"
+                if fight_left_action_menu and fight_wait_polls >= 2:
+                    return "locked_move"
+                if (
+                    action_menu_now
+                    and not fight_left_action_menu
+                    and fight_wait_polls >= MAX_FIGHT_OPEN_STATIC_POLLS
+                ):
+                    return "failed"
                 self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
                 continue
             if (
                 loaded
-                and not dialogue
+                and action_menu_live
                 and (phase == "action_menu" or battle_action_menu_open(pokemon))
             ):
                 if label_int(pokemon, "top_menu_x") == BATTLE_ACTION_MENU_RIGHT_X:
@@ -818,6 +895,18 @@ class BattleController:
                     self._press_battle("UP")
                     continue
                 if cursor == 0:
+                    fight_before_text = _normalize_screen_text(status.get("screen_text"))
+                    fight_before_my_hp = (battle.get("my") or {}).get("hp")
+                    fight_before_enemy_hp = battle.get("enemy_hp")
+                    fight_before_status = (battle.get("my") or {}).get("status")
+                    fight_before_enemy_status = battle.get("enemy_status")
+                    fight_before_pp = tuple(
+                        (m.get("slot"), m.get("pp"))
+                        for m in ((battle.get("my") or {}).get("moves") or [])
+                        if isinstance(m, Mapping)
+                    )
+                    fight_left_action_menu = False
+                    fight_wait_polls = 0
                     self._press_battle("A")
                     fight_opened = True
                     continue
@@ -853,6 +942,10 @@ class BattleController:
             not dialogue
             or (isinstance(menu, Mapping) and menu.get("kind") == "battle_move")
         )
+        action_menu_live = (
+            not dialogue
+            or (isinstance(menu, Mapping) and menu.get("kind") == "battle_action")
+        )
         if (
             self.active_battle_mon_loaded(state)
             and move_menu_live
@@ -862,7 +955,14 @@ class BattleController:
         if fight_opened and fight_committed_struggle(pokemon, battle):
             return "struggle"
         if phase in {"ended", "blackout"}:
-            return "ended"
+            return "locked_move" if fight_opened else "ended"
+        if fight_opened and fight_left_action_menu:
+            action_menu_now = (
+                self.active_battle_mon_loaded(state)
+                and action_menu_live
+                and (phase == "action_menu" or battle_action_menu_open(pokemon))
+            )
+            return "locked_move_resolved" if action_menu_now else "locked_move"
         if phase in BATTLE_TRANSITIONAL_PHASES or not self.active_battle_mon_loaded(state):
             return "transition"
         return "failed"
@@ -963,10 +1063,11 @@ class BattleController:
         if isinstance(enemy_hp, int):
             self.last_enemy_hp = enemy_hp
 
-    def _flush_battle_turn(self) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _flush_battle_turn(
+        self, *, left_stale_menu: bool = False
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Wait out the committed turn from live phase without re-selecting FIGHT."""
         after_state = self._env.state()
-        left_stale_menu = False
         for _ in range(MAX_BATTLE_RESOLVE_POLLS):
             if self._env.should_stop():
                 break
@@ -1325,6 +1426,7 @@ class BattleController:
         after_state: dict[str, Any],
         after: dict[str, Any],
         struggle: bool = False,
+        locked_move: bool = False,
         before_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         after_battle = after.get("battle") or {}
@@ -1348,6 +1450,9 @@ class BattleController:
         }
         if struggle:
             result["struggle"] = True
+        elif locked_move:
+            result["locked_move"] = True
+            result["via"] = "locked_move"
         elif selected_slot != slot or (
             wanted and wanted.get("name") and selected_name and selected_name != wanted.get("name")
         ):
@@ -1390,6 +1495,8 @@ class BattleController:
         last_error = "fight menu did not open"
         wanted: dict[str, Any] | None = None
         committed_struggle = False
+        committed_locked_move = False
+        locked_move_resolved = False
         committed = False
 
         def _already_used() -> bool:
@@ -1408,6 +1515,11 @@ class BattleController:
             outcome = self._open_gen1_fight_menu()
             if outcome == "struggle":
                 committed_struggle = True
+                committed = True
+                break
+            if outcome in {"locked_move", "locked_move_resolved"}:
+                committed_locked_move = True
+                locked_move_resolved = outcome == "locked_move_resolved"
                 committed = True
                 break
             if outcome == "ended":
@@ -1507,9 +1619,16 @@ class BattleController:
                     "selected_move_id": move_id,
                 }
 
-        after_state, after = self._flush_battle_turn()
+        after_state, after = self._flush_battle_turn(
+            left_stale_menu=locked_move_resolved
+        )
         after_pokemon = after_state.get("pokemon") or {}
-        used = committed_struggle or _already_used() or self._battle_pp_dropped(slot, before_pp)
+        used = (
+            committed_struggle
+            or committed_locked_move
+            or _already_used()
+            or self._battle_pp_dropped(slot, before_pp)
+        )
         if (
             not used
             and after.get("battle")
@@ -1535,6 +1654,7 @@ class BattleController:
             after_state=after_state,
             after=after,
             struggle=committed_struggle,
+            locked_move=committed_locked_move,
             before_status=status,
         )
 

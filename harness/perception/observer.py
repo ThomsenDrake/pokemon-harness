@@ -907,7 +907,13 @@ class ObservationBuilder:
                 "CONNECTIONS: "
                 + ", ".join(self._env.format_connections(status, x, y, conns))
             )
-        if guidance_mode == "none" and not battle and not pokemon.get("in_battle"):
+        control = resolve_control(status, pokemon)
+        if (
+            guidance_mode == "none"
+            and control == "OVERWORLD"
+            and not battle
+            and not pokemon.get("in_battle")
+        ):
             tall_grass_line = self._env.format_tall_grass(status, x, y)
             if tall_grass_line:
                 lines.append(tall_grass_line)
