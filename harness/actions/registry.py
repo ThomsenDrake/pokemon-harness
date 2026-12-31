@@ -87,7 +87,7 @@ World and observation format:
 
 Tools and turn contract:
 - Call one game tool per turn; plain text alone takes no action. You may call update_memory in the same turn alongside one game tool without spending a turn.
-- move(direction, steps): walk 1-8 tiles in one direction.
+- move(direction, steps): walk 1-10 tiles in one direction; stops automatically on battle, warp, or collision (use multi-step sweeps instead of 1-step calls for open ground or wild encounters).
 - goto(x, y): pathfind to tile (x,y) on the current map (or adjacent facing it if solid).
 - press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
 - battle_move(slot): select move slot 1-4 during battle.
@@ -117,7 +117,7 @@ World and observation format:
 
 Tools and turn contract:
 - Call one game tool per turn; plain text alone takes no action. You may call update_memory in the same turn alongside one game tool without spending a turn.
-- move(direction, steps): walk 1-8 tiles in one direction.
+- move(direction, steps): walk 1-10 tiles in one direction; stops automatically on battle, warp, or collision (use multi-step sweeps instead of 1-step calls for open ground or wild encounters).
 - goto(x, y) / travel_to(destination): pathfind to tile (x,y) on the current map (or adjacent facing it if solid), or travel across previously traversed warps and connections to a discovered map.
 - interact(x?, y?): optionally walk adjacent and face (x,y), then press A once in overworld or dialogue.
 - press(buttons): send 1-6 Game Boy button presses (A, B, UP, DOWN, LEFT, RIGHT, START, SELECT).
@@ -378,12 +378,12 @@ EVAL_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "move",
-            "description": "Walk 1-8 tiles in one direction. Returns the new position and whether movement succeeded.",
+            "description": "Walk 1-10 tiles in one direction; stops automatically on battle, warp, or collision. Use multi-step sweeps instead of 1-step calls when crossing open ground or searching for wild encounters.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "direction": {"type": "string", "enum": ["UP", "DOWN", "LEFT", "RIGHT"]},
-                    "steps": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "steps": {"type": "integer", "minimum": 1, "maximum": 10},
                 },
                 "required": ["direction", "steps"],
             },

@@ -1283,6 +1283,135 @@ class WorldMemory:
         noun = "exit" if count == 1 else "exits"
         return f" [{count} untried {noun} in that branch]"
 
+    def _component_index_for_arrival(
+        self,
+        map_id: int,
+        arrival_token: ComponentToken | None,
+    ) -> int | None:
+        comps = self.map_components.get(map_id)
+        if not comps:
+            return None
+        if arrival_token is not None:
+            hit = self.component_index_for_token(map_id, arrival_token)
+            if hit is not None:
+                return hit[0]
+            if arrival_token[0] == "warp":
+                ax, ay = arrival_token[1], arrival_token[2]
+                adj_matches = [
+                    idx
+                    for idx, comp in enumerate(comps)
+                    if any(abs(wx - ax) + abs(wy - ay) == 1 for wx, wy in comp.warps)
+                ]
+                if len(adj_matches) == 1:
+                    return adj_matches[0]
+        if len(comps) == 1:
+            return 0
+        return None
+
+    def nearby_untried_discovered_exits(
+        self,
+        current_map_id: Any,
+        *,
+        reachable_warps: set[tuple[int, int]] | None = None,
+        reachable_connections: set[str] | None = None,
+        max_hops: int = 2,
+        limit: int = 3,
+    ) -> list[str]:
+        if not isinstance(current_map_id, int) or limit <= 0 or max_hops < 0:
+            return []
+        names = self.discovered_map_names()
+        adjacency = self._discovered_adjacency(include_inferred=True)
+
+        start_comp_idx: int | None = None
+        cur_comps = self.map_components.get(current_map_id)
+        if cur_comps:
+            if reachable_warps or reachable_connections:
+                rw = reachable_warps or set()
+                rc = reachable_connections or set()
+                for idx, comp in enumerate(cur_comps):
+                    if (comp.warps & rw) or (comp.connections & rc):
+                        start_comp_idx = idx
+                        break
+            if start_comp_idx is None and len(cur_comps) == 1:
+                start_comp_idx = 0
+
+        has_live_hop0 = reachable_warps is not None or reachable_connections is not None
+        start_node: tuple[int, int | None] = (current_map_id, start_comp_idx)
+        visited: set[tuple[int, int | None]] = {start_node}
+        queue: deque[tuple[int, int | None, int]] = deque(
+            [(current_map_id, start_comp_idx, 0)]
+        )
+        seen_tokens: set[tuple[int, ComponentToken]] = set()
+        found: list[tuple[int, int, str, str]] = []
+
+        while queue:
+            mid, cidx, hops = queue.popleft()
+            if hops == 0 and has_live_hop0:
+                warps_here = set(reachable_warps or ())
+                conns_here = set(reachable_connections or ())
+            elif cidx is not None and mid in self.map_components:
+                comp = self.map_components[mid][cidx]
+                warps_here = set(comp.warps) | {
+                    (tok[1], tok[2])
+                    for tok in comp.one_way_tokens
+                    if tok[0] == "warp"
+                }
+                conns_here = set(comp.connections) | {
+                    tok[1] for tok in comp.one_way_tokens if tok[0] == "conn"
+                }
+            else:
+                warps_here = set()
+                conns_here = set()
+
+            map_label = names.get(mid) or f"map {mid}"
+            for direction in sorted(conns_here):
+                if f"{mid},{direction}" in self.crossed_connections:
+                    continue
+                ctok: ComponentToken = ("conn", direction)
+                if (mid, ctok) in seen_tokens:
+                    continue
+                seen_tokens.add((mid, ctok))
+                label = f"{map_label} {direction} connection (not yet crossed)"
+                found.append((hops, 0, f"{map_label.lower()}:{direction}", label))
+
+            for wx, wy in sorted(warps_here, key=lambda tile: (tile[1], tile[0])):
+                if f"{mid},{wx},{wy}" in self.warps:
+                    continue
+                wtok: ComponentToken = ("warp", wx, wy)
+                if (mid, wtok) in seen_tokens:
+                    continue
+                seen_tokens.add((mid, wtok))
+                label = f"{map_label} exit ({wx},{wy}) (not yet taken)"
+                found.append((hops, 1, f"{map_label.lower()}:{wy:03d},{wx:03d}", label))
+
+            if hops >= max_hops:
+                continue
+
+            for edge in adjacency.get(mid, ()):
+                if hops == 0 and has_live_hop0:
+                    if edge.get("kind") == "warp":
+                        if (edge.get("x"), edge.get("y")) not in warps_here:
+                            continue
+                    elif edge.get("kind") == "connection":
+                        if edge.get("direction") not in conns_here:
+                            continue
+                elif cidx is not None and mid in self.map_components:
+                    comp = self.map_components[mid][cidx]
+                    src_tok = _edge_source_token(edge)
+                    if src_tok is not None and not comp.can_reach(src_tok):
+                        continue
+                nxt_map, _nxt_pos, arrival_tok = _step_discovered_edge(edge)
+                nxt_cidx = self._component_index_for_arrival(nxt_map, arrival_tok)
+                if nxt_cidx is None and self.map_components.get(nxt_map):
+                    continue
+                nxt_node = (nxt_map, nxt_cidx)
+                if nxt_node not in visited:
+                    visited.add(nxt_node)
+                    queue.append((nxt_map, nxt_cidx, hops + 1))
+
+        found.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in found[:limit]]
+
     def discovered_connection_name(self, map_id: Any, direction: str) -> str | None:
         if not isinstance(map_id, int) or not isinstance(direction, str):
             return None

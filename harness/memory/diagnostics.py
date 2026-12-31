@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 MAX_RECENT_ACTIONS = 20
+UNCHANGED_MAP_STALL_TURNS = 6
 CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
 CIRCUIT_BREAKER_NEIGHBORHOOD = 2
 CIRCUIT_BREAKER_IDLE_TURNS = 24
@@ -92,6 +93,76 @@ RouteProgressSignature = tuple[
     tuple[str, ...],
     tuple[str, ...],
 ]
+
+MapStallProgressSignature = tuple[
+    int,
+    RouteProgressSignature,
+    int | None,
+    tuple[tuple[Any, ...], ...],
+    str,
+    tuple[tuple[str, str], ...],
+    tuple[int, int, int],
+]
+
+
+def _map_stall_progress_signature(
+    map_id: int,
+    status: Mapping[str, Any],
+    world_counts: tuple[int, int, int],
+    prev: MapStallProgressSignature | None = None,
+) -> MapStallProgressSignature:
+    prev_route = prev[1] if prev is not None else None
+    route_sig = _route_progress_signature(status, prev=prev_route)
+    raw_money = status.get("money")
+    money = (
+        raw_money
+        if isinstance(raw_money, int) and not isinstance(raw_money, bool)
+        else None
+    )
+    party_rows: list[tuple[Any, ...]] = []
+    raw_party = status.get("party")
+    if isinstance(raw_party, list):
+        for mon in raw_party:
+            if not isinstance(mon, Mapping):
+                continue
+            moves_raw = mon.get("moves")
+            moves_sig = (
+                tuple(
+                    (m.get("slot"), m.get("name"), m.get("pp"))
+                    for m in moves_raw
+                    if isinstance(m, Mapping)
+                )
+                if isinstance(moves_raw, list)
+                else ()
+            )
+            party_rows.append(
+                (
+                    mon.get("slot"),
+                    mon.get("species") or mon.get("nickname"),
+                    mon.get("level"),
+                    mon.get("hp"),
+                    mon.get("max_hp"),
+                    mon.get("status"),
+                    moves_sig,
+                )
+            )
+    raw_bits = status.get("event_bits")
+    event_bits = raw_bits if isinstance(raw_bits, str) else ""
+    raw_story = status.get("story")
+    story_sig = (
+        tuple(sorted((str(k), str(v)) for k, v in raw_story.items()))
+        if isinstance(raw_story, Mapping)
+        else ()
+    )
+    return (
+        map_id,
+        route_sig,
+        money,
+        tuple(party_rows),
+        event_bits,
+        story_sig,
+        world_counts,
+    )
 
 
 def _route_progress_signature(
@@ -379,6 +450,12 @@ class DiagnosticsEnv:
     on_breaker_commit: Callable[[dict[str, Any] | None, str], None] | None = None
     emit: Callable[[str, dict[str, Any]], None] = lambda _kind, _payload: None
     on_dirty: Callable[[], None] = lambda: None
+    world_state_counts: Callable[[Any], tuple[int, int, int]] = (
+        lambda _map_id: (0, 0, 0)
+    )
+    nearby_untried_exits: Callable[[Mapping[str, Any], Any, Any], list[str]] = (
+        lambda _status, _x, _y: []
+    )
 
 
 class LoopDiagnostics:
@@ -398,6 +475,9 @@ class LoopDiagnostics:
         self.pending_warp_transition: dict[str, int] | None = None
         self.route_crossed: bool = False
         self._last_route_progress: RouteProgressSignature | None = None
+        self.unchanged_map_id: int | None = None
+        self.unchanged_map_turns: int = 0
+        self._last_map_progress: MapStallProgressSignature | None = None
 
     def clear(self) -> None:
         self.recent_actions = []
@@ -414,6 +494,9 @@ class LoopDiagnostics:
         self.pending_warp_transition = None
         self.route_crossed = False
         self._last_route_progress = None
+        self.unchanged_map_id = None
+        self.unchanged_map_turns = 0
+        self._last_map_progress = None
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -423,6 +506,8 @@ class LoopDiagnostics:
             ),
             "map_transitions": [dict(item) for item in self.map_transitions],
             "route_loop": self.encode_route_loop(),
+            "unchanged_map_id": self.unchanged_map_id,
+            "unchanged_map_turns": self.unchanged_map_turns,
         }
 
     def restore(self, data: Mapping[str, Any]) -> None:
@@ -439,6 +524,21 @@ class LoopDiagnostics:
         self.pending_warp_transition = None
         self.route_crossed = False
         self._last_route_progress = None
+        raw_map_id = data.get("unchanged_map_id")
+        self.unchanged_map_id = (
+            raw_map_id
+            if isinstance(raw_map_id, int) and not isinstance(raw_map_id, bool)
+            else None
+        )
+        raw_turns = data.get("unchanged_map_turns")
+        self.unchanged_map_turns = (
+            raw_turns
+            if isinstance(raw_turns, int)
+            and not isinstance(raw_turns, bool)
+            and raw_turns >= 0
+            else 0
+        )
+        self._last_map_progress = None
 
     def record_recent_action(self, summary: str) -> None:
         if summary:
@@ -472,6 +572,55 @@ class LoopDiagnostics:
             for m, px, py in recent
         )
 
+    def update_unchanged_map_stall(self, status: Mapping[str, Any]) -> int:
+        if status.get("game_started") is False or status.get("battle"):
+            return self.unchanged_map_turns
+        map_id = status.get("map_id")
+        if not isinstance(map_id, int) or isinstance(map_id, bool):
+            return self.unchanged_map_turns
+        counts = self._env.world_state_counts(map_id)
+        sig = _map_stall_progress_signature(
+            map_id, status, counts, prev=self._last_map_progress
+        )
+        if self._last_map_progress is None:
+            self._last_map_progress = sig
+            if self.unchanged_map_id != map_id:
+                self.unchanged_map_id = map_id
+                self.unchanged_map_turns = 0
+            return self.unchanged_map_turns
+        if sig == self._last_map_progress:
+            self.unchanged_map_turns += 1
+        else:
+            self._last_map_progress = sig
+            self.unchanged_map_id = map_id
+            self.unchanged_map_turns = 0
+        return self.unchanged_map_turns
+
+    def is_unchanged_map_stalled(self) -> bool:
+        return self.unchanged_map_turns >= UNCHANGED_MAP_STALL_TURNS
+
+    def _nearby_untried_exits_line(
+        self, status: Mapping[str, Any], x: Any, y: Any
+    ) -> str:
+        if self.unchanged_map_turns < UNCHANGED_MAP_STALL_TURNS:
+            return ""
+        exits = self._env.nearby_untried_exits(status, x, y)
+        if not exits:
+            return ""
+        return "Nearby untried discovered exits: " + "; ".join(exits[:3])
+
+    def _repeated_actions_summary(self) -> str:
+        counts: dict[str, int] = {}
+        for action in self.recent_actions[-8:]:
+            counts[action] = counts.get(action, 0) + 1
+        repeated = sorted(
+            ((name, cnt) for name, cnt in counts.items() if cnt >= 2),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if not repeated:
+            return ""
+        return "; ".join(f"{name} x{cnt}" for name, cnt in repeated[:2])
+
     def format_stall_telemetry(
         self, status: Mapping[str, Any], x: Any, y: Any
     ) -> str:
@@ -488,21 +637,44 @@ class LoopDiagnostics:
             }
         )
         turns = max(len(recent), int(self.loop_streak or 0), 1)
-        counts: dict[str, int] = {}
-        for action in self.recent_actions[-8:]:
-            counts[action] = counts.get(action, 0) + 1
-        repeated = sorted(
-            ((name, cnt) for name, cnt in counts.items() if cnt >= 2),
-            key=lambda item: (-item[1], item[0]),
-        )
         parts = [
             f"{map_name} (map {map_id}) at ({x},{y})",
             f"{unique_tiles} unique tiles over last {turns} turns",
         ]
-        if repeated:
-            top = "; ".join(f"{name} x{cnt}" for name, cnt in repeated[:2])
+        if self.unchanged_map_turns >= UNCHANGED_MAP_STALL_TURNS:
+            parts.append(
+                f"{self.unchanged_map_turns} consecutive turns with no game-state change"
+            )
+        top = self._repeated_actions_summary()
+        if top:
             parts.append(f"repeated actions: {top}")
-        return "STALL TELEMETRY: " + " | ".join(parts)
+        line = "STALL TELEMETRY: " + " | ".join(parts)
+        nearby_line = self._nearby_untried_exits_line(status, x, y)
+        if nearby_line:
+            return f"{line}\n{nearby_line}"
+        return line
+
+    def format_unchanged_map_stall_telemetry(
+        self, status: Mapping[str, Any], x: Any, y: Any
+    ) -> str:
+        if self.unchanged_map_turns < UNCHANGED_MAP_STALL_TURNS:
+            return ""
+        map_id = status.get("map_id")
+        map_name = status.get("map_name") or (
+            f"map {map_id}" if isinstance(map_id, int) else "unknown map"
+        )
+        parts = [
+            f"{map_name} (map {map_id}) at ({x},{y})",
+            f"{self.unchanged_map_turns} consecutive turns on this map with no game-state change",
+        ]
+        top = self._repeated_actions_summary()
+        if top:
+            parts.append(f"repeated actions: {top}")
+        line = "STALL TELEMETRY: " + " | ".join(parts)
+        nearby_line = self._nearby_untried_exits_line(status, x, y)
+        if nearby_line:
+            return f"{line}\n{nearby_line}"
+        return line
 
     def mark_route_discovery(self) -> None:
         self.route_epoch += 1
