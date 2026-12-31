@@ -16,6 +16,7 @@ from harness.actions.battle import (
 
 MAX_RECENT_EVENTS = 8
 MAX_RECENT_EVENT_CHARS = 160
+MAX_LAST_INPUT_DIALOGUE_CHARS = 600
 RECENT_EVENT_RECENT_COUNT = 3
 MAX_RECENT_INTERACTIONS = 8
 MAX_SHOWN_INTERACTIONS = 4
@@ -547,6 +548,38 @@ def goto_history_outcome(result: dict[str, Any]) -> str:
     return ""
 
 
+def _format_dialogue_seen_bit(
+    raw: Any, *, max_chars: int = MAX_LAST_INPUT_DIALOGUE_CHARS
+) -> str:
+    if not isinstance(raw, list):
+        return ""
+    boxes = [
+        " ".join(item.split()).replace('"', "'")
+        for item in raw
+        if isinstance(item, str) and item.strip()
+    ]
+    if not boxes:
+        return ""
+    prefix = "saw dialogue: "
+    sep = " -> "
+    parts: list[str] = []
+    used = len(prefix)
+    for idx, box in enumerate(boxes):
+        quoted = f'"{box}"'
+        addition = (len(sep) if idx > 0 else 0) + len(quoted)
+        if used + addition <= max_chars:
+            parts.append(quoted)
+            used += addition
+        else:
+            remaining = max_chars - used - (len(sep) if idx > 0 else 0) - 2
+            if remaining >= 16:
+                parts.append(f'"{box[: remaining - 3].rstrip()}..."')
+            break
+    if not parts:
+        return ""
+    return prefix + sep.join(parts)
+
+
 def last_input_result_bits(
     name: str,
     result: dict[str, Any] | None,
@@ -572,6 +605,10 @@ def last_input_result_bits(
             bits.append(f"blocked by object {blocked}")
     elif name == "move" and result.get("moved") is False:
         bits.append("blocked")
+    elif name == "press":
+        dialogue_bit = _format_dialogue_seen_bit(result.get("dialogue_seen"))
+        if dialogue_bit:
+            bits.append(dialogue_bit)
     interrupted = result.get("interrupted")
     if (
         isinstance(interrupted, str)

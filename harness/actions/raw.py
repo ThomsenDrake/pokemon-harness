@@ -27,6 +27,8 @@ VALID_BUTTONS: frozenset[str] = frozenset(
     {"A", "B", "UP", "DOWN", "LEFT", "RIGHT", "START", "SELECT"}
 )
 MAX_PRESS_BUTTONS = 6
+MAX_DIALOGUE_SEEN_BOXES = 8
+MAX_DIALOGUE_SEEN_CHARS = 1000
 PRESS_SETTLE_FRAMES = 30
 INTERACT_SETTLE_STEP_FRAMES = 10
 INTERACT_SETTLE_MAX_POLLS = 15
@@ -103,6 +105,92 @@ def _extract_control_and_text(
     raw_text = st_dict.get("screen_text")
     text = raw_text if isinstance(raw_text, str) else ""
     return ctrl, text
+
+
+def _normalize_dialogue_box(text: Any) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    parts = [
+        " ".join(line.split())
+        for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    ]
+    joined = " / ".join(part for part in parts if part)
+    while joined.endswith("▼"):
+        joined = joined[:-1].rstrip()
+        if joined.endswith("/"):
+            joined = joined[:-1].rstrip()
+    return joined
+
+
+def _dialogue_cmp_key(normalized: str) -> str:
+    if not normalized:
+        return ""
+    return " ".join(normalized.replace("/", " ").split())
+
+
+def _record_dialogue_box(
+    recorded: list[str],
+    state: Mapping[str, Any],
+    st_dict: Mapping[str, Any],
+    pk_dict: Mapping[str, Any],
+    pre_call_cmp: str,
+) -> None:
+    ctrl, raw_text = _extract_control_and_text(st_dict, pk_dict)
+    if not raw_text.strip():
+        return
+    if ctrl == "MENU" or st_dict.get("menu") is not None:
+        return
+    if _has_active_menu_cursor(state, st_dict, pk_dict, raw_text):
+        return
+    cand = _normalize_dialogue_box(raw_text)
+    if not cand:
+        return
+    cand_cmp = _dialogue_cmp_key(cand)
+    if not cand_cmp:
+        return
+    if not recorded and pre_call_cmp and cand_cmp == pre_call_cmp:
+        return
+    if recorded:
+        prev_cmp = _dialogue_cmp_key(recorded[-1])
+        if cand_cmp == prev_cmp or prev_cmp.startswith(cand_cmp):
+            return
+        if cand_cmp.startswith(prev_cmp):
+            recorded[-1] = cand
+            return
+    recorded.append(cand)
+
+
+def _finalize_dialogue_seen(
+    recorded: list[str],
+    final_text: Any,
+    *,
+    max_boxes: int = MAX_DIALOGUE_SEEN_BOXES,
+    max_chars: int = MAX_DIALOGUE_SEEN_CHARS,
+) -> list[str]:
+    if not recorded:
+        return []
+    items = list(recorded)
+    final_cmp = _dialogue_cmp_key(_normalize_dialogue_box(final_text))
+    while items and final_cmp:
+        last_cmp = _dialogue_cmp_key(items[-1])
+        if last_cmp == final_cmp or final_cmp.startswith(last_cmp):
+            items.pop()
+        else:
+            break
+    if not items:
+        return []
+    bounded: list[str] = []
+    total = 0
+    for box in items[:max_boxes]:
+        if total + len(box) <= max_chars:
+            bounded.append(box)
+            total += len(box)
+        else:
+            remaining = max_chars - total
+            if remaining >= 20:
+                bounded.append(box[: remaining - 3].rstrip() + "...")
+            break
+    return bounded
 
 
 def _extract_frame(
@@ -408,10 +496,18 @@ class RawActionController:
             started_in_dialogue = _is_plain_dialogue(start_status, start_pk)
             started_in_overworld = _is_free_overworld(start_status, start_pk)
         else:
-            start_map = self._env.status().get("map_id")
+            start_status = self._env.status()
+            start_map = start_status.get("map_id")
             started_in_dialogue = False
             started_in_overworld = False
         capped = buttons[:MAX_PRESS_BUTTONS]
+        capture_dialogue = eval_mode and settle and len(capped) > 1
+        pre_call_cmp = (
+            _dialogue_cmp_key(_normalize_dialogue_box(start_status.get("screen_text")))
+            if capture_dialogue
+            else ""
+        )
+        dialogue_recorded: list[str] = []
         pressed: list[str] = []
         stopped_reason: str | None = None
         dialogue_closed_in_batch = False
@@ -432,6 +528,10 @@ class RawActionController:
                 )
                 cur_pk_raw = cur_state.get("pokemon")
                 cur_pk = dict(cur_pk_raw) if isinstance(cur_pk_raw, Mapping) else {}
+                if capture_dialogue and idx > 0:
+                    _record_dialogue_box(
+                        dialogue_recorded, cur_state, cur_st, cur_pk, pre_call_cmp
+                    )
                 if dialogue_closed_in_batch:
                     if _is_free_overworld(cur_st, cur_pk):
                         if button == "A":
@@ -543,6 +643,14 @@ class RawActionController:
                             else {}
                         )
                     last_settled = True
+                    if capture_dialogue:
+                        _record_dialogue_box(
+                            dialogue_recorded,
+                            check_state,
+                            check_st,
+                            check_pk,
+                            pre_call_cmp,
+                        )
                     _check_ctrl, check_text = _extract_control_and_text(
                         check_st, check_pk
                     )
@@ -639,6 +747,12 @@ class RawActionController:
         }
         if stopped_reason is not None:
             result["stopped_reason"] = stopped_reason
+        if capture_dialogue:
+            dialogue_seen = _finalize_dialogue_seen(
+                dialogue_recorded, after.get("screen_text")
+            )
+            if dialogue_seen:
+                result["dialogue_seen"] = dialogue_seen
         return result
 
     def tool_wait(self, frames: int = DEFAULT_WAIT_FRAMES) -> dict[str, Any]:
