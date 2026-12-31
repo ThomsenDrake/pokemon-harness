@@ -497,24 +497,40 @@ class NavigationController:
         *,
         approach_adjacent: bool = False,
     ) -> bool:
+        if not (isinstance(x, int) and isinstance(y, int)):
+            return False
         cleared_reachable = self._cut_tree_cleared_reachable(
             status, map_id, x, y, avoid=avoid_warps
         )
         if cleared_reachable is None:
             return False
+        normal_walls, normal_hops, normal_bounds = self.pathing_walls(status, map_id)
+        if normal_bounds is None:
+            return False
+        normal_reachable = reachable_tiles(
+            (x, y),
+            normal_walls,
+            avoid=avoid_warps,
+            hops=normal_hops,
+            bounds=normal_bounds,
+            max_nodes=self._reach_max_nodes,
+        )
         if not approach_adjacent and not solid_goto_tile(status, tx, ty):
-            return (tx, ty) in cleared_reachable
+            return (tx, ty) in cleared_reachable and (tx, ty) not in normal_reachable
         pc_target = bg_pc_tile(status, tx, ty)
+        valid_adjacent: list[tuple[int, int]] = []
         for dx, dy in DELTA.values():
             nx, ny = tx + dx, ty + dy
             if pc_target and (nx, ny) != (tx, ty + 1):
                 continue
-            if (nx, ny) not in cleared_reachable or solid_goto_tile(status, nx, ny):
+            if solid_goto_tile(status, nx, ny):
                 continue
             if (nx, ny) in avoid_warps and (nx, ny) != (x, y):
                 continue
-            return True
-        return False
+            valid_adjacent.append((nx, ny))
+        if any(tile in normal_reachable for tile in valid_adjacent):
+            return False
+        return any(tile in cleared_reachable for tile in valid_adjacent)
 
     def nearby_walls(
         self, status: dict[str, Any], map_id: Any, x: Any, y: Any

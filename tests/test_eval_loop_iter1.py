@@ -501,6 +501,50 @@ def test_eval_exits_and_goto_distinguish_cuttable_tree_from_rock_wall() -> None:
     assert "behind_cut_tree" not in stream_goto
 
 
+def test_eval_goto_wandering_npc_mid_walk_does_not_false_positive_behind_cut_tree() -> None:
+    agent = _make_agent(HarnessConfig.eval_preset())
+    pos = [1, 3]
+    npc_on_target = [False]
+
+    def _state() -> dict[str, Any]:
+        status = _cut_tree_town_status(tree_cut=False)
+        if npc_on_target[0]:
+            status["objects"] = [{"slot": 1, "x": 3, "y": 3, "stationary": False}]
+        return {
+            "rom": {"title": "POKEMON BLUE", "filename": "pokeblue.gb"},
+            "pokemon": {
+                "x": pos[0],
+                "y": pos[1],
+                "facing": 0x0C,
+                "font_loaded": 0,
+                "window_y": 0x90,
+                "joy_ignore": 0,
+            },
+            "status": status,
+        }
+
+    def _step(direction: str, _before_map: Any) -> bool:
+        if direction == "RIGHT" and pos == [1, 3]:
+            pos[0] = 2
+            npc_on_target[0] = True
+            return True
+        if direction == "RIGHT" and pos == [2, 3] and npc_on_target[0]:
+            agent._nav.record_wall(2, 2, 3, "RIGHT", _state()["status"])
+            return False
+        return False
+
+    with (
+        patch.object(agent, "state", side_effect=_state),
+        patch.object(agent, "_single_step", side_effect=_step),
+    ):
+        res = agent._tool_goto(3, 3)
+
+    assert res["no_path"] is True
+    assert "behind_cut_tree" not in res
+    assert "blocked by cuttable tree" not in str(res.get("message") or "")
+    assert res.get("blocked_by_object") == {"x": 3, "y": 3}
+
+
 def test_wild_battle_intro_omits_broken_your_none_and_uses_first_living_party_lead() -> None:
     status = {
         "map_id": 17,
