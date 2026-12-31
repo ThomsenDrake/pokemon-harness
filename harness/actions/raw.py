@@ -613,7 +613,12 @@ class RawActionController:
                         pass
             last_settled = False
             if idx + 1 < len(capped):
+                should_settle_step = False
+                check_state: dict[str, Any] | None = None
+                check_st: dict[str, Any] | None = None
                 if settle and button_is_text_advance:
+                    should_settle_step = True
+                elif settle and button in {"A", "B"}:
                     check_state = self._env.state()
                     check_st_raw = check_state.get("status")
                     check_st = (
@@ -621,6 +626,25 @@ class RawActionController:
                         if isinstance(check_st_raw, Mapping)
                         else self._env.status()
                     )
+                    check_pk_raw = check_state.get("pokemon")
+                    check_pk = (
+                        dict(check_pk_raw)
+                        if isinstance(check_pk_raw, Mapping)
+                        else {}
+                    )
+                    if _is_empty_transition(
+                        check_state, check_st
+                    ) or _is_text_advance_context(check_state, check_st, check_pk):
+                        should_settle_step = True
+                if should_settle_step:
+                    if check_state is None or check_st is None:
+                        check_state = self._env.state()
+                        check_st_raw = check_state.get("status")
+                        check_st = (
+                            dict(check_st_raw)
+                            if isinstance(check_st_raw, Mapping)
+                            else self._env.status()
+                        )
                     check_state, check_st = self._drain_and_settle_after_press(
                         check_state, check_st
                     )

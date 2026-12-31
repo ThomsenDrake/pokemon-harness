@@ -386,8 +386,13 @@ def battle_phase(
         if label_int(pokemon, "move_menu_type") == 2:
             return "learn_move"
         return "move_select"
-    if battle_action_menu_open(pokemon) and not battle_message_box_up(
-        pokemon, two_option_ready=two_option_ready
+    menu = status.get("menu") if isinstance(status.get("menu"), Mapping) else None
+    action_menu_corroborated = (
+        isinstance(menu, Mapping) and menu.get("kind") == "battle_action"
+    )
+    if battle_action_menu_open(pokemon) and (
+        action_menu_corroborated
+        or not battle_message_box_up(pokemon, two_option_ready=two_option_ready)
     ):
         return "action_menu"
     if top_y == BATTLE_PARTY_MENU_Y and top_x == BATTLE_PARTY_MENU_X:
@@ -861,7 +866,9 @@ class BattleController:
                     return "locked_move_resolved" if action_menu_now else "locked_move"
                 if phase in BATTLE_CHOICE_PHASES:
                     return "locked_move"
-                if dialogue or (text_changed and bool(cur_text)):
+                if (dialogue and not action_menu_now) or (
+                    text_changed and bool(cur_text)
+                ):
                     return "locked_move"
                 if fight_left_action_menu and action_menu_now:
                     return "locked_move_resolved"

@@ -27,6 +27,8 @@ from harness.actions.battle import (
     TEXT_BOX_MESSAGE,
 )
 from harness.actions.raw import (
+    EMPTY_TRANSITION_STEP_FRAMES,
+    INTERACT_SETTLE_STEP_FRAMES,
     MAX_DIALOGUE_SEEN_BOXES,
     MAX_DIALOGUE_SEEN_CHARS,
     _finalize_dialogue_seen,
@@ -53,13 +55,22 @@ def _make_agent(config: HarnessConfig) -> GymAgent:
 class _MultiBoxPressSim:
     """Simulates multi-button press() stepping through menu/dialogue/overworld stages."""
 
-    def __init__(self, stages: list[dict[str, Any]]) -> None:
-        self.stages = stages
+    def __init__(
+        self,
+        stages: list[dict[str, Any]],
+        *,
+        require_arrow_on_dialogue: bool = False,
+    ) -> None:
+        self.stages = [dict(stage) for stage in stages]
+        self.require_arrow_on_dialogue = require_arrow_on_dialogue
         self.idx = 0
         self.frame = 1000
         self.presses: list[str] = []
         self.waits: list[int] = []
-        self._scroll_queue: list[str] = list(stages[0].get("scroll") or [])
+        self._scroll_queue: list[str] = list(self.stages[0].get("scroll") or [])
+        self._transition_waits_remaining: int = int(
+            self.stages[0].get("empty_transition_waits") or 0
+        )
 
     def _cur(self) -> dict[str, Any]:
         return self.stages[self.idx]
@@ -109,13 +120,31 @@ class _MultiBoxPressSim:
     def press(self, button: str) -> None:
         self.presses.append(button)
         self.frame += 8
+        cur = self._cur()
+        if (
+            self.require_arrow_on_dialogue
+            and button == "A"
+            and cur.get("control") == "DIALOGUE"
+            and cur.get("menu") is None
+            and "▼" not in str(cur.get("screen_text") or "")
+        ):
+            return
         if self.idx + 1 < len(self.stages):
             self.idx += 1
             nxt = self.stages[self.idx]
             scroll = list(nxt.get("scroll") or [])
+            self._transition_waits_remaining = int(
+                nxt.get("empty_transition_waits") or 0
+            )
+            if self._transition_waits_remaining > 0:
+                nxt["control"] = "DIALOGUE"
+                nxt["screen_text"] = ""
             if scroll:
-                nxt["screen_text"] = scroll[0]
-                self._scroll_queue = scroll[1:]
+                if self._transition_waits_remaining == 0:
+                    nxt["screen_text"] = scroll[0]
+                    self._scroll_queue = scroll[1:]
+                else:
+                    self._scroll_queue = scroll
             else:
                 self._scroll_queue = []
 
@@ -125,7 +154,16 @@ class _MultiBoxPressSim:
                 frames = int(step["frames"])
                 self.waits.append(frames)
                 self.frame += frames
-                if self._scroll_queue:
+                if self._transition_waits_remaining > 0:
+                    self._transition_waits_remaining -= 1
+                    if self._transition_waits_remaining == 0:
+                        cur = self.stages[self.idx]
+                        if self._scroll_queue:
+                            cur["screen_text"] = self._scroll_queue.pop(0)
+                        elif cur.get("after_transition_control"):
+                            cur["control"] = cur["after_transition_control"]
+                            cur["screen_text"] = cur.get("after_transition_text", "")
+                elif self._scroll_queue:
                     self.stages[self.idx]["screen_text"] = self._scroll_queue.pop(0)
 
 
@@ -146,21 +184,44 @@ def test_fix1_press_captures_bill_multi_box_dialogue_and_surfaces_in_last_input(
             "menu": {"kind": "yes_no", "cursor": 0, "selected": "YES", "items": ["YES", "NO"]},
             "text_state": 0x14,
         },
-        {"control": "DIALOGUE", "screen_text": "Yeehah! Thanks, / bud! ▼"},
-        {"control": "DIALOGUE", "screen_text": "Wait till I get inside / the TELEPORTER! ▼"},
+        {
+            "control": "DIALOGUE",
+            "screen_text": "",
+            "empty_transition_waits": 2,
+            "scroll": [
+                "Yeehah!",
+                "Yeehah! Thanks,",
+                "Yeehah! Thanks, / bud! ▼",
+            ],
+        },
+        {
+            "control": "DIALOGUE",
+            "screen_text": "Wait till I get",
+            "scroll": [
+                "Wait till I get",
+                "Wait till I get inside / the TELEPORTER! ▼",
+            ],
+        },
         {
             "control": "DIALOGUE",
             "screen_text": "When I do, go to my PC / and run the Cell Separation System! ▼",
         },
         {"control": "DIALOGUE", "screen_text": "You got it? / Don't mess up! ▼"},
         {"control": "DIALOGUE", "screen_text": "Here I go! / ▼"},
-        {"control": "OVERWORLD", "screen_text": ""},
+        {
+            "control": "DIALOGUE",
+            "screen_text": "",
+            "empty_transition_waits": 3,
+            "after_transition_control": "OVERWORLD",
+            "after_transition_text": "",
+        },
     ]
-    eval_sim = _MultiBoxPressSim(bill_stages)
+    eval_sim = _MultiBoxPressSim(bill_stages, require_arrow_on_dialogue=True)
     eval_agent = _make_agent(HarnessConfig.eval_preset())
     res = _exec_press(eval_agent, eval_sim, ["A"] * 6)
 
     assert res["pressed"] == ["A"] * 6
+    assert eval_sim.state()["status"]["control"] == "OVERWORLD"
     assert res["dialogue_seen"] == [
         "Yeehah! Thanks, / bud!",
         "Wait till I get inside / the TELEPORTER!",
@@ -170,6 +231,7 @@ def test_fix1_press_captures_bill_multi_box_dialogue_and_surfaces_in_last_input(
     ]
     assert eval_agent._last_input_line is not None
     assert "saw dialogue:" in eval_agent._last_input_line
+    assert "Yeehah! Thanks, / bud!" in eval_agent._last_input_line
     assert "Wait till I get inside / the TELEPORTER!" in eval_agent._last_input_line
     assert "run the Cell Separation System!" in eval_agent._last_input_line
 
@@ -177,6 +239,25 @@ def test_fix1_press_captures_bill_multi_box_dialogue_and_surfaces_in_last_input(
         obs = eval_agent._observation_text(eval_sim.state()["status"])
     assert "LAST INPUT: press(" in obs
     assert "Cell Separation System!" in obs
+
+    npc_overworld_stages = [
+        {"control": "OVERWORLD", "screen_text": ""},
+        {
+            "control": "DIALOGUE",
+            "screen_text": "Welcome",
+            "scroll": ["Welcome", "Welcome to / Sea Cottage! ▼"],
+        },
+        {"control": "DIALOGUE", "screen_text": "Check the PC! ▼"},
+        {"control": "OVERWORLD", "screen_text": ""},
+    ]
+    npc_sim = _MultiBoxPressSim(npc_overworld_stages, require_arrow_on_dialogue=True)
+    npc_res = _exec_press(eval_agent, npc_sim, ["A", "A", "A"])
+    assert npc_res["pressed"] == ["A", "A", "A"]
+    assert npc_sim.state()["status"]["control"] == "OVERWORLD"
+    assert npc_res["dialogue_seen"] == [
+        "Welcome to / Sea Cottage!",
+        "Check the PC!",
+    ]
 
     stream_sim = _MultiBoxPressSim(bill_stages)
     stream_agent = _make_agent(HarnessConfig.stream_preset())
@@ -270,6 +351,32 @@ def test_fix1_press_omits_dialogue_seen_on_single_button_non_dialogue_and_menus(
     menu_res = _exec_press(agent, menu_sim, ["DOWN", "DOWN"])
     assert "dialogue_seen" not in menu_res
 
+    menu_to_menu_sim = _MultiBoxPressSim(
+        [
+            {
+                "control": "MENU",
+                "screen_text": "▶BUY / SELL / QUIT",
+                "menu": {"kind": "shop", "cursor": 0, "selected": "BUY", "items": ["BUY", "SELL", "QUIT"]},
+            },
+            {
+                "control": "MENU",
+                "screen_text": "▶POKé BALL ¥200 / POTION ¥300",
+                "menu": {"kind": "bag", "cursor": 0, "selected": "POKé BALL", "items": ["POKé BALL", "POTION"]},
+            },
+            {
+                "control": "MENU",
+                "screen_text": "×01 ¥200",
+                "menu": {"kind": "quantity", "cursor": 1, "selected": "1", "items": ["1"]},
+            },
+        ]
+    )
+    menu_to_menu_res = _exec_press(agent, menu_to_menu_sim, ["A", "A"])
+    assert menu_to_menu_res["pressed"] == ["A", "A"]
+    assert "stopped_reason" not in menu_to_menu_res
+    assert "dialogue_seen" not in menu_to_menu_res
+    assert INTERACT_SETTLE_STEP_FRAMES not in menu_to_menu_sim.waits
+    assert EMPTY_TRANSITION_STEP_FRAMES not in menu_to_menu_sim.waits
+
 
 def test_fix1_dialogue_seen_and_last_input_respect_caps() -> None:
     many = [f"Dialogue box number {i} with some extra text to test capping" for i in range(12)]
@@ -304,6 +411,7 @@ class _LockedMoveBattleSim:
         end_my_hp: int = 9,
         start_enemy_hp: int = 30,
         end_enemy_hp: int = 30,
+        initial_text_state: int = 0x0B,
     ) -> None:
         self.mode = mode
         self.frame = 2000
@@ -320,7 +428,7 @@ class _LockedMoveBattleSim:
             "selected": "FIGHT",
             "items": ["FIGHT", "PKMN", "ITEM", "RUN"],
         }
-        self.text_state = 0x0B
+        self.text_state = initial_text_state
         self.top_menu_x = BATTLE_ACTION_MENU_LEFT_X
         self.top_menu_y = BATTLE_ACTION_MENU_Y
         self.max_menu_item = 1
@@ -548,8 +656,18 @@ def test_fix2_battle_move_genuine_noop_still_returns_fight_menu_did_not_open() -
     res = _run_locked_move(agent, sim, slot=1)
 
     assert res.get("error") == "fight menu did not open"
+    assert "locked_move" not in res
     assert sim.fight_a_presses == 2
     assert len(sim.waits) <= 2 * (MAX_FIGHT_OPEN_STATIC_POLLS + 1)
+
+    stale_text_sim = _LockedMoveBattleSim(
+        mode="noop_fail", initial_text_state=TEXT_BOX_MESSAGE
+    )
+    stale_res = _run_locked_move(agent, stale_text_sim, slot=1)
+    assert stale_res.get("error") == "fight menu did not open"
+    assert "locked_move" not in stale_res
+    assert stale_text_sim.fight_a_presses == 2
+    assert len(stale_text_sim.waits) <= 2 * (MAX_FIGHT_OPEN_STATIC_POLLS + 1)
 
 
 def _outdoor_grass_state(control: str) -> dict[str, Any]:
