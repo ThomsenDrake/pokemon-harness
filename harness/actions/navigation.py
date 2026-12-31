@@ -16,14 +16,17 @@ from env.text_gen1 import classify_control
 from harness.actions.pathfinding import (
     CONNECTION_OUT,
     CollisionConstraints,
+    DELTA,
     OPPOSITE_DIRECTION,
     astar,
+    bg_pc_tile,
     blocked_by_object,
     choose_goto_approach_tile,
     collision_constraints,
     connection_edge_tiles,
     cut_tree_tile,
     cut_tree_tiles,
+    destination_from_hops,
     facing_direction_from_pokemon,
     is_exit_near,
     listed_exit_tiles,
@@ -420,6 +423,114 @@ class NavigationController:
         terrain_walls, hops, bounds = self._call_collision_constraints(status)
         object_walls = self.object_blocker_edges(status, map_id, hops)
         return set(learned) | terrain_walls | object_walls, hops, bounds
+
+    def _cut_tree_cleared_walls(
+        self, status: dict[str, Any], map_id: Any
+    ) -> CollisionConstraints | None:
+        trees = cut_tree_tiles(status)
+        if not trees:
+            return None
+        self.sync_object_blockers(status)
+        terrain_walls, hops, bounds = collision_constraints(
+            status, ignore_cut_trees=True
+        )
+        if bounds is None:
+            return None
+        object_walls = self.object_blocker_edges(status, map_id, hops)
+        learned = (
+            self._world.walls.get(map_id, set()) if isinstance(map_id, int) else set()
+        )
+        kept_learned: set[str] = set()
+        for entry in learned:
+            parts = entry.split(",")
+            if len(parts) != 3:
+                kept_learned.add(entry)
+                continue
+            try:
+                lx, ly = int(parts[0]), int(parts[1])
+            except ValueError:
+                kept_learned.add(entry)
+                continue
+            direction = parts[2]
+            if (lx, ly) in trees:
+                continue
+            dest = destination_from_hops(hops, lx, ly, direction)
+            if dest is not None and dest in trees:
+                continue
+            kept_learned.add(entry)
+        return kept_learned | terrain_walls | object_walls, hops, bounds
+
+    def _cut_tree_cleared_reachable(
+        self,
+        status: dict[str, Any],
+        map_id: Any,
+        x: Any,
+        y: Any,
+        *,
+        avoid: frozenset[tuple[int, int]] | None = None,
+    ) -> set[tuple[int, int]] | None:
+        if not (isinstance(x, int) and isinstance(y, int)):
+            return None
+        cleared = self._cut_tree_cleared_walls(status, map_id)
+        if cleared is None:
+            return None
+        walls, hops, bounds = cleared
+        warps = warp_tiles(status) if avoid is None else avoid
+        return reachable_tiles(
+            (x, y),
+            walls,
+            avoid=warps,
+            hops=hops,
+            bounds=bounds,
+            max_nodes=self._reach_max_nodes,
+        )
+
+    def _target_behind_cut_tree(
+        self,
+        status: dict[str, Any],
+        map_id: Any,
+        x: Any,
+        y: Any,
+        tx: int,
+        ty: int,
+        avoid_warps: frozenset[tuple[int, int]],
+        *,
+        approach_adjacent: bool = False,
+    ) -> bool:
+        if not (isinstance(x, int) and isinstance(y, int)):
+            return False
+        cleared_reachable = self._cut_tree_cleared_reachable(
+            status, map_id, x, y, avoid=avoid_warps
+        )
+        if cleared_reachable is None:
+            return False
+        normal_walls, normal_hops, normal_bounds = self.pathing_walls(status, map_id)
+        if normal_bounds is None:
+            return False
+        normal_reachable = reachable_tiles(
+            (x, y),
+            normal_walls,
+            avoid=avoid_warps,
+            hops=normal_hops,
+            bounds=normal_bounds,
+            max_nodes=self._reach_max_nodes,
+        )
+        if not approach_adjacent and not solid_goto_tile(status, tx, ty):
+            return (tx, ty) in cleared_reachable and (tx, ty) not in normal_reachable
+        pc_target = bg_pc_tile(status, tx, ty)
+        valid_adjacent: list[tuple[int, int]] = []
+        for dx, dy in DELTA.values():
+            nx, ny = tx + dx, ty + dy
+            if pc_target and (nx, ny) != (tx, ty + 1):
+                continue
+            if solid_goto_tile(status, nx, ny):
+                continue
+            if (nx, ny) in avoid_warps and (nx, ny) != (x, y):
+                continue
+            valid_adjacent.append((nx, ny))
+        if any(tile in normal_reachable for tile in valid_adjacent):
+            return False
+        return any(tile in cleared_reachable for tile in valid_adjacent)
 
     def nearby_walls(
         self, status: dict[str, Any], map_id: Any, x: Any, y: Any
@@ -902,7 +1013,8 @@ class NavigationController:
         *,
         interrupt_check: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
-        steps = max(1, min(8, int(steps)))
+        max_steps = 8 if self._env.rom_oracle_nav() else 10
+        steps = max(1, min(max_steps, int(steps)))
         status = self._env.status()
         before_map = status.get("map_id")
         bx, by = self._position(status)
@@ -1217,6 +1329,20 @@ class NavigationController:
                         },
                     )
                 else:
+                    if not self._env.rom_oracle_nav() and self._target_behind_cut_tree(
+                        after,
+                        before_map,
+                        ax,
+                        ay,
+                        tx,
+                        ty,
+                        avoid_warps,
+                        approach_adjacent=approach_adjacent,
+                    ):
+                        result["behind_cut_tree"] = True
+                        result["message"] = (
+                            f"no path to ({tx},{ty}): blocked by cuttable tree"
+                        )
                     self.record_failed_goto(before_map, ax, ay, tx, ty, after)
         if not arrived and not arrived_adjacent and not entered_new_map and not in_battle:
             blocked = blocked_by_object(after, ax, ay, tx, ty)
@@ -2096,6 +2222,21 @@ class NavigationController:
         parts: list[str] = []
         suppress_untaken = self._env.objective_targets_current_map(status)
         map_id = status.get("map_id")
+        cut_tree_reachable: set[tuple[int, int]] | None = None
+        if (
+            not oracle_nav
+            and nav is None
+            and reachable is not None
+            and any(
+                isinstance(exit_tile.get("x"), int)
+                and isinstance(exit_tile.get("y"), int)
+                and (exit_tile["x"], exit_tile["y"]) not in reachable
+                for exit_tile in selected_exits
+            )
+        ):
+            cut_tree_reachable = self._cut_tree_cleared_reachable(
+                status, map_id, x, y
+            )
         geography = status.get("geography") if oracle_nav else None
         entry = self.outside_entry(map_id) if oracle_nav else None
         for exit_tile in selected_exits:
@@ -2131,11 +2272,15 @@ class NavigationController:
                 if nav is not None and (ex, ey) in (nav.get("exits") or {}):
                     item += format_label(nav["exits"][(ex, ey)])
                 elif reachable is not None:
-                    item += (
-                        " reachable"
-                        if (ex, ey) in reachable
-                        else " not reachable from here"
-                    )
+                    if (ex, ey) in reachable:
+                        item += " reachable"
+                    elif (
+                        cut_tree_reachable is not None
+                        and (ex, ey) in cut_tree_reachable
+                    ):
+                        item += " not reachable from here (behind cuttable tree)"
+                    else:
+                        item += " not reachable from here"
                 elif unbounded_reach is not None:
                     item += (
                         " reachable"

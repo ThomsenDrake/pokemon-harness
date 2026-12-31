@@ -283,6 +283,8 @@ class PokemonRunner(PokemonAgent):
                 on_breaker_commit=self._commit_circuit_breaker,
                 emit=lambda event_type, payload: self.emit(event_type, payload),
                 on_dirty=self._mark_durable_dirty,
+                world_state_counts=self._world_state_counts,
+                nearby_untried_exits=self._nearby_untried_discovered_exits,
             )
         )
         self._events = EventTracker(
@@ -357,6 +359,13 @@ class PokemonRunner(PokemonAgent):
                 increment_loop_streak=self._increment_loop_streak,
                 reset_loop_streak=self._reset_loop_streak,
                 format_stall_telemetry=lambda st, x, y: self._diagnostics.format_stall_telemetry(
+                    st, x, y
+                ),
+                update_unchanged_map_stall=lambda st: self._diagnostics.update_unchanged_map_stall(
+                    st
+                ),
+                is_unchanged_map_stalled=lambda: self._diagnostics.is_unchanged_map_stalled(),
+                format_unchanged_map_stall_telemetry=lambda st, x, y: self._diagnostics.format_unchanged_map_stall_telemetry(
                     st, x, y
                 ),
                 format_circuit_breaker=lambda st, x, y: self._format_circuit_breaker(
@@ -437,6 +446,7 @@ class PokemonRunner(PokemonAgent):
                 sequence=lambda steps: self.sequence(steps),
                 should_stop=lambda: self.should_stop(),
                 two_option_menu_ready=lambda pokemon: self._two_option_menu_ready(pokemon),
+                eval_mode=self._eval_raw_mode,
             )
         )
         self._menus = MenuActionController(
@@ -1489,6 +1499,57 @@ class PokemonRunner(PokemonAgent):
 
     def _eval_raw_mode(self) -> bool:
         return bool(self._config.semantic_actions or not self._config.rom_oracle_nav)
+
+    def _world_state_counts(self, map_id: Any) -> tuple[int, int, int]:
+        visited_count = (
+            len(self._world_memory.tiles.get(map_id, ()))
+            if isinstance(map_id, int)
+            else 0
+        )
+        return (
+            visited_count,
+            len(self._world_memory.warps),
+            len(self._world_memory.crossed_connections),
+        )
+
+    def _nearby_untried_discovered_exits(
+        self, status: Mapping[str, Any], x: Any, y: Any
+    ) -> list[str]:
+        map_id = status.get("map_id")
+        if not isinstance(map_id, int):
+            return []
+        st_dict = dict(status)
+        reachable_warps: set[tuple[int, int]] | None = None
+        reachable_conns: set[str] | None = None
+        reachable = self._nav.current_reachable_tiles(st_dict, x, y)
+        if reachable is not None:
+            reachable_warps = set()
+            for exit_tile in st_dict.get("exits") or []:
+                if not isinstance(exit_tile, Mapping):
+                    continue
+                ex, ey = exit_tile.get("x"), exit_tile.get("y")
+                if isinstance(ex, int) and isinstance(ey, int) and (ex, ey) in reachable:
+                    reachable_warps.add((ex, ey))
+            reachable_conns = set()
+            conns = st_dict.get("connections") or {}
+            if isinstance(conns, Mapping) and conns:
+                _walls, _hops, bounds = self._nav.pathing_walls(st_dict, map_id)
+                if bounds is not None:
+                    learned = self._world_memory.walls.get(map_id, set())
+                    for direction in conns:
+                        if not isinstance(direction, str):
+                            continue
+                        cardinal = direction.strip().lower()
+                        edge_tiles = connection_edge_tiles(
+                            st_dict, cardinal, bounds, learned
+                        )
+                        if any(tile in reachable for tile in edge_tiles):
+                            reachable_conns.add(cardinal)
+        return self._world_memory.nearby_untried_discovered_exits(
+            map_id,
+            reachable_warps=reachable_warps,
+            reachable_connections=reachable_conns,
+        )
 
     def _format_visible_objects(
         self, status: dict[str, Any], x: Any, y: Any

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-31
+
+### Fixed
+- `harness/actions/raw.py`, `harness/actions/battle.py`, `harness/actions/navigation.py`, `harness/actions/registry.py`, `harness/perception/observer.py`, `harness/perception/events.py`, `harness/memory/world.py`, `harness/memory/diagnostics.py`, `harness/runtime/loop.py`, `tests/test_eval_loop_iter1.py` — shipped 4 fair, eval-gated Gen 1 mechanical fixes (keeping `stream_preset()` untouched): extended `RawActionController._is_empty_transition` / `_is_free_overworld` to treat script-locked/text-box transitions cleanly and raised `EMPTY_TRANSITION_MAX_POLLS` to 30 (600f wait-only cap) so post-dialogue trainer battle-start wipes drain in one `press()` turn, and added eval-only wait-only `_settle_eval_battle_text` at the end of `BattleController._flush_battle_turn` so `battle_move()` finishes mid-scroll level-up text without extra presses; tagged unreachable `EXITS:` behind `cut_tree_tiles` as `not reachable from here (behind cuttable tree)` and added `behind_cut_tree: True` / `blocked by cuttable tree` to failed eval `goto()` results and history summaries; fixed turn-1 wild battle intro formatting in `ObservationBuilder.observation_text` so missing `battle.my` fields never print `your None None/NoneHP`, surfaced the loaded ROM header/filename game title as `GAME:` in eval observations (`format_rom_game_title`), and updated eval `move` schema/prompt/cap to 1–10 steps noting automatic stops on battle, warp, or collision; and added general `WorldMemory.nearby_untried_discovered_exits` + `LoopDiagnostics` unchanged-state map stall tracking (`UNCHANGED_MAP_STALL_TURNS = 6`, checkpoint-serialized) appending up to 3 nearby untried discovered exits to eval `STALL TELEMETRY:`.
+
 ## 2026-12-30
 
 ### Added

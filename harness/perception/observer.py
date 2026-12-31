@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from env.sprites_gen1 import MAX_VISIBLE_OBJECTS, adjacent_direction, sprite_label
@@ -42,6 +43,44 @@ from harness.perception.events import (
     overworld_control,
     target_identity,
 )
+
+
+_KNOWN_ROM_TITLES: dict[str, str] = {
+    "pokemon blue": "Pokemon Blue",
+    "pokeblue": "Pokemon Blue",
+    "pokemon red": "Pokemon Red",
+    "pokered": "Pokemon Red",
+    "pokemon yellow": "Pokemon Yellow",
+    "pokeyellow": "Pokemon Yellow",
+    "pokemon fire": "Pokemon FireRed",
+    "pokemon firered": "Pokemon FireRed",
+    "pokefirered": "Pokemon FireRed",
+    "pokemon leaf": "Pokemon LeafGreen",
+    "pokemon leafgreen": "Pokemon LeafGreen",
+    "pokeleafgreen": "Pokemon LeafGreen",
+}
+
+
+def format_rom_game_title(rom: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(rom, Mapping):
+        return None
+    raw_title = rom.get("title")
+    if isinstance(raw_title, str):
+        cleaned = " ".join(raw_title.strip().split())
+        if cleaned:
+            mapped = _KNOWN_ROM_TITLES.get(cleaned.lower())
+            return mapped if mapped is not None else cleaned
+    for key in ("filename", "path"):
+        raw_name = rom.get(key)
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        stem = Path(raw_name.strip()).stem.lower()
+        normalized = " ".join(stem.replace("-", " ").replace("_", " ").split())
+        compact = normalized.replace(" ", "")
+        mapped = _KNOWN_ROM_TITLES.get(normalized) or _KNOWN_ROM_TITLES.get(compact)
+        if mapped is not None:
+            return mapped
+    return None
 
 
 def strip_image_urls(value: Any) -> Any:
@@ -586,6 +625,13 @@ class ObserverEnv:
     format_stall_telemetry: Callable[[dict[str, Any], Any, Any], str] = (
         lambda _status, _x, _y: ""
     )
+    update_unchanged_map_stall: Callable[[dict[str, Any]], int] = (
+        lambda _status: 0
+    )
+    is_unchanged_map_stalled: Callable[[], bool] = lambda: False
+    format_unchanged_map_stall_telemetry: Callable[[dict[str, Any], Any, Any], str] = (
+        lambda _status, _x, _y: ""
+    )
     format_circuit_breaker: Callable[[dict[str, Any], Any, Any], str] = (
         lambda _status, _x, _y: ""
     )
@@ -704,14 +750,22 @@ class ObservationBuilder:
         self._env.sync_object_blockers(status)
         self._env.record_recent_events(status, x, y)
         self._env.observe_factual_journal(status, pokemon)
-        lines = [
-            f"LOCATION: {status.get('map_name') or f'map {map_id}'} (map {map_id}), position ({x},{y})",
-        ]
+        guidance_mode = self._env.guidance_mode()
+        lines: list[str] = []
+        if guidance_mode == "none":
+            game_title = format_rom_game_title(
+                state.get("rom") if isinstance(state.get("rom"), Mapping) else None
+            )
+            if game_title:
+                lines.append(f"GAME: {game_title}")
+        lines.append(
+            f"LOCATION: {status.get('map_name') or f'map {map_id}'} (map {map_id}), position ({x},{y})"
+        )
         perception_fn = self._env.perception_lines or self.perception_lines
         lines.extend(perception_fn(status, pokemon, x, y))
         current_objective = self._env.objective(status)
         lifecycle_objective: Any = current_objective
-        if lifecycle_objective is None and self._env.guidance_mode() != "walkthrough":
+        if lifecycle_objective is None and guidance_mode != "walkthrough":
             lifecycle_objective = self._env.select_objective(status)
         lifecycle_key = (
             getattr(lifecycle_objective, "key", None)
@@ -747,7 +801,6 @@ class ObservationBuilder:
         bag_line = format_bag_line(status)
         if bag_line:
             lines.append(bag_line)
-        guidance_mode = self._env.guidance_mode()
         if guidance_mode != "none":
             lines.extend(self._env.observation_save_hints(state))
         if self._env.input_locked():
@@ -766,12 +819,50 @@ class ObservationBuilder:
                 f"{battle.get('enemy_species')} Lv{battle.get('enemy_level')} "
                 f"{battle.get('enemy_hp')}/{battle.get('enemy_max_hp')}HP"
             )
-            mine = battle.get("my") or {}
-            my_moves = format_moves(mine.get("moves") or [])
-            lines.append(
-                f"** IN {battle.get('kind', 'wild').upper()} BATTLE ** enemy {enemy} | "
-                f"your {mine.get('species')} {mine.get('hp')}/{mine.get('max_hp')}HP — moves: {my_moves}"
-            )
+            battle_kind = str(battle.get("kind") or "wild").upper()
+            raw_mine = battle.get("my")
+            mine = raw_mine if isinstance(raw_mine, Mapping) else {}
+            my_species = mine.get("species")
+            my_hp = mine.get("hp")
+            my_max_hp = mine.get("max_hp")
+            if my_species is not None and my_hp is not None and my_max_hp is not None:
+                my_moves = format_moves(mine.get("moves") or [])
+                lines.append(
+                    f"** IN {battle_kind} BATTLE ** enemy {enemy} | "
+                    f"your {my_species} {my_hp}/{my_max_hp}HP — moves: {my_moves}"
+                )
+            else:
+                lead = next(
+                    (
+                        mon
+                        for mon in party
+                        if isinstance(mon, Mapping)
+                        and (mon.get("level") or 0) >= 1
+                        and (mon.get("hp") or 0) > 0
+                    ),
+                    None,
+                )
+                if lead is not None:
+                    lead_name = lead.get("nickname") or lead.get("species") or "lead"
+                    lead_level = lead.get("level")
+                    lead_hp = lead.get("hp")
+                    lead_max_hp = lead.get("max_hp")
+                    if (
+                        lead_level is not None
+                        and lead_hp is not None
+                        and lead_max_hp is not None
+                    ):
+                        lead_desc = (
+                            f"{lead_name} Lv{lead_level} {lead_hp}/{lead_max_hp}HP"
+                        )
+                    else:
+                        lead_desc = str(lead_name)
+                    lines.append(
+                        f"** IN {battle_kind} BATTLE ** enemy {enemy} | "
+                        f"your (sending out lead: {lead_desc})"
+                    )
+                else:
+                    lines.append(f"** IN {battle_kind} BATTLE ** enemy {enemy}")
         if self._env.two_option_menu_ready(pokemon):
             lines.append("MENU: yes_no")
         exits = status.get("exits") or []
@@ -821,6 +912,8 @@ class ObservationBuilder:
         walls = self._env.nearby_walls(status, map_id, x, y)
         if walls:
             lines.append(f"KNOWN WALLS (from failed moves): {'; '.join(walls)}")
+        if guidance_mode == "none":
+            self._env.update_unchanged_map_stall(status)
         emitted_stall_telemetry = False
         if not self._env.loop_count_paused(status):
             if self._env.is_looping(map_id, x, y):
@@ -849,10 +942,23 @@ class ObservationBuilder:
                 stall_line = self._env.format_stall_telemetry(status, x, y)
                 if stall_line:
                     lines.append(stall_line)
+                    emitted_stall_telemetry = True
             lines.append(breaker_line)
             evidence = self._env.breaker_evidence()
             if evidence:
                 lines.append(evidence)
+        if (
+            guidance_mode == "none"
+            and not emitted_stall_telemetry
+            and not status.get("battle")
+            and self._env.is_unchanged_map_stalled()
+        ):
+            unchanged_stall = self._env.format_unchanged_map_stall_telemetry(
+                status, x, y
+            )
+            if unchanged_stall:
+                lines.append(unchanged_stall)
+                emitted_stall_telemetry = True
         route_loop_line = self._env.format_route_loop(status, x, y)
         if route_loop_line:
             lines.append(route_loop_line)
@@ -894,6 +1000,7 @@ __all__ = [
     "format_history_action_summary",
     "format_moves",
     "format_observation_brief",
+    "format_rom_game_title",
     "format_visible_objects",
     "goto_history_outcome",
     "interaction_held",

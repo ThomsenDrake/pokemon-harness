@@ -46,6 +46,8 @@ MAX_BATTLE_RESOLVE_POLLS = 32
 MAX_BATTLE_PARTY_CURSOR_STEPS = 12
 MAX_BATTLE_ITEM_SCROLL_STEPS = 48
 MAX_BATTLE_ITEM_CONFIRM_POLLS = 8
+BATTLE_TEXT_SETTLE_STEP_FRAMES = 10
+BATTLE_TEXT_SETTLE_MAX_POLLS = 15
 RUN_TEXT_SETTLE_STEP_FRAMES = 10
 MAX_RUN_TEXT_SETTLE_POLLS = 12
 RUN_EXIT_DRAIN_STEP_FRAMES = 15
@@ -646,6 +648,7 @@ class BattleEnv:
     sequence: Callable[[list[dict[str, Any]]], Any]
     should_stop: Callable[[], bool]
     two_option_menu_ready: Callable[[Mapping[str, Any]], bool] = two_option_menu_ready
+    eval_mode: Callable[[], bool] = lambda: False
 
 
 class BattleController:
@@ -997,9 +1000,17 @@ class BattleController:
                 self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
                 continue
             self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
-        after = after_state.get("status") or {}
-        self.note_battle_wipe(after)
-        self._note_live_enemy_hp(after)
+        if self._env.eval_mode():
+            after_state = self._env.state()
+            after = after_state.get("status") or {}
+            self.note_battle_wipe(after)
+            self._note_live_enemy_hp(after)
+            if after.get("battle"):
+                after_state, after = self._settle_eval_battle_text(after_state, after)
+        else:
+            after = after_state.get("status") or {}
+            self.note_battle_wipe(after)
+            self._note_live_enemy_hp(after)
         if not after.get("battle"):
             for _ in range(3):
                 after_state = self._env.state()
@@ -1012,6 +1023,93 @@ class BattleController:
             self.note_battle_wipe(after)
             self._note_live_enemy_hp(after)
         return after_state, after
+
+    def _is_scrolling_battle_text(
+        self,
+        state: Mapping[str, Any],
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any],
+    ) -> bool:
+        if not (status.get("battle") or label_int(pokemon, "in_battle")):
+            return False
+        raw_text = status.get("screen_text")
+        if not isinstance(raw_text, str) or not raw_text.strip() or "▼" in raw_text:
+            return False
+        if status.get("menu") is not None:
+            return False
+        if self._env.two_option_menu_ready(pokemon):
+            return False
+        if not self._battle_message_box_up(pokemon):
+            effective_state: Mapping[str, Any] = (
+                state
+                if state.get("status") is status
+                else {"status": status, "pokemon": pokemon}
+            )
+            wram_battle_menu = safari_battle_menu_open(pokemon) or (
+                active_battle_mon_loaded(effective_state)
+                and (
+                    battle_action_menu_open(pokemon)
+                    or battle_move_menu_open(pokemon)
+                )
+            )
+            if wram_battle_menu and ("▶" in raw_text or "▷" in raw_text):
+                return False
+        return True
+
+    def _settle_eval_battle_text(
+        self,
+        state: dict[str, Any],
+        status: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        pokemon_raw = state.get("pokemon")
+        pokemon = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+        if self._env.should_stop() or not self._is_scrolling_battle_text(
+            state, status, pokemon
+        ):
+            return state, status
+
+        last_text = str(status.get("screen_text") or "")
+        raw_frame = state.get("frame")
+        prev_frame = (
+            raw_frame
+            if isinstance(raw_frame, int) and not isinstance(raw_frame, bool)
+            else None
+        )
+        stable = 0
+        for _ in range(BATTLE_TEXT_SETTLE_MAX_POLLS):
+            if self._env.should_stop():
+                break
+            self._env.sequence(
+                [{"type": "wait", "frames": BATTLE_TEXT_SETTLE_STEP_FRAMES}]
+            )
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            if not self._is_scrolling_battle_text(state, status, pokemon):
+                break
+            cur_frame_raw = state.get("frame")
+            cur_frame = (
+                cur_frame_raw
+                if isinstance(cur_frame_raw, int)
+                and not isinstance(cur_frame_raw, bool)
+                else None
+            )
+            if (
+                prev_frame is not None
+                and cur_frame is not None
+                and cur_frame == prev_frame
+            ):
+                break
+            prev_frame = cur_frame
+            cur_text = str(status.get("screen_text") or "")
+            if cur_text == last_text:
+                stable += 1
+                if stable >= 2:
+                    break
+            else:
+                stable = 0
+                last_text = cur_text
+        return state, status
 
     def _battle_move_result(
         self,

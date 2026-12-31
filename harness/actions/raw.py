@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from env.sprites_gen1 import adjacent_direction
-from env.text_gen1 import classify_control
+from env.text_gen1 import classify_control, text_box_open
 from harness.actions.battle import (
     active_battle_mon_loaded,
     battle_action_menu_open,
@@ -14,6 +14,7 @@ from harness.actions.battle import (
     safari_battle_menu_open,
     two_option_menu_ready,
 )
+from harness.actions.navigation import script_holds_movement
 from harness.memory.world import DELTA
 from harness.perception.observer import resolve_in_front
 
@@ -25,7 +26,7 @@ PRESS_SETTLE_FRAMES = 30
 INTERACT_SETTLE_STEP_FRAMES = 10
 INTERACT_SETTLE_MAX_POLLS = 15
 EMPTY_TRANSITION_STEP_FRAMES = 20
-EMPTY_TRANSITION_MAX_POLLS = 20
+EMPTY_TRANSITION_MAX_POLLS = 30
 DEFAULT_WAIT_FRAMES = 30
 MAX_WAIT_FRAMES = 600
 FRLG_OAKS_LAB_MAP_ID = 1027
@@ -127,6 +128,8 @@ def _is_free_overworld(
         and not in_battle
         and st_dict.get("menu") is None
         and not text.strip()
+        and not text_box_open(dict(pk_dict))
+        and not script_holds_movement(pk_dict)
     )
 
 
@@ -175,13 +178,17 @@ def _is_empty_transition(
     pokemon_raw = state.get("pokemon")
     pk_dict = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
     ctrl, text = _extract_control_and_text(st_dict, pk_dict)
-    if ctrl not in {"DIALOGUE", "BATTLE"}:
-        return False
     if text.strip():
         return False
     if _has_active_menu_cursor(state, st_dict, pk_dict, text):
         return False
-    return True
+    if ctrl in {"DIALOGUE", "BATTLE"}:
+        return True
+    if ctrl in {"OVERWORLD", "FREE"} and (
+        text_box_open(pk_dict) or script_holds_movement(pk_dict)
+    ):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
