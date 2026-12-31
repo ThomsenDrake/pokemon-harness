@@ -47,7 +47,7 @@ MAX_BATTLE_PARTY_CURSOR_STEPS = 12
 MAX_BATTLE_ITEM_SCROLL_STEPS = 48
 MAX_BATTLE_ITEM_CONFIRM_POLLS = 8
 BATTLE_TEXT_SETTLE_STEP_FRAMES = 10
-BATTLE_TEXT_SETTLE_MAX_POLLS = 15
+BATTLE_TEXT_SETTLE_MAX_POLLS = 25
 RUN_TEXT_SETTLE_STEP_FRAMES = 10
 MAX_RUN_TEXT_SETTLE_POLLS = 12
 RUN_EXIT_DRAIN_STEP_FRAMES = 15
@@ -66,6 +66,7 @@ _SWITCH_REJECT_RE = re.compile(
     r"(?i)(?:already out|no will to fight|can't switch)"
 )
 _CATCH_TEXT_RE = re.compile(r"(?i)(?:gotcha|was caught)")
+_NICKNAME_PROMPT_RE = re.compile(r"(?i)(?:give\s+a\s*(?:nickname)?|nickname\s+to)")
 _RUN_ESCAPED_TEXT_RE = re.compile(r"(?i)got\s+away\s+safely")
 _RUN_FAILED_TEXT_RE = re.compile(
     r"(?i)(?:can't\s+escape|cannot\s+escape|no!\s+there's\s+no\s+running)"
@@ -976,6 +977,8 @@ class BattleController:
                 left_stale_menu = True
             if phase == "ended" or (phase == "blackout" and not after.get("battle")):
                 break
+            if self._env.eval_mode() and label_int(pokemon, "in_battle") == 0:
+                break
             if leftover_fight and dialogue:
                 self._env.press("A")
                 self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
@@ -1001,28 +1004,75 @@ class BattleController:
                 continue
             self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
         if self._env.eval_mode():
-            after_state = self._env.state()
-            after = after_state.get("status") or {}
+            after_state, after, after_pk = self._state_and_status()
             self.note_battle_wipe(after)
             self._note_live_enemy_hp(after)
-            if after.get("battle"):
+            if after.get("battle") or label_int(after_pk, "in_battle"):
                 after_state, after = self._settle_eval_battle_text(after_state, after)
+            after_state, after, after_pk = self._state_and_status()
+            if not after.get("battle") and not label_int(after_pk, "in_battle"):
+                if not self._is_settled_overworld_after_run(after, after_pk):
+                    self._drain_run_exit_wait_only()
+                    after_state, after, after_pk = self._state_and_status()
+            self.note_battle_wipe(after)
+            self._note_live_enemy_hp(after)
         else:
             after = after_state.get("status") or {}
             self.note_battle_wipe(after)
             self._note_live_enemy_hp(after)
-        if not after.get("battle"):
-            for _ in range(3):
+            if not after.get("battle"):
+                for _ in range(3):
+                    after_state = self._env.state()
+                    if self._env.two_option_menu_ready(after_state.get("pokemon") or {}):
+                        break
+                    self._env.press("A")
+                    self._env.sequence([{"type": "wait", "frames": 60}])
                 after_state = self._env.state()
-                if self._env.two_option_menu_ready(after_state.get("pokemon") or {}):
-                    break
-                self._env.press("A")
-                self._env.sequence([{"type": "wait", "frames": 60}])
-            after_state = self._env.state()
-            after = after_state.get("status") or {}
-            self.note_battle_wipe(after)
-            self._note_live_enemy_hp(after)
+                after = after_state.get("status") or {}
+                self.note_battle_wipe(after)
+                self._note_live_enemy_hp(after)
         return after_state, after
+
+    def _is_corroborated_battle_menu(
+        self,
+        state: Mapping[str, Any],
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any],
+    ) -> bool:
+        if status.get("menu") is not None:
+            return True
+        if self._env.two_option_menu_ready(pokemon):
+            return True
+        raw_text = status.get("screen_text")
+        text = raw_text if isinstance(raw_text, str) else ""
+        if not self._battle_message_box_up(pokemon):
+            effective_state: Mapping[str, Any] = (
+                state
+                if state.get("status") is status
+                else {"status": status, "pokemon": pokemon}
+            )
+            phase = self.battle_phase(effective_state)
+            if phase in {"faint_switch", "learn_move"}:
+                return True
+            wram_battle_menu = safari_battle_menu_open(pokemon) or (
+                active_battle_mon_loaded(effective_state)
+                and (
+                    battle_action_menu_open(pokemon)
+                    or battle_move_menu_open(pokemon)
+                )
+            )
+            if wram_battle_menu:
+                if "▶" in text or "▷" in text:
+                    return True
+                battle = status.get("battle")
+                enemy_hp = battle.get("enemy_hp") if isinstance(battle, Mapping) else None
+                if not text.strip() and enemy_hp != 0 and phase in {
+                    "action_menu",
+                    "move_select",
+                    "safari_menu",
+                }:
+                    return True
+        return False
 
     def _is_scrolling_battle_text(
         self,
@@ -1035,26 +1085,28 @@ class BattleController:
         raw_text = status.get("screen_text")
         if not isinstance(raw_text, str) or not raw_text.strip() or "▼" in raw_text:
             return False
-        if status.get("menu") is not None:
+        if self._is_corroborated_battle_menu(state, status, pokemon):
             return False
-        if self._env.two_option_menu_ready(pokemon):
-            return False
-        if not self._battle_message_box_up(pokemon):
-            effective_state: Mapping[str, Any] = (
-                state
-                if state.get("status") is status
-                else {"status": status, "pokemon": pokemon}
-            )
-            wram_battle_menu = safari_battle_menu_open(pokemon) or (
-                active_battle_mon_loaded(effective_state)
-                and (
-                    battle_action_menu_open(pokemon)
-                    or battle_move_menu_open(pokemon)
-                )
-            )
-            if wram_battle_menu and ("▶" in raw_text or "▷" in raw_text):
-                return False
         return True
+
+    def _is_ko_or_empty_battle_transition(
+        self,
+        state: Mapping[str, Any],
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any],
+    ) -> bool:
+        if not (status.get("battle") or label_int(pokemon, "in_battle")):
+            return False
+        raw_text = status.get("screen_text")
+        text = raw_text if isinstance(raw_text, str) else ""
+        if "▼" in text:
+            return False
+        if self._is_corroborated_battle_menu(state, status, pokemon):
+            return False
+        if not text.strip():
+            return True
+        battle = status.get("battle")
+        return isinstance(battle, Mapping) and battle.get("enemy_hp") == 0
 
     def _settle_eval_battle_text(
         self,
@@ -1063,9 +1115,9 @@ class BattleController:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         pokemon_raw = state.get("pokemon")
         pokemon = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
-        if self._env.should_stop() or not self._is_scrolling_battle_text(
-            state, status, pokemon
-        ):
+        ko_or_empty = self._is_ko_or_empty_battle_transition(state, status, pokemon)
+        scrolling = self._is_scrolling_battle_text(state, status, pokemon)
+        if self._env.should_stop() or not (ko_or_empty or scrolling):
             return state, status
 
         last_text = str(status.get("screen_text") or "")
@@ -1085,7 +1137,9 @@ class BattleController:
             state, status, pokemon = self._state_and_status()
             self.note_battle_wipe(status)
             self._note_live_enemy_hp(status)
-            if not self._is_scrolling_battle_text(state, status, pokemon):
+            ko_or_empty = self._is_ko_or_empty_battle_transition(state, status, pokemon)
+            scrolling = self._is_scrolling_battle_text(state, status, pokemon)
+            if not (ko_or_empty or scrolling):
                 break
             cur_frame_raw = state.get("frame")
             cur_frame = (
@@ -1102,6 +1156,10 @@ class BattleController:
                 break
             prev_frame = cur_frame
             cur_text = str(status.get("screen_text") or "")
+            if ko_or_empty:
+                last_text = cur_text
+                stable = 0
+                continue
             if cur_text == last_text:
                 stable += 1
                 if stable >= 2:
@@ -1109,6 +1167,27 @@ class BattleController:
             else:
                 stable = 0
                 last_text = cur_text
+        return state, status
+
+    def _settle_battle_item_post_state(
+        self,
+        state: dict[str, Any],
+        status: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        pokemon_raw = state.get("pokemon")
+        pokemon = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+        if status.get("battle") or label_int(pokemon, "in_battle"):
+            state, status = self._settle_eval_battle_text(state, status)
+            state, status, pokemon = self._state_and_status()
+        if not status.get("battle") and not label_int(pokemon, "in_battle"):
+            if not self._is_settled_overworld_after_run(status, pokemon) and (
+                gen1_rom_loaded(state)
+                or self._has_gen1_box_or_control_labels(status, pokemon)
+            ):
+                self._drain_run_exit_wait_only()
+                state, status, _pokemon = self._state_and_status()
+        self.note_battle_wipe(status)
+        self._note_live_enemy_hp(status)
         return state, status
 
     def _battle_move_result(
@@ -1851,6 +1930,9 @@ class BattleController:
             if normalized_text:
                 if _CATCH_TEXT_RE.search(normalized_text):
                     saw_catch_text = True
+                if _NICKNAME_PROMPT_RE.search(normalized_text):
+                    saw_catch_text = True
+                    break
                 if reject_text is None and (
                     _ITEM_REJECT_RE.search(normalized_text)
                     or _SWITCH_REJECT_RE.search(normalized_text)
@@ -2621,6 +2703,9 @@ class BattleController:
         after_state, after_status, saw_catch_flush, flush_reject = self._flush_battle_semantic_turn(
             stop_on_item_or_party_reject=True,
             initial_screen_text=early_reject,
+        )
+        after_state, after_status = self._settle_battle_item_post_state(
+            after_state, after_status
         )
         bag_qty_after = bag_item_quantity(after_status, canonical_name, item_id)
         item_consumed = bag_qty_after < bag_qty_before

@@ -53,7 +53,6 @@ from harness.memory.world import (
     normalize_map_name,
 )
 from harness.runtime.autoplay import (
-    BIT_DISABLE_JOYPAD,
     BIT_EXITING_DOOR,
     BIT_FONT_LOADED,
     BIT_FORCED_WARP,
@@ -98,7 +97,6 @@ def script_holds_movement(
     flags5 = pokemon.get("status_flags5")
     if isinstance(flags5, int) and flags5 & (
         BIT_SCRIPTED_NPC_MOVEMENT
-        | BIT_DISABLE_JOYPAD
         | BIT_SCRIPTED_MOVEMENT_STATE
     ):
         return True
@@ -1566,6 +1564,30 @@ class NavigationController:
         dest_query = destination.strip() if isinstance(destination, str) else ""
 
         interrupt = self._travel_interrupt(pokemon, control, in_battle)
+        if interrupt == "script" and isinstance(cur_map, int) and dest_query:
+            resolved_here = self._world.resolve_discovered_map(dest_query)
+            if (
+                (resolved_here is not None and resolved_here[0] == cur_map)
+                or normalize_map_name(cur_name) == normalize_map_name(dest_query)
+            ):
+                dst_name = resolved_here[1] if resolved_here is not None else cur_name
+                ax, ay = self._position(status)
+                return {
+                    "ok": True,
+                    "arrived": True,
+                    "current_map": cur_name,
+                    "destination": dst_name,
+                    "hops_completed": 0,
+                    "planned_route": [cur_name],
+                    "position": {
+                        "x": ax,
+                        "y": ay,
+                        "map": cur_map,
+                        "map_name": cur_name,
+                    },
+                    "entered_new_map": False,
+                    "in_battle": False,
+                }
         if interrupt is not None:
             return self._travel_abort_payload(
                 status=status,
