@@ -272,13 +272,18 @@ def classify_control(
         return None
     if in_battle:
         return "BATTLE"
-    if (
+    if tiles is not None:
+        if start_menu_open(pokemon, tiles) or shop_menu_open(pokemon):
+            return "MENU"
+        if decode_menu_state(tiles, pokemon) is not None:
+            return "MENU"
+        if two_option_menu_ready(pokemon) and bool(decode_tilemap(tiles, pokemon)):
+            return "MENU"
+    elif (
         two_option_menu_ready(pokemon)
         or start_menu_open(pokemon, tiles)
         or shop_menu_open(pokemon)
     ):
-        return "MENU"
-    if tiles is not None and decode_menu_state(tiles, pokemon) is not None:
         return "MENU"
     if text_box_open(pokemon):
         return "DIALOGUE"
@@ -973,15 +978,6 @@ def decode_menu_state(
                 active_box = min(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
 
     if active_box is None:
-        if two_option_menu_ready(pokemon):
-            raw_cursor = _label_int(pokemon, "menu_state")
-            cursor = raw_cursor if raw_cursor in {0, 1} else 0
-            return {
-                "kind": "yes_no",
-                "cursor": cursor,
-                "selected": "",
-                "items": [],
-            }
         return None
 
     if in_battle:

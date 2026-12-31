@@ -5,7 +5,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from env.sprites_gen1 import adjacent_direction
-from env.text_gen1 import classify_control, text_box_open
+from env.text_gen1 import (
+    classify_control,
+    shop_menu_open,
+    start_menu_open,
+    text_box_open,
+)
 from harness.actions.battle import (
     active_battle_mon_loaded,
     battle_action_menu_open,
@@ -149,9 +154,12 @@ def _has_active_menu_cursor(
     if st_dict.get("menu") is not None:
         return True
     ctrl, _ = _extract_control_and_text(st_dict, pk_dict)
+    has_text = bool(text.strip())
     if ctrl == "MENU":
-        return True
-    if two_option_menu_ready(pk_dict) and (bool(text.strip()) or ctrl != "DIALOGUE"):
+        if has_text or start_menu_open(dict(pk_dict)) or shop_menu_open(dict(pk_dict)):
+            return True
+        return not two_option_menu_ready(pk_dict)
+    if has_text and two_option_menu_ready(pk_dict):
         return True
     in_battle = _is_in_battle_state(st_dict, pk_dict)
     if in_battle and not battle_message_box_up(pk_dict):
@@ -168,7 +176,7 @@ def _has_active_menu_cursor(
             )
         )
         if wram_battle_menu:
-            if not text.strip():
+            if not has_text:
                 return True
             if "▶" in text or "▷" in text:
                 return True
@@ -198,9 +206,7 @@ def _is_empty_transition(
         return False
     if ctrl in {"DIALOGUE", "BATTLE"}:
         return True
-    if ctrl in {"OVERWORLD", "FREE"} and (
-        text_box_open(pk_dict) or script_holds_movement(pk_dict)
-    ):
+    if text_box_open(pk_dict) or script_holds_movement(pk_dict):
         return True
     return False
 

@@ -3,6 +3,20 @@ from __future__ import annotations
 from typing import Any, Callable
 from unittest.mock import patch
 
+from env.text_gen1 import (
+    TILE_BORDER_BL,
+    TILE_BORDER_BR,
+    TILE_BORDER_H,
+    TILE_BORDER_TL,
+    TILE_BORDER_TR,
+    TILE_BORDER_V,
+    TILE_CURSOR,
+    TILEMAP_SIZE,
+    TILEMAP_WIDTH,
+    classify_control,
+    decode_menu_state,
+    decode_tilemap,
+)
 from harness.actions.battle import (
     BATTLE_ACTION_MENU_LEFT_X,
     BATTLE_ACTION_MENU_Y,
@@ -391,15 +405,97 @@ def test_fix1_eval_multi_press_early_stops_on_menu_opened_dialogue_closed_battle
     assert end_battle_game.screen_text is None
 
 
+def _blank_tilemap() -> list[int]:
+    return [0x7F] * TILEMAP_SIZE
+
+
+def _encode_gen1_text(text: str) -> list[int]:
+    out: list[int] = []
+    for ch in text:
+        if "A" <= ch <= "Z":
+            out.append(0x80 + ord(ch) - ord("A"))
+        elif "a" <= ch <= "z":
+            out.append(0xA0 + ord(ch) - ord("a"))
+        elif ch == " ":
+            out.append(0x7F)
+        elif ch == "?":
+            out.append(0xE6)
+        elif ch == "!":
+            out.append(0xE7)
+        elif ch == "▶":
+            out.append(TILE_CURSOR)
+        else:
+            out.append(0x7F)
+    return out
+
+
+def _draw_gen1_box(tiles: list[int], top: int, left: int, bottom: int, right: int) -> None:
+    tiles[top * TILEMAP_WIDTH + left] = TILE_BORDER_TL
+    tiles[top * TILEMAP_WIDTH + right] = TILE_BORDER_TR
+    tiles[bottom * TILEMAP_WIDTH + left] = TILE_BORDER_BL
+    tiles[bottom * TILEMAP_WIDTH + right] = TILE_BORDER_BR
+    for col in range(left + 1, right):
+        tiles[top * TILEMAP_WIDTH + col] = TILE_BORDER_H
+        tiles[bottom * TILEMAP_WIDTH + col] = TILE_BORDER_H
+    for row in range(top + 1, bottom):
+        tiles[row * TILEMAP_WIDTH + left] = TILE_BORDER_V
+        tiles[row * TILEMAP_WIDTH + right] = TILE_BORDER_V
+
+
+def _put_gen1_tiles(tiles: list[int], row: int, col: int, values: list[int]) -> None:
+    for idx, val in enumerate(values):
+        tiles[row * TILEMAP_WIDTH + col + idx] = val
+
+
 def test_fix2_empty_screen_dialogue_drains_despite_stale_two_option_wram_and_respects_stop() -> None:
+    blank_tiles = _blank_tilemap()
+    stale_yes_no_pk = {
+        "font_loaded": 1,
+        "window_y": 0x60,
+        "in_battle": 0,
+        "text_state": TEXT_BOX_TWO_OPTION,
+        "max_menu_item": 1,
+        "menu_state": 0,
+        "menu_watched_keys": 0x03,
+        "menu_exit_method": 0,
+        "top_menu_x": 1,
+        "top_menu_y": 0x07,
+    }
+    assert decode_menu_state(blank_tiles, stale_yes_no_pk) is None
+    assert classify_control(stale_yes_no_pk, {}, blank_tiles) == "DIALOGUE"
+
+    overworld_stale_pk = dict(stale_yes_no_pk, font_loaded=0, window_y=0x90)
+    assert decode_menu_state(blank_tiles, overworld_stale_pk) is None
+    assert classify_control(overworld_stale_pk, {}, blank_tiles) == "OVERWORLD"
+
+    yn_tiles = _blank_tilemap()
+    _draw_gen1_box(yn_tiles, 12, 0, 17, 19)
+    _put_gen1_tiles(yn_tiles, 14, 1, _encode_gen1_text("Heal?"))
+    _draw_gen1_box(yn_tiles, 6, 13, 11, 19)
+    _put_gen1_tiles(yn_tiles, 8, 14, _encode_gen1_text("▶YES"))
+    _put_gen1_tiles(yn_tiles, 10, 15, _encode_gen1_text("NO"))
+    live_yn_pk = dict(stale_yes_no_pk, top_menu_x=14, top_menu_y=8)
+    live_yn_menu = decode_menu_state(yn_tiles, live_yn_pk)
+    assert live_yn_menu == {"kind": "yes_no", "cursor": 0, "selected": "YES", "items": ["YES", "NO"]}
+    assert classify_control(live_yn_pk, {}, yn_tiles) == "MENU"
+    assert "YES" in decode_tilemap(yn_tiles, live_yn_pk)
+
+    def _apply_live_perception(game: _TimedPressGame, tiles: list[int]) -> None:
+        snap = game.state()
+        pk = dict(snap["pokemon"])
+        st = dict(snap["status"])
+        st.pop("control", None)
+        game.menu = decode_menu_state(tiles, pk)
+        game.control = classify_control(pk, st, tiles) or "OVERWORLD"
+        game.screen_text = decode_tilemap(tiles, pk)
+
     def on_press(game: _TimedPressGame, button: str) -> None:
         if button == "A":
-            game.control = "DIALOGUE"
-            game.screen_text = ""
-            game.menu = None
             game.text_state = TEXT_BOX_TWO_OPTION
             game.max_menu_item = 1
+            game.top_menu_x = 1
             game.top_menu_y = 0x07
+            _apply_live_perception(game, blank_tiles)
 
     def on_wait(game: _TimedPressGame, _frames: int) -> None:
         if game.elapsed >= 130:
@@ -414,11 +510,51 @@ def test_fix2_empty_screen_dialogue_drains_despite_stale_two_option_wram_and_res
         on_wait=on_wait,
         screen_text="Our eyes met! ▼",
     )
-    res = _run_press(_make_agent(HarnessConfig.eval_preset()), game, ["A"])
+    res = _run_press(_make_agent(HarnessConfig.eval_preset()), game, ["A", "A"])
     assert game.presses == ["A"]
     assert res["in_battle"] is True
+    assert res["stopped_reason"] == "battle_started"
     assert game.screen_text == "LASS wants / to fight! ▼"
     assert EMPTY_TRANSITION_STEP_FRAMES in game.waits
+
+    def on_press_live_yn(game: _TimedPressGame, button: str) -> None:
+        if button == "A":
+            game.text_state = TEXT_BOX_TWO_OPTION
+            game.max_menu_item = 1
+            game.top_menu_x = 14
+            game.top_menu_y = 8
+            _apply_live_perception(game, yn_tiles)
+
+    live_yn_game = _TimedPressGame(
+        on_press=on_press_live_yn,
+        screen_text="Welcome! ▼",
+    )
+    yn_res = _run_press(_make_agent(HarnessConfig.eval_preset()), live_yn_game, ["A", "A"])
+    assert live_yn_game.presses == ["A"]
+    assert yn_res["stopped_reason"] == "menu_opened"
+    assert live_yn_game.control == "MENU"
+    assert live_yn_game.menu == {"kind": "yes_no", "cursor": 0, "selected": "YES", "items": ["YES", "NO"]}
+
+    def on_press_uncorroborated_menu(game: _TimedPressGame, button: str) -> None:
+        if button == "A":
+            game.control = "MENU"
+            game.screen_text = ""
+            game.menu = None
+            game.text_state = TEXT_BOX_TWO_OPTION
+            game.max_menu_item = 1
+            game.top_menu_x = 1
+            game.top_menu_y = 0x07
+
+    uncorroborated_game = _TimedPressGame(
+        on_press=on_press_uncorroborated_menu,
+        on_wait=on_wait,
+        screen_text="Our eyes met! ▼",
+    )
+    uncorr_res = _run_press(_make_agent(HarnessConfig.eval_preset()), uncorroborated_game, ["A", "A"])
+    assert uncorroborated_game.presses == ["A"]
+    assert uncorr_res["in_battle"] is True
+    assert uncorr_res["stopped_reason"] == "battle_started"
+    assert uncorroborated_game.screen_text == "LASS wants / to fight! ▼"
 
     stop_polls = {"n": 0}
     stop_game = _TimedPressGame(
