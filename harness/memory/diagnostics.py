@@ -3,10 +3,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping, TypeGuard
 
 MAX_RECENT_ACTIONS = 20
 UNCHANGED_MAP_STALL_TURNS = 6
+MACRO_PROGRESS_STALL_TURNS = 80
+VOLATILE_EVENT_FLAG_BITS: frozenset[int] = frozenset({353, 591, 632})
+_VOLATILE_EVENT_BITS_MASK = sum(1 << bit for bit in VOLATILE_EVENT_FLAG_BITS)
+_VOLATILE_STORY_KEY_TOKENS: tuple[str, ...] = (
+    "pokecenter",
+    "blackout",
+    "battle",
+    "heal",
+)
 CIRCUIT_BREAKER_PREFIX = "CIRCUIT BREAKER:"
 CIRCUIT_BREAKER_NEIGHBORHOOD = 2
 CIRCUIT_BREAKER_IDLE_TURNS = 24
@@ -431,12 +440,419 @@ def format_circuit_breaker_line(breaker: Mapping[str, Any]) -> str:
     return f"{line} | action: {action} | count: {count}"
 
 
+def _is_non_bool_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _party_max_level(status: Mapping[str, Any]) -> int | None:
+    raw_party = status.get("party")
+    if not isinstance(raw_party, list):
+        return None
+    levels = [
+        mon["level"]
+        for mon in raw_party
+        if isinstance(mon, Mapping)
+        and _is_non_bool_int(mon.get("level"))
+        and mon["level"] >= 1
+    ]
+    return max(levels) if levels else None
+
+
+def _macro_key_items(status: Mapping[str, Any]) -> tuple[str, ...] | None:
+    if status.get("bag_readable") is False:
+        return None
+    keys: set[str] = set()
+    raw_keys = status.get("key_items")
+    if isinstance(raw_keys, list):
+        for entry in raw_keys:
+            if isinstance(entry, str) and entry:
+                keys.add(entry)
+    raw_bag = status.get("bag")
+    if isinstance(raw_bag, list):
+        for item in raw_bag:
+            if not isinstance(item, Mapping):
+                continue
+            name = item.get("name")
+            if isinstance(name, str) and name and item.get("key_item"):
+                keys.add(name)
+    return tuple(sorted(keys))
+
+
+def _macro_badges(status: Mapping[str, Any]) -> set[str]:
+    raw_badges = status.get("badges")
+    if not isinstance(raw_badges, list):
+        return set()
+    return {entry for entry in raw_badges if isinstance(entry, str) and entry}
+
+
+def _is_volatile_story_key(key: str) -> bool:
+    lowered = key.lower()
+    return any(token in lowered for token in _VOLATILE_STORY_KEY_TOKENS)
+
+
+def _macro_story_signature(
+    status: Mapping[str, Any],
+) -> tuple[tuple[str, str], ...] | None:
+    raw_story = status.get("story")
+    if not isinstance(raw_story, Mapping):
+        return None
+    pairs: list[tuple[str, str]] = []
+    for raw_key, raw_val in raw_story.items():
+        key = str(raw_key)
+        if _is_volatile_story_key(key):
+            continue
+        if isinstance(raw_val, list):
+            val = ",".join(sorted(str(item) for item in raw_val))
+        else:
+            val = str(raw_val)
+        pairs.append((key, val))
+    pairs.sort()
+    return tuple(pairs)
+
+
+def _macro_event_bits(status: Mapping[str, Any]) -> int | None:
+    if "event_bits" not in status:
+        return None
+    raw = status.get("event_bits")
+    if not isinstance(raw, str):
+        return None
+    try:
+        bits = int.from_bytes(bytes.fromhex(raw), "little")
+    except ValueError:
+        return None
+    return bits & ~_VOLATILE_EVENT_BITS_MASK
+
+
+def _macro_pokedex_owned(status: Mapping[str, Any]) -> int | None:
+    raw = status.get("pokedex_owned")
+    if _is_non_bool_int(raw) and raw >= 0:
+        return raw
+    return None
+
+
+def _battle_info(status: Mapping[str, Any]) -> tuple[bool, str | None]:
+    battle = status.get("battle")
+    if not isinstance(battle, Mapping) or not battle:
+        return False, None
+    kind = str(battle.get("kind") or "wild").strip().lower()
+    return True, "trainer" if kind == "trainer" else "wild"
+
+
+class MacroProgressTracker:
+    def __init__(self, stall_threshold: int = MACRO_PROGRESS_STALL_TURNS) -> None:
+        self.stall_threshold = stall_threshold
+        self.macro_progress_turn: int | None = None
+        self.macro_turns_elapsed: int = 0
+        self.macro_baseline_max_level: int | None = None
+        self.macro_wild_battles: int = 0
+        self.macro_trainer_battles: int = 0
+        self._in_battle: bool = False
+        self._last_clock: int | None = None
+        self._discovered_maps: set[int] = set()
+        self._badges: set[str] = set()
+        self._key_items: tuple[str, ...] | None = None
+        self._story: tuple[tuple[str, str], ...] | None = None
+        self._event_bits: int | None = None
+        self._pokedex_owned: int | None = None
+        self._saffron_open: bool = False
+        self._champion: bool = False
+
+    def clear(self) -> None:
+        self.macro_progress_turn = None
+        self.macro_turns_elapsed = 0
+        self.macro_baseline_max_level = None
+        self.macro_wild_battles = 0
+        self.macro_trainer_battles = 0
+        self._in_battle = False
+        self._last_clock = None
+        self._discovered_maps = set()
+        self._badges = set()
+        self._key_items = None
+        self._story = None
+        self._event_bits = None
+        self._pokedex_owned = None
+        self._saffron_open = False
+        self._champion = False
+
+    def to_dict(self) -> dict[str, Any]:
+        encoded_bits: str | None
+        if self._event_bits is None:
+            encoded_bits = None
+        else:
+            byte_len = (self._event_bits.bit_length() + 7) // 8
+            encoded_bits = self._event_bits.to_bytes(byte_len, "little").hex()
+        return {
+            "macro_progress_turn": self.macro_progress_turn,
+            "macro_turns_elapsed": self.macro_turns_elapsed,
+            "macro_baseline_max_level": self.macro_baseline_max_level,
+            "macro_wild_battles": self.macro_wild_battles,
+            "macro_trainer_battles": self.macro_trainer_battles,
+            "in_battle": self._in_battle,
+            "discovered_maps": sorted(self._discovered_maps),
+            "badges": sorted(self._badges),
+            "key_items": (
+                list(self._key_items) if self._key_items is not None else None
+            ),
+            "story": (
+                [[k, v] for k, v in self._story] if self._story is not None else None
+            ),
+            "event_bits": encoded_bits,
+            "pokedex_owned": self._pokedex_owned,
+            "saffron_open": self._saffron_open,
+            "champion": self._champion,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: Any,
+        *,
+        stall_threshold: int = MACRO_PROGRESS_STALL_TURNS,
+    ) -> MacroProgressTracker:
+        tracker = cls(stall_threshold=stall_threshold)
+        if not isinstance(raw, Mapping):
+            return tracker
+        raw_turn = raw.get("macro_progress_turn")
+        if not (_is_non_bool_int(raw_turn) and raw_turn >= 0):
+            return tracker
+        tracker.macro_progress_turn = raw_turn
+        raw_elapsed = raw.get("macro_turns_elapsed")
+        tracker.macro_turns_elapsed = (
+            raw_elapsed if _is_non_bool_int(raw_elapsed) and raw_elapsed >= 0 else 0
+        )
+        raw_level = raw.get("macro_baseline_max_level")
+        tracker.macro_baseline_max_level = (
+            raw_level if _is_non_bool_int(raw_level) and raw_level >= 1 else None
+        )
+        raw_wild = raw.get("macro_wild_battles")
+        tracker.macro_wild_battles = (
+            raw_wild if _is_non_bool_int(raw_wild) and raw_wild >= 0 else 0
+        )
+        raw_trainer = raw.get("macro_trainer_battles")
+        tracker.macro_trainer_battles = (
+            raw_trainer if _is_non_bool_int(raw_trainer) and raw_trainer >= 0 else 0
+        )
+        tracker._in_battle = bool(raw.get("in_battle"))
+        raw_maps = raw.get("discovered_maps")
+        if isinstance(raw_maps, list):
+            tracker._discovered_maps = {
+                m for m in raw_maps if _is_non_bool_int(m) and m >= 0
+            }
+        raw_badges = raw.get("badges")
+        if isinstance(raw_badges, list):
+            tracker._badges = {
+                b for b in raw_badges if isinstance(b, str) and b
+            }
+        raw_keys = raw.get("key_items")
+        if isinstance(raw_keys, list):
+            tracker._key_items = tuple(
+                sorted({k for k in raw_keys if isinstance(k, str) and k})
+            )
+        raw_story = raw.get("story")
+        if isinstance(raw_story, list):
+            pairs: list[tuple[str, str]] = []
+            for entry in raw_story:
+                if (
+                    isinstance(entry, (list, tuple))
+                    and len(entry) >= 2
+                    and isinstance(entry[0], str)
+                    and isinstance(entry[1], str)
+                    and not _is_volatile_story_key(entry[0])
+                ):
+                    pairs.append((entry[0], entry[1]))
+            pairs.sort()
+            tracker._story = tuple(pairs)
+        raw_bits = raw.get("event_bits")
+        if isinstance(raw_bits, str):
+            try:
+                bits = int.from_bytes(bytes.fromhex(raw_bits), "little")
+                tracker._event_bits = bits & ~_VOLATILE_EVENT_BITS_MASK
+            except ValueError:
+                tracker._event_bits = None
+        raw_owned = raw.get("pokedex_owned")
+        if _is_non_bool_int(raw_owned) and raw_owned >= 0:
+            tracker._pokedex_owned = raw_owned
+        tracker._saffron_open = bool(raw.get("saffron_open"))
+        tracker._champion = bool(raw.get("champion"))
+        return tracker
+
+    def update(
+        self,
+        status: Mapping[str, Any],
+        discovered_maps: Iterable[int],
+        clock: int,
+    ) -> tuple[int, bool]:
+        if status.get("game_started") is False:
+            return self.macro_turns_elapsed, False
+        map_id = status.get("map_id")
+        if not _is_non_bool_int(map_id):
+            return self.macro_turns_elapsed, False
+
+        safe_clock = clock if _is_non_bool_int(clock) and clock >= 0 else 0
+        curr_maps = {m for m in discovered_maps if _is_non_bool_int(m) and m >= 0}
+        if map_id >= 0:
+            curr_maps.add(map_id)
+        curr_badges = _macro_badges(status)
+        curr_key_items = _macro_key_items(status)
+        curr_story = _macro_story_signature(status)
+        curr_event_bits = _macro_event_bits(status)
+        curr_pokedex_owned = _macro_pokedex_owned(status)
+        curr_saffron_open = bool(status.get("saffron_open"))
+        curr_champion = bool(status.get("champion"))
+        curr_max_level = _party_max_level(status)
+        curr_in_battle, battle_kind = _battle_info(status)
+
+        if self.macro_progress_turn is None:
+            self.macro_progress_turn = safe_clock
+            self.macro_turns_elapsed = 0
+            self.macro_baseline_max_level = curr_max_level
+            self.macro_wild_battles = 0
+            self.macro_trainer_battles = 0
+            self._in_battle = curr_in_battle
+            self._last_clock = safe_clock if safe_clock > 0 else None
+            self._discovered_maps = curr_maps
+            self._badges = curr_badges
+            self._key_items = curr_key_items
+            self._story = curr_story
+            self._event_bits = curr_event_bits
+            self._pokedex_owned = curr_pokedex_owned
+            self._saffron_open = curr_saffron_open
+            self._champion = curr_champion
+            return 0, True
+
+        if safe_clock > 0 and self._last_clock == safe_clock:
+            return self.macro_turns_elapsed, False
+
+        new_map = bool(curr_maps - self._discovered_maps)
+        new_badge = bool(curr_badges - self._badges)
+        key_item_changed = (
+            self._key_items is not None
+            and curr_key_items is not None
+            and curr_key_items != self._key_items
+        )
+        story_changed = (
+            self._story is not None
+            and curr_story is not None
+            and curr_story != self._story
+        )
+        saffron_advanced = curr_saffron_open and not self._saffron_open
+        champion_advanced = curr_champion and not self._champion
+        event_flag_set = (
+            self._event_bits is not None
+            and curr_event_bits is not None
+            and bool(curr_event_bits & ~self._event_bits)
+        )
+        new_species = (
+            self._pokedex_owned is not None
+            and curr_pokedex_owned is not None
+            and curr_pokedex_owned > self._pokedex_owned
+        )
+        progressed = (
+            new_map
+            or new_badge
+            or key_item_changed
+            or story_changed
+            or saffron_advanced
+            or champion_advanced
+            or event_flag_set
+            or new_species
+        )
+
+        self._discovered_maps |= curr_maps
+        self._badges |= curr_badges
+        if curr_key_items is not None:
+            self._key_items = curr_key_items
+        if curr_story is not None:
+            self._story = curr_story
+        if curr_event_bits is not None:
+            self._event_bits = (
+                (self._event_bits | curr_event_bits)
+                if self._event_bits is not None
+                else curr_event_bits
+            )
+        if curr_pokedex_owned is not None:
+            self._pokedex_owned = (
+                max(self._pokedex_owned, curr_pokedex_owned)
+                if self._pokedex_owned is not None
+                else curr_pokedex_owned
+            )
+        self._saffron_open = self._saffron_open or curr_saffron_open
+        self._champion = self._champion or curr_champion
+
+        if progressed:
+            self.macro_progress_turn = safe_clock
+            self.macro_turns_elapsed = 0
+            self.macro_baseline_max_level = curr_max_level
+            self.macro_wild_battles = 0
+            self.macro_trainer_battles = 0
+            self._in_battle = curr_in_battle
+            if safe_clock > 0:
+                self._last_clock = safe_clock
+            return 0, True
+
+        if safe_clock > 0:
+            if safe_clock >= self.macro_progress_turn:
+                self.macro_turns_elapsed = safe_clock - self.macro_progress_turn
+            else:
+                self.macro_turns_elapsed += 1
+            self._last_clock = safe_clock
+        else:
+            self.macro_turns_elapsed += 1
+
+        if self.macro_baseline_max_level is None and curr_max_level is not None:
+            self.macro_baseline_max_level = curr_max_level
+
+        if not self._in_battle and curr_in_battle:
+            if battle_kind == "trainer":
+                self.macro_trainer_battles += 1
+            else:
+                self.macro_wild_battles += 1
+        self._in_battle = curr_in_battle
+        return self.macro_turns_elapsed, True
+
+    def is_stalled(self, threshold: int | None = None) -> bool:
+        limit = self.stall_threshold if threshold is None else threshold
+        return self.macro_progress_turn is not None and self.macro_turns_elapsed >= limit
+
+    def format_line(
+        self,
+        status: Mapping[str, Any],
+        *,
+        threshold: int | None = None,
+    ) -> str:
+        if not self.is_stalled(threshold=threshold):
+            return ""
+        details: list[str] = []
+        curr_max = _party_max_level(status)
+        base_max = self.macro_baseline_max_level
+        if curr_max is not None:
+            if base_max is not None and curr_max != base_max:
+                details.append(
+                    f"party max Lv{base_max} -> Lv{curr_max} [{curr_max - base_max:+d}]"
+                )
+            else:
+                details.append(f"party max Lv{curr_max} [+0]")
+        wild = self.macro_wild_battles
+        trainer = self.macro_trainer_battles
+        wild_label = "battle" if wild == 1 else "battles"
+        trainer_label = "battle" if trainer == 1 else "battles"
+        details.append(
+            f"{wild} wild {wild_label}, {trainer} trainer {trainer_label} since then"
+        )
+        return (
+            f"Macro progress: {self.macro_turns_elapsed} turns since last new map, "
+            f"badge, key item, story flag, or new species ({'; '.join(details)})."
+        )
+
+
 @dataclass
 class DiagnosticsEnv:
     state: Callable[[], dict[str, Any]] = lambda: {}
     status: Callable[[], dict[str, Any]] = lambda: {}
     position: Callable[[dict[str, Any]], tuple[Any, Any]] = lambda _status: (None, None)
     turn_counter: Callable[[], int] = lambda: 0
+    macro_clock: Callable[[], int] | None = None
+    discovered_map_ids: Callable[[], set[int]] = lambda: set()
     script_holds_movement: Callable[[dict[str, Any] | None], bool] = lambda _pokemon=None: False
     text_box_holds_control: Callable[[dict[str, Any] | None], bool] = lambda _pokemon=None: False
     warp_in_progress: Callable[[dict[str, Any] | None], bool] = lambda _pokemon=None: False
@@ -478,6 +894,7 @@ class LoopDiagnostics:
         self.unchanged_map_id: int | None = None
         self.unchanged_map_turns: int = 0
         self._last_map_progress: MapStallProgressSignature | None = None
+        self.macro_progress: MacroProgressTracker = MacroProgressTracker()
 
     def clear(self) -> None:
         self.recent_actions = []
@@ -497,6 +914,7 @@ class LoopDiagnostics:
         self.unchanged_map_id = None
         self.unchanged_map_turns = 0
         self._last_map_progress = None
+        self.macro_progress.clear()
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -508,6 +926,7 @@ class LoopDiagnostics:
             "route_loop": self.encode_route_loop(),
             "unchanged_map_id": self.unchanged_map_id,
             "unchanged_map_turns": self.unchanged_map_turns,
+            "macro_progress": self.macro_progress.to_dict(),
         }
 
     def restore(self, data: Mapping[str, Any]) -> None:
@@ -539,6 +958,9 @@ class LoopDiagnostics:
             else 0
         )
         self._last_map_progress = None
+        self.macro_progress = MacroProgressTracker.from_dict(
+            data.get("macro_progress")
+        )
 
     def record_recent_action(self, summary: str) -> None:
         if summary:
@@ -599,10 +1021,32 @@ class LoopDiagnostics:
     def is_unchanged_map_stalled(self) -> bool:
         return self.unchanged_map_turns >= UNCHANGED_MAP_STALL_TURNS
 
+    def update_macro_progress(self, status: Mapping[str, Any]) -> int:
+        clock_fn = (
+            self._env.macro_clock
+            if self._env.macro_clock is not None
+            else self._env.turn_counter
+        )
+        clock = int(clock_fn() or 0)
+        turns, dirty = self.macro_progress.update(
+            status,
+            self._env.discovered_map_ids(),
+            clock,
+        )
+        if dirty:
+            self._env.on_dirty()
+        return turns
+
+    def is_macro_progress_stalled(self) -> bool:
+        return self.macro_progress.is_stalled()
+
+    def format_macro_progress_line(self, status: Mapping[str, Any]) -> str:
+        return self.macro_progress.format_line(status)
+
     def _nearby_untried_exits_line(
         self, status: Mapping[str, Any], x: Any, y: Any
     ) -> str:
-        if self.unchanged_map_turns < UNCHANGED_MAP_STALL_TURNS:
+        if not (self.is_unchanged_map_stalled() or self.is_macro_progress_stalled()):
             return ""
         exits = self._env.nearby_untried_exits(status, x, y)
         if not exits:
@@ -648,11 +1092,14 @@ class LoopDiagnostics:
         top = self._repeated_actions_summary()
         if top:
             parts.append(f"repeated actions: {top}")
-        line = "STALL TELEMETRY: " + " | ".join(parts)
+        lines = ["STALL TELEMETRY: " + " | ".join(parts)]
+        macro_line = self.format_macro_progress_line(status)
+        if macro_line:
+            lines.append(macro_line)
         nearby_line = self._nearby_untried_exits_line(status, x, y)
         if nearby_line:
-            return f"{line}\n{nearby_line}"
-        return line
+            lines.append(nearby_line)
+        return "\n".join(lines)
 
     def format_unchanged_map_stall_telemetry(
         self, status: Mapping[str, Any], x: Any, y: Any
@@ -670,11 +1117,34 @@ class LoopDiagnostics:
         top = self._repeated_actions_summary()
         if top:
             parts.append(f"repeated actions: {top}")
-        line = "STALL TELEMETRY: " + " | ".join(parts)
+        lines = ["STALL TELEMETRY: " + " | ".join(parts)]
+        macro_line = self.format_macro_progress_line(status)
+        if macro_line:
+            lines.append(macro_line)
         nearby_line = self._nearby_untried_exits_line(status, x, y)
         if nearby_line:
-            return f"{line}\n{nearby_line}"
-        return line
+            lines.append(nearby_line)
+        return "\n".join(lines)
+
+    def format_macro_progress_stall_telemetry(
+        self, status: Mapping[str, Any], x: Any, y: Any
+    ) -> str:
+        macro_line = self.format_macro_progress_line(status)
+        if not macro_line:
+            return ""
+        map_id = status.get("map_id")
+        map_name = status.get("map_name") or (
+            f"map {map_id}" if isinstance(map_id, int) else "unknown map"
+        )
+        parts = [f"{map_name} (map {map_id}) at ({x},{y})"]
+        top = self._repeated_actions_summary()
+        if top:
+            parts.append(f"repeated actions: {top}")
+        lines = ["STALL TELEMETRY: " + " | ".join(parts), macro_line]
+        nearby_line = self._nearby_untried_exits_line(status, x, y)
+        if nearby_line:
+            lines.append(nearby_line)
+        return "\n".join(lines)
 
     def mark_route_discovery(self) -> None:
         self.route_epoch += 1
