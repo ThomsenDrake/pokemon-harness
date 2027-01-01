@@ -494,7 +494,7 @@ def test_observation_active_menu_line_emitted_only_when_menu_open() -> None:
     with patch.object(agent, "state", return_value={"pokemon": yn_pokemon, "status": yn_status}):
         yn_text = agent._observation_text(yn_status)
     assert (
-        'ACTIVE MENU (yes_no, awaiting choice): cursor=0 ("YES") | items: YES, NO — A confirms highlighted, B cancels'
+        'ACTIVE MENU (yes_no, awaiting choice): cursor=0 ("YES") | items: YES, NO — UP/DOWN moves cursor, A confirms highlighted, B cancels'
         in yn_text
     )
 

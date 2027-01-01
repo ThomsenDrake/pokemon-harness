@@ -45,6 +45,9 @@ MAX_BATTLE_MOVE_CURSOR_STEPS = 8
 MAX_BATTLE_MOVE_ATTEMPTS = 2
 MAX_BATTLE_RESOLVE_POLLS = 32
 MAX_BATTLE_PARTY_CURSOR_STEPS = 12
+MAX_PARTY_CANCEL_B_PRESSES = 3
+MAX_PARTY_CANCEL_SETTLE_POLLS = 16
+MAX_PARTY_CANCEL_A_PRESSES = 4
 MAX_BATTLE_ITEM_SCROLL_STEPS = 48
 MAX_BATTLE_ITEM_CONFIRM_POLLS = 8
 BATTLE_TEXT_SETTLE_STEP_FRAMES = 10
@@ -2246,6 +2249,186 @@ class BattleController:
             result["error"] = error
         return result
 
+    def _is_optional_battle_party_menu_state(
+        self,
+        status: Mapping[str, Any],
+        pokemon: Mapping[str, Any],
+        menu: Mapping[str, Any] | None,
+        phase: str,
+    ) -> bool:
+        if phase in BATTLE_CHOICE_PHASES:
+            return False
+        if phase == "action_menu" and not self._battle_message_box_up(pokemon):
+            return False
+        if phase == "party_menu":
+            return True
+        if _is_battle_party_roster(
+            pokemon, menu, two_option_ready=self._env.two_option_menu_ready
+        ):
+            return True
+        if _battle_party_switch_submenu_index(pokemon, menu) is not None:
+            return True
+        if isinstance(menu, Mapping) and menu.get("kind") == "party":
+            return True
+        norm_text = _normalize_screen_text(status.get("screen_text"))
+        return bool(norm_text and _SWITCH_REJECT_RE.search(norm_text))
+
+    def _cancel_optional_battle_party_menu(
+        self,
+        *,
+        party_slot: int,
+        active_slot: int,
+        fallback_name: str,
+    ) -> dict[str, Any]:
+        self.battle_wipe_seen = False
+        self.run_confirmed = False
+        init_state = self._env.state()
+        init_status = init_state.get("status") or {}
+        self._note_live_enemy_hp(init_status)
+        self.note_battle_wipe(init_status)
+
+        b_presses = 0
+        while b_presses < MAX_PARTY_CANCEL_B_PRESSES:
+            if self._env.should_stop():
+                return self._switch_result(
+                    ok=False,
+                    party_slot=party_slot,
+                    switched_to=None,
+                    state=self._env.state(),
+                    error="stopped",
+                )
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            phase = self.battle_phase(state)
+            if not self._is_strictly_in_battle(status, pokemon) or phase in {
+                "ended",
+                "blackout",
+            }:
+                break
+            mine = active_battle_mon(status)
+            my_hp = mine.get("hp") if isinstance(mine, Mapping) else None
+            if not isinstance(my_hp, int) or my_hp <= 0:
+                break
+            menu = (
+                status.get("menu") if isinstance(status.get("menu"), Mapping) else None
+            )
+            if not self._is_optional_battle_party_menu_state(
+                status, pokemon, menu, phase
+            ):
+                break
+            self._press_battle("B")
+            b_presses += 1
+
+        a_presses = 0
+        static_polls = 0
+        prev_snapshot: tuple[Any, ...] | None = None
+        for _ in range(MAX_PARTY_CANCEL_SETTLE_POLLS):
+            if self._env.should_stop():
+                break
+            state, status, pokemon = self._state_and_status()
+            self.note_battle_wipe(status)
+            self._note_live_enemy_hp(status)
+            phase = self.battle_phase(state)
+            if not self._is_strictly_in_battle(status, pokemon) or phase in {
+                "ended",
+                "blackout",
+            }:
+                break
+            menu = (
+                status.get("menu") if isinstance(status.get("menu"), Mapping) else None
+            )
+            if self._is_optional_battle_party_menu_state(status, pokemon, menu, phase):
+                mine = active_battle_mon(status)
+                my_hp = mine.get("hp") if isinstance(mine, Mapping) else None
+                if (
+                    b_presses < MAX_PARTY_CANCEL_B_PRESSES
+                    and isinstance(my_hp, int)
+                    and my_hp > 0
+                ):
+                    self._press_battle("B")
+                    b_presses += 1
+                    prev_snapshot = None
+                    static_polls = 0
+                    continue
+                break
+            dialogue = self._battle_message_box_up(pokemon)
+            if phase == "action_menu" and not dialogue:
+                break
+            if phase in BATTLE_CHOICE_PHASES:
+                break
+            raw_text = status.get("screen_text")
+            text = raw_text if isinstance(raw_text, str) else ""
+            if (
+                "▼" in text
+                and not self._is_corroborated_battle_menu(state, status, pokemon)
+                and a_presses < MAX_PARTY_CANCEL_A_PRESSES
+            ):
+                self._press_battle("A")
+                a_presses += 1
+                prev_snapshot = None
+                static_polls = 0
+                continue
+            raw_battle = status.get("battle")
+            battle: Mapping[str, Any] = raw_battle if isinstance(raw_battle, Mapping) else {}
+            snapshot = (
+                phase,
+                text,
+                label_int(pokemon, "top_menu_y"),
+                label_int(pokemon, "top_menu_x"),
+                battle.get("enemy_species"),
+                battle.get("enemy_hp"),
+            )
+            if prev_snapshot == snapshot:
+                static_polls += 1
+                if static_polls >= 2:
+                    break
+            else:
+                prev_snapshot = snapshot
+                static_polls = 0
+            self._env.sequence([{"type": "wait", "frames": BATTLE_MENU_SETTLE_FRAMES}])
+
+        after_state, after_status, after_pk = self._state_and_status()
+        if (
+            self._env.eval_mode()
+            and not self._is_strictly_in_battle(after_status, after_pk)
+            and not self._is_settled_overworld_after_run(after_status, after_pk)
+        ):
+            self._drain_run_exit_wait_only()
+            after_state, after_status, after_pk = self._state_and_status()
+        self.note_battle_wipe(after_status)
+        self._note_live_enemy_hp(after_status)
+        after_phase = self.battle_phase(after_state)
+        after_menu = (
+            after_status.get("menu")
+            if isinstance(after_status.get("menu"), Mapping)
+            else None
+        )
+        if self._is_strictly_in_battle(
+            after_status, after_pk
+        ) and self._is_optional_battle_party_menu_state(
+            after_status, after_pk, after_menu, after_phase
+        ):
+            return self._switch_result(
+                ok=False,
+                party_slot=party_slot,
+                switched_to=None,
+                state=after_state,
+                error="could not cancel battle party menu",
+            )
+        result = self._switch_result(
+            ok=True,
+            party_slot=party_slot,
+            switched_to=None,
+            state=after_state,
+        )
+        result["switched"] = False
+        result["kept_active"] = True
+        result["via"] = "cancel_party_menu"
+        result["active_slot"] = active_slot
+        result["active_name"] = str(result.get("active_pokemon") or fallback_name)
+        return result
+
     def battle_switch(self, party_slot: int) -> dict[str, Any]:
         state = self._env.state()
         status = state.get("status") or {}
@@ -2322,11 +2505,26 @@ class BattleController:
         mine = active_battle_mon(status)
         my_hp = mine.get("hp") if isinstance(mine, Mapping) else None
         current_slot = active_party_slot(status, pokemon)
+        initial_menu = (
+            status.get("menu") if isinstance(status.get("menu"), Mapping) else None
+        )
         if (
             initial_phase != "faint_switch"
             and current_slot == party_slot
             and (my_hp is None or my_hp > 0)
         ):
+            if (
+                isinstance(my_hp, int)
+                and my_hp > 0
+                and self._is_optional_battle_party_menu_state(
+                    status, pokemon, initial_menu, initial_phase
+                )
+            ):
+                return self._cancel_optional_battle_party_menu(
+                    party_slot=party_slot,
+                    active_slot=party_slot,
+                    fallback_name=str(target_mon.get("species") or target_name),
+                )
             return self._switch_result(
                 ok=False,
                 party_slot=party_slot,
