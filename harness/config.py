@@ -404,6 +404,14 @@ class HarnessConfig:
                 source.get("POKEMON_HISTORY_TURNS", ""),
                 base.history_turns,
             ),
+            "battery_save_autoplay": _parse_bool(
+                source.get("POKEMON_BATTERY_SAVE_AUTOPLAY", ""),
+                base.battery_save_autoplay,
+            ),
+            "durable_memory": _parse_bool(
+                source.get("POKEMON_DURABLE_MEMORY", ""),
+                base.durable_memory,
+            ),
             "semantic_actions": _parse_bool(
                 source.get("POKEMON_SEMANTIC_ACTIONS", ""),
                 base.semantic_actions,
