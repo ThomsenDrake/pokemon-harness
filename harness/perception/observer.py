@@ -661,6 +661,13 @@ class ObserverEnv:
     format_unchanged_map_stall_telemetry: Callable[[dict[str, Any], Any, Any], str] = (
         lambda _status, _x, _y: ""
     )
+    update_macro_progress: Callable[[dict[str, Any]], int] = (
+        lambda _status: 0
+    )
+    is_macro_progress_stalled: Callable[[], bool] = lambda: False
+    format_macro_progress_stall_telemetry: Callable[[dict[str, Any], Any, Any], str] = (
+        lambda _status, _x, _y: ""
+    )
     format_circuit_breaker: Callable[[dict[str, Any], Any, Any], str] = (
         lambda _status, _x, _y: ""
     )
@@ -960,6 +967,7 @@ class ObservationBuilder:
             lines.append(f"KNOWN WALLS (from failed moves): {'; '.join(walls)}")
         if guidance_mode == "none":
             self._env.update_unchanged_map_stall(status)
+            self._env.update_macro_progress(status)
         emitted_stall_telemetry = False
         if not self._env.loop_count_paused(status):
             if self._env.is_looping(map_id, x, y):
@@ -1004,6 +1012,18 @@ class ObservationBuilder:
             )
             if unchanged_stall:
                 lines.append(unchanged_stall)
+                emitted_stall_telemetry = True
+        if (
+            guidance_mode == "none"
+            and not emitted_stall_telemetry
+            and not status.get("battle")
+            and self._env.is_macro_progress_stalled()
+        ):
+            macro_stall = self._env.format_macro_progress_stall_telemetry(
+                status, x, y
+            )
+            if macro_stall:
+                lines.append(macro_stall)
                 emitted_stall_telemetry = True
         route_loop_line = self._env.format_route_loop(status, x, y)
         if route_loop_line:

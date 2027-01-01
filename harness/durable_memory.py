@@ -51,6 +51,7 @@ DURABLE_KEYS = (
     "circuit_breaker",
     "map_transitions",
     "route_loop",
+    "macro_progress",
     "recent_events",
     "wild_battles",
     "recent_interactions",
@@ -425,6 +426,11 @@ def durable_payload(
         "route_loop": (
             history.get("route_loop") if isinstance(history.get("route_loop"), dict) else None
         ),
+        "macro_progress": (
+            history.get("macro_progress")
+            if isinstance(history.get("macro_progress"), dict)
+            else None
+        ),
         "recent_events": (
             history.get("recent_events") if isinstance(history.get("recent_events"), list) else []
         ),
@@ -536,6 +542,11 @@ def history_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         "route_loop": (
             payload.get("route_loop") if isinstance(payload.get("route_loop"), dict) else None
+        ),
+        "macro_progress": (
+            payload.get("macro_progress")
+            if isinstance(payload.get("macro_progress"), dict)
+            else None
         ),
         "recent_events": (
             payload.get("recent_events") if isinstance(payload.get("recent_events"), list) else []

@@ -268,6 +268,8 @@ class PokemonRunner(PokemonAgent):
                 status=lambda: self._status(),
                 position=lambda st: self._position(st),
                 turn_counter=lambda: int(self._turn_counter or 0),
+                macro_clock=self._failed_goto_clock,
+                discovered_map_ids=self._world_memory.visited_map_ids,
                 script_holds_movement=lambda pokemon=None: self._script_holds_movement(pokemon),
                 text_box_holds_control=lambda pokemon=None: self._text_box_holds_control(pokemon),
                 warp_in_progress=lambda pokemon=None: self._warp_in_progress(pokemon),
@@ -370,6 +372,13 @@ class PokemonRunner(PokemonAgent):
                 ),
                 is_unchanged_map_stalled=lambda: self._diagnostics.is_unchanged_map_stalled(),
                 format_unchanged_map_stall_telemetry=lambda st, x, y: self._diagnostics.format_unchanged_map_stall_telemetry(
+                    st, x, y
+                ),
+                update_macro_progress=lambda st: self._diagnostics.update_macro_progress(
+                    st
+                ),
+                is_macro_progress_stalled=lambda: self._diagnostics.is_macro_progress_stalled(),
+                format_macro_progress_stall_telemetry=lambda st, x, y: self._diagnostics.format_macro_progress_stall_telemetry(
                     st, x, y
                 ),
                 format_circuit_breaker=lambda st, x, y: self._format_circuit_breaker(
