@@ -1734,19 +1734,11 @@ class WorkingMemory:
                 if resolved_op == "replace" and not cleaned_text:
                     return {"error": "replace requires note_text"}
                 if resolved_op == "replace":
-                    target = active[index - 1]
-                    record_at = next(
-                        i for i, item in enumerate(self.note_records) if item is target
-                    )
-                    updated = [dict(item) for item in self.note_records]
-                    updated[record_at] = self.new_note_record(cleaned_text)
-                    active_joined = "\n".join(
-                        item["text"] for item in updated if not record_is_archived(item)
-                    ).strip()
-                    if len(active_joined) > MAX_NOTES_CHARS:
+                    if len(cleaned_text) > MAX_NOTES_CHARS:
                         return {
                             "error": (
-                                f"replacement exceeds the {MAX_NOTES_CHARS}-character note cap"
+                                f"replacement note ({len(cleaned_text)} chars) exceeds the "
+                                f"{MAX_NOTES_CHARS}-character note cap"
                             )
                         }
             else:
@@ -1772,9 +1764,45 @@ class WorkingMemory:
             )
             if resolved_op == "replace":
                 cleaned_text = normalize_note_text(note_text or "")
+                other_active: list[tuple[int, int, dict[str, Any]]] = []
+                active_idx = 0
+                for pos, item in enumerate(self.note_records):
+                    if record_is_archived(item):
+                        continue
+                    active_idx += 1
+                    if pos != record_at:
+                        other_active.append((active_idx, pos, item))
                 self.note_records[record_at] = self.new_note_record(cleaned_text)
+                archived_indices: list[int] = []
+
+                def _active_joined_len() -> int:
+                    return len(
+                        "\n".join(
+                            str(item.get("text") or "")
+                            for item in self.note_records
+                            if not record_is_archived(item)
+                        ).strip()
+                    )
+
+                if _active_joined_len() > MAX_NOTES_CHARS:
+                    other_active.sort(
+                        key=lambda entry: (
+                            entry[2]["turn"]
+                            if isinstance(entry[2].get("turn"), int)
+                            else -1,
+                            entry[0],
+                        )
+                    )
+                    for active_pos, rec_pos, _item in other_active:
+                        if _active_joined_len() <= MAX_NOTES_CHARS:
+                            break
+                        self.note_records[rec_pos]["archived"] = True
+                        archived_indices.append(active_pos)
                 self.commit_note_records()
                 note_result = {"replaced": index}
+                if archived_indices:
+                    note_result["archived_count"] = len(archived_indices)
+                    note_result["archived_indices"] = archived_indices
             else:
                 del self.note_records[record_at]
                 self.commit_note_records()

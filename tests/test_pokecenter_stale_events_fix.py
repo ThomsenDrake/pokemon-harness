@@ -356,7 +356,7 @@ def test_fix1_and_fix2_observation_text_in_viridian_pokecenter_live_bug_scenario
     assert "Party HP and PP fully restored" not in obs
     assert "INTERACTION REPEAT:" not in obs
     assert (
-        'ACTIVE MENU (yes_no, awaiting choice): cursor=0 ("HEAL") | items: HEAL, CANCEL — A confirms highlighted, B cancels'
+        'ACTIVE MENU (yes_no, awaiting choice): cursor=0 ("HEAL") | items: HEAL, CANCEL — UP/DOWN moves cursor, A confirms highlighted, B cancels'
         in obs
     )
 
@@ -372,7 +372,7 @@ def test_fix2_format_active_menu_line_yes_no_vs_other_menus() -> None:
     )
     assert (
         yn
-        == 'ACTIVE MENU (yes_no, awaiting choice): cursor=1 ("CANCEL") | items: HEAL, CANCEL — A confirms highlighted, B cancels'
+        == 'ACTIVE MENU (yes_no, awaiting choice): cursor=1 ("CANCEL") | items: HEAL, CANCEL — UP/DOWN moves cursor, A confirms highlighted, B cancels'
     )
 
     start = format_active_menu_line(

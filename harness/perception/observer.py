@@ -187,7 +187,23 @@ def sprite_observation_label(obj: Mapping[str, Any]) -> str:
     return "object"
 
 
-def format_active_menu_line(menu: Mapping[str, Any] | None) -> str | None:
+def _active_battle_mon_alive(status: Mapping[str, Any]) -> bool:
+    battle = status.get("battle")
+    if not isinstance(battle, Mapping):
+        return False
+    mine = battle.get("my")
+    if not isinstance(mine, Mapping):
+        return False
+    hp = mine.get("hp")
+    return isinstance(hp, int) and hp > 0
+
+
+def format_active_menu_line(
+    menu: Mapping[str, Any] | None,
+    *,
+    in_battle: bool = False,
+    active_battle_mon_alive: bool | None = None,
+) -> str | None:
     if not isinstance(menu, Mapping):
         return None
     kind = str(menu.get("kind") or "menu").strip() or "menu"
@@ -214,7 +230,13 @@ def format_active_menu_line(menu: Mapping[str, Any] | None) -> str | None:
         return (
             "ACTIVE MENU (yes_no, awaiting choice): "
             + " | ".join(parts)
-            + " — A confirms highlighted, B cancels"
+            + " — UP/DOWN moves cursor, A confirms highlighted, B cancels"
+        )
+    if kind == "party" and in_battle and active_battle_mon_alive is True:
+        return (
+            "ACTIVE MENU (party): "
+            + " | ".join(parts)
+            + " — B cancels and keeps active Pokemon"
         )
     return f"ACTIVE MENU ({kind}): " + " | ".join(parts)
 
@@ -746,7 +768,18 @@ class ObservationBuilder:
             or menu.get("kind") == "yes_no"
             or two_option_menu_ready(dict(pokemon))
         ):
-            menu_line = format_active_menu_line(menu)
+            in_battle = (
+                control == "BATTLE"
+                or bool(status.get("battle"))
+                or bool(pokemon.get("in_battle"))
+            )
+            menu_line = format_active_menu_line(
+                menu,
+                in_battle=in_battle,
+                active_battle_mon_alive=_active_battle_mon_alive(status)
+                if in_battle
+                else None,
+            )
             if menu_line:
                 lines.append(menu_line)
         last_input = self._env.last_input_line()

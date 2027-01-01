@@ -20,6 +20,7 @@ from harness.actions.battle import (
     two_option_menu_ready,
 )
 from harness.actions.navigation import script_holds_movement
+from harness.actions.pathfinding import solid_goto_tile
 from harness.memory.world import DELTA
 from harness.perception.observer import resolve_in_front
 
@@ -1197,7 +1198,19 @@ class RawActionController:
             ):
                 abort_reason = "dialogue or menu opened during approach"
             elif not is_adjacent_facing:
-                abort_reason = "could not reach an adjacent tile facing target"
+                if (
+                    mid_map == before_map
+                    and isinstance(mx, int)
+                    and isinstance(my, int)
+                    and (mx, my) == (tx, ty)
+                    and not solid_goto_tile(mid_status, tx, ty)
+                ):
+                    abort_reason = (
+                        f"({tx},{ty}) is a walkable floor tile you are standing on, "
+                        "not an adjacent interactable target"
+                    )
+                else:
+                    abort_reason = "could not reach an adjacent tile facing target"
 
             if abort_reason is not None:
                 return self._interact_payload(
