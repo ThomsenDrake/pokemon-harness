@@ -72,6 +72,8 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     "font_loaded": ("wFontLoaded",),
     "walk_counter": ("wWalkCounter",),
     "sprites_enabled": ("wUpdateSpritesEnabled",),
+    "heal_oam_y": ("wShadowOAMSprite33YCoord", "wShadowOAMSprite33"),
+    "heal_oam_tile": ("wShadowOAMSprite33TileID",),
     "status_flags1": ("wStatusFlags1", "wd728"),
     "status_flags3": ("wStatusFlags3",),
     "status_flags4": ("wStatusFlags4",),
@@ -95,6 +97,11 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
 }
 
 
+HEAL_OAM_SPRITE_INDEX = 33
+OAM_ENTRY_SIZE = 4
+OAM_TILE_OFFSET = 2
+
+
 def read_pokemon_labels(symbols: SymbolMap, read_byte) -> dict[str, int | None]:
     values: dict[str, int | None] = {}
     for field, candidates in POKEMON_LABEL_CANDIDATES.items():
@@ -106,4 +113,25 @@ def read_pokemon_labels(symbols: SymbolMap, read_byte) -> dict[str, int | None]:
             values[field] = int(read_byte(address))
         except Exception:
             values[field] = None
+    if values.get("heal_oam_y") is None or values.get("heal_oam_tile") is None:
+        sprite33_addr = symbols.address(
+            "wShadowOAMSprite33", "wShadowOAMSprite33YCoord"
+        )
+        if sprite33_addr is None:
+            oam_base = symbols.address("wShadowOAM", "wOAMBuffer")
+            if oam_base is not None:
+                sprite33_addr = oam_base + HEAL_OAM_SPRITE_INDEX * OAM_ENTRY_SIZE
+        if sprite33_addr is not None:
+            if values.get("heal_oam_y") is None:
+                try:
+                    values["heal_oam_y"] = int(read_byte(sprite33_addr))
+                except Exception:
+                    values["heal_oam_y"] = None
+            if values.get("heal_oam_tile") is None:
+                try:
+                    values["heal_oam_tile"] = int(
+                        read_byte(sprite33_addr + OAM_TILE_OFFSET)
+                    )
+                except Exception:
+                    values["heal_oam_tile"] = None
     return values

@@ -293,6 +293,7 @@ class PokemonRunner(PokemonAgent):
                 clear_run_confirmed=self._clear_run_confirmed,
                 on_dirty=self._mark_durable_dirty,
                 clock_hm=lambda: time.strftime("%H:%M"),
+                turn_counter=lambda: self._failed_goto_clock(),
                 lock=self._lock,
             )
         )
@@ -388,6 +389,9 @@ class PokemonRunner(PokemonAgent):
                 ),
                 last_input_line=lambda: self._last_input_line,
                 format_interaction_lines=lambda: self._format_interaction_lines(),
+                format_interaction_lines_for_map=lambda map_id: self._format_interaction_lines(
+                    map_id
+                ),
                 goto_history_outcome=lambda result: self._goto_history_outcome(result),
                 include_cut_trees=self._include_cut_trees,
             )
@@ -1482,11 +1486,11 @@ class PokemonRunner(PokemonAgent):
     def _format_interaction_record(self, record: dict[str, Any]) -> str:
         return format_interaction_record(record)
 
-    def _format_interaction_repeat(self) -> str:
-        return self._interactions.format_interaction_repeat()
+    def _format_interaction_repeat(self, current_map_id: Any = None) -> str:
+        return self._interactions.format_interaction_repeat(current_map_id)
 
-    def _format_interaction_lines(self) -> list[str]:
-        return self._interactions.format_interaction_lines()
+    def _format_interaction_lines(self, current_map_id: Any = None) -> list[str]:
+        return self._interactions.format_interaction_lines(current_map_id)
 
     def _identity_at_tile(self, status: dict[str, Any], tx: int, ty: int) -> str:
         return identity_at_tile(status, tx, ty)

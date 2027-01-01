@@ -210,6 +210,12 @@ def format_active_menu_line(menu: Mapping[str, Any] | None) -> str | None:
         if len(items) > 8:
             shown += ", ..."
         parts.append(f"items: {shown}")
+    if kind == "yes_no":
+        return (
+            "ACTIVE MENU (yes_no, awaiting choice): "
+            + " | ".join(parts)
+            + " — A confirms highlighted, B cancels"
+        )
     return f"ACTIVE MENU ({kind}): " + " | ".join(parts)
 
 
@@ -674,6 +680,7 @@ class ObserverEnv:
     )
     last_input_line: Callable[[], str | None] = lambda: None
     format_interaction_lines: Callable[[], list[str]] = lambda: []
+    format_interaction_lines_for_map: Callable[[Any], list[str]] | None = None
     goto_history_outcome: Callable[[dict[str, Any]], str] = goto_history_outcome
     include_cut_trees: Callable[[], bool] = lambda: False
 
@@ -738,7 +745,12 @@ class ObservationBuilder:
         last_input = self._env.last_input_line()
         if last_input:
             lines.append(last_input)
-        lines.extend(self._env.format_interaction_lines())
+        if self._env.format_interaction_lines_for_map is not None:
+            lines.extend(
+                self._env.format_interaction_lines_for_map(status.get("map_id"))
+            )
+        else:
+            lines.extend(self._env.format_interaction_lines())
         return lines
 
     def perception_log_fields(self, status: dict[str, Any]) -> dict[str, Any]:

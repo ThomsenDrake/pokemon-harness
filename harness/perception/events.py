@@ -23,6 +23,76 @@ MAX_SHOWN_INTERACTIONS = 4
 INTERACTION_REPEAT_TIERS = (2, 3, 5, 8)
 TILE_IN_FRONT = re.compile(r"^tile \(\d+,\d+\)$")
 IN_FRONT_AT = re.compile(r"^(.*) at \((-?\d+),(-?\d+)\)$")
+_RECENT_EVENT_LINE_RE = re.compile(r"^(\d{2}:\d{2})(?:\s+\[T(\d+)\])?\s+(.*)$")
+_HEAL_EVENT_RE = re.compile(r"^Party HP( and PP)? fully restored\b")
+
+
+def _split_recent_event_line(line: str) -> tuple[str | None, int | None, str]:
+    match = _RECENT_EVENT_LINE_RE.match(line)
+    if not match:
+        return None, None, line
+    clock = match.group(1)
+    turn_raw = match.group(2)
+    turn = int(turn_raw) if turn_raw is not None else None
+    return clock, turn, match.group(3)
+
+
+def _party_hp_pp_full_status(
+    status: Mapping[str, Any] | None,
+) -> tuple[bool | None, bool | None]:
+    if not isinstance(status, Mapping) or "party" not in status:
+        return None, None
+    party = real_party(status)
+    if not party:
+        return None, None
+    hp_full = True
+    pp_full = True
+    for mon in party:
+        hp = mon.get("hp")
+        max_hp = mon.get("max_hp")
+        if isinstance(hp, int) and isinstance(max_hp, int) and max_hp > 0:
+            if hp < max_hp:
+                hp_full = False
+        for move in mon.get("moves") or []:
+            if not isinstance(move, Mapping):
+                continue
+            pp = move.get("pp")
+            max_pp = move.get("max_pp")
+            if isinstance(pp, int):
+                if isinstance(max_pp, int) and max_pp > 0 and pp < max_pp:
+                    pp_full = False
+                elif pp == 0:
+                    pp_full = False
+    return hp_full, pp_full
+
+
+def _is_stale_heal_event(
+    line: str,
+    hp_full: bool | None,
+    pp_full: bool | None,
+) -> bool:
+    if hp_full is None and pp_full is None:
+        return False
+    _clock, _turn, body = _split_recent_event_line(line)
+    match = _HEAL_EVENT_RE.match(body)
+    if not match:
+        return False
+    includes_pp = bool(match.group(1))
+    if hp_full is False:
+        return True
+    if includes_pp and pp_full is False:
+        return True
+    return False
+
+
+def _format_recent_event_for_display(line: str, current_turn: int) -> str:
+    clock, event_turn, body = _split_recent_event_line(line)
+    if clock is None or event_turn is None:
+        return line
+    if current_turn > 0 and current_turn >= event_turn:
+        age = current_turn - event_turn
+        return f"{clock} [T{event_turn}, {age}t ago] {body}"
+    return f"{clock} [T{event_turn}] {body}"
 
 
 def bag_counts(status: Mapping[str, Any]) -> dict[str, int]:
@@ -510,8 +580,14 @@ def format_interaction_record(record: Mapping[str, Any]) -> str:
     )
 
 
-def format_interaction_repeat(note: Mapping[str, Any] | None) -> str:
+def format_interaction_repeat(
+    note: Mapping[str, Any] | None,
+    *,
+    current_map_id: Any = None,
+) -> str:
     if not note:
+        return ""
+    if current_map_id is not None and note.get("map_id") != current_map_id:
         return ""
     streak = int(note.get("streak") or 0)
     total = int(note.get("total") or streak)
@@ -702,6 +778,7 @@ class EventTrackerEnv:
     clear_run_confirmed: Callable[[], None] = lambda: None
     on_dirty: Callable[[], None] = lambda: None
     clock_hm: Callable[[], str] = lambda: time.strftime("%H:%M")
+    turn_counter: Callable[[], int] = lambda: 0
     lock: ContextManager[Any] | None = None
 
 
@@ -730,12 +807,28 @@ class EventTracker:
         self.wild_battles = parse_wild_battles(data.get("wild_battles"))
         self.event_prev = None
 
+    def _current_turn(self) -> int:
+        raw_turn = self._env.turn_counter()
+        if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn > 0:
+            return raw_turn
+        return 0
+
     def append_recent_event(self, text: str) -> None:
         clock = self._env.clock_hm()
-        body = text.strip()[: MAX_RECENT_EVENT_CHARS - 6]
-        line = f"{clock} {body}"
-        if self.recent_events and self.recent_events[-1].split(" ", 1)[-1] == body:
-            return
+        turn = self._current_turn()
+        prefix = f"{clock} [T{turn}] " if turn > 0 else f"{clock} "
+        body = text.strip()[: max(1, MAX_RECENT_EVENT_CHARS - len(prefix))]
+        line = f"{prefix}{body}"
+        if self.recent_events:
+            _prev_clock, _prev_turn, prev_body = _split_recent_event_line(
+                self.recent_events[-1]
+            )
+            if prev_body == body:
+                if self.recent_events[-1] == line:
+                    return
+                self.recent_events[-1] = line
+                self._env.on_dirty()
+                return
         self.recent_events.append(line)
         self.recent_events = self.recent_events[-MAX_RECENT_EVENTS:]
         self._env.on_dirty()
@@ -795,13 +888,26 @@ class EventTracker:
         current = event_snapshot(status, x, y)
         previous = self.event_prev
         self.event_prev = current
-        if previous is None:
-            return
-        events, wild_changed = self.events_from_transition(previous, current)
-        if not events and not wild_changed:
+        hp_full, pp_full = _party_hp_pp_full_status(status)
+        stale_present = any(
+            _is_stale_heal_event(line, hp_full, pp_full)
+            for line in self.recent_events
+        )
+        events: list[str] = []
+        wild_changed = False
+        if previous is not None:
+            events, wild_changed = self.events_from_transition(previous, current)
+        if not events and not wild_changed and not stale_present:
             return
         lock_ctx = self._env.lock if self._env.lock is not None else nullcontext()
         with lock_ctx:
+            if stale_present:
+                self.recent_events = [
+                    line
+                    for line in self.recent_events
+                    if not _is_stale_heal_event(line, hp_full, pp_full)
+                ]
+                self._env.on_dirty()
             for text in events:
                 self.append_recent_event(text)
             if wild_changed:
@@ -811,7 +917,12 @@ class EventTracker:
         self, status: Mapping[str, Any] | None = None
     ) -> list[str]:
         status = status or {}
-        events = list(self.recent_events[-MAX_RECENT_EVENTS:])
+        hp_full, pp_full = _party_hp_pp_full_status(status)
+        events = [
+            line
+            for line in self.recent_events[-MAX_RECENT_EVENTS:]
+            if not _is_stale_heal_event(line, hp_full, pp_full)
+        ]
         if not events:
             return []
         recent = events[-RECENT_EVENT_RECENT_COUNT:]
@@ -820,10 +931,12 @@ class EventTracker:
             for line in events[:-RECENT_EVENT_RECENT_COUNT]
             if event_mentions_map(line, status)
         ]
+        current_turn = self._current_turn()
         shown: list[str] = []
         for line in older + recent:
-            if line not in shown:
-                shown.append(line)
+            formatted = _format_recent_event_for_display(line, current_turn)
+            if formatted not in shown:
+                shown.append(formatted)
         return shown
 
 
@@ -846,6 +959,7 @@ class InteractionTracker:
         self.interaction_empty_streaks: dict[str, int] = {}
         self.interaction_totals: dict[str, int] = {}
         self.interaction_repeat_note: dict[str, Any] | None = None
+        self._interaction_repeat_by_map: dict[Any, dict[str, Any]] = {}
 
     def clear(self) -> None:
         self.last_input_line = None
@@ -854,6 +968,7 @@ class InteractionTracker:
         self.interaction_empty_streaks = {}
         self.interaction_totals = {}
         self.interaction_repeat_note = None
+        self._interaction_repeat_by_map = {}
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -883,6 +998,30 @@ class InteractionTracker:
         self.interaction_repeat_note = parse_interaction_repeat(
             data.get("interaction_repeat")
         )
+        self._interaction_repeat_by_map = {}
+        for record in self.recent_interactions:
+            map_id = record.get("map_id")
+            if map_id is None:
+                continue
+            ident = str(record.get("target_id") or record.get("target") or "")
+            key = interaction_key(map_id, ident)
+            streak = int(self.interaction_empty_streaks.get(key, 0))
+            if streak >= 2:
+                total = int(self.interaction_totals.get(key, streak))
+                self._interaction_repeat_by_map[map_id] = {
+                    "target": record["target"],
+                    "target_id": ident,
+                    "map_id": map_id,
+                    "streak": streak,
+                    "total": total if total >= streak else streak,
+                }
+        if (
+            self.interaction_repeat_note is not None
+            and self.interaction_repeat_note.get("map_id") is not None
+        ):
+            self._interaction_repeat_by_map[self.interaction_repeat_note["map_id"]] = dict(
+                self.interaction_repeat_note
+            )
 
     def last_input_result_bits(
         self, name: str, result: dict[str, Any] | None
@@ -958,27 +1097,31 @@ class InteractionTracker:
         self.note_interaction_repeat(record)
 
     def note_interaction_repeat(self, record: Mapping[str, Any]) -> None:
+        map_id = record.get("map_id")
         ident = str(record.get("target_id") or record.get("target") or "")
-        key = interaction_key(record.get("map_id"), ident)
+        key = interaction_key(map_id, ident)
         total = int(self.interaction_totals.get(key, 0)) + 1
         self.interaction_totals[key] = total
         if record.get("empty"):
             streak = int(self.interaction_empty_streaks.get(key, 0)) + 1
             self.interaction_empty_streaks[key] = streak
             if streak >= 2:
-                self.interaction_repeat_note = {
+                repeat_note = {
                     "target": record["target"],
                     "target_id": ident,
-                    "map_id": record.get("map_id"),
+                    "map_id": map_id,
                     "streak": streak,
                     "total": total,
                 }
+                self.interaction_repeat_note = repeat_note
+                if map_id is not None:
+                    self._interaction_repeat_by_map[map_id] = dict(repeat_note)
                 if streak in INTERACTION_REPEAT_TIERS or streak > 8:
                     self._env.emit_safe(
                         "interaction_repeat",
                         {
                             "target": record["target"],
-                            "map_id": record.get("map_id"),
+                            "map_id": map_id,
                             "tx": record.get("tx"),
                             "ty": record.get("ty"),
                             "streak": streak,
@@ -994,8 +1137,13 @@ class InteractionTracker:
         note_id = ""
         if note:
             note_id = str(note.get("target_id") or note.get("target") or "")
-        if note and note_id == ident and note.get("map_id") == record.get("map_id"):
+        if note and note_id == ident and note.get("map_id") == map_id:
             self.interaction_repeat_note = None
+        map_note = self._interaction_repeat_by_map.get(map_id) if map_id is not None else None
+        if map_note is not None:
+            map_note_id = str(map_note.get("target_id") or map_note.get("target") or "")
+            if map_note_id == ident:
+                self._interaction_repeat_by_map.pop(map_id, None)
 
     def update_interaction(
         self,
@@ -1073,16 +1221,29 @@ class InteractionTracker:
         if not interaction_held(after) and not after.get("battle"):
             self.complete_open_interaction()
 
-    def format_interaction_repeat(self) -> str:
-        return format_interaction_repeat(self.interaction_repeat_note)
+    def format_interaction_repeat(self, current_map_id: Any = None) -> str:
+        if current_map_id is None:
+            return format_interaction_repeat(self.interaction_repeat_note)
+        note = self.interaction_repeat_note
+        if note is not None and note.get("map_id") == current_map_id:
+            return format_interaction_repeat(note, current_map_id=current_map_id)
+        map_note = self._interaction_repeat_by_map.get(current_map_id)
+        if map_note is not None:
+            ident = str(map_note.get("target_id") or map_note.get("target") or "")
+            key = interaction_key(current_map_id, ident)
+            if int(self.interaction_empty_streaks.get(key, 0)) >= 2:
+                return format_interaction_repeat(
+                    map_note, current_map_id=current_map_id
+                )
+        return ""
 
-    def format_interaction_lines(self) -> list[str]:
+    def format_interaction_lines(self, current_map_id: Any = None) -> list[str]:
         lines: list[str] = []
         recent = self.recent_interactions[-MAX_SHOWN_INTERACTIONS:]
         if recent:
             lines.append("RECENT INTERACTIONS:")
             lines.extend(format_interaction_record(item) for item in recent)
-        repeat = self.format_interaction_repeat()
+        repeat = self.format_interaction_repeat(current_map_id=current_map_id)
         if repeat:
             lines.append(repeat)
         return lines

@@ -34,6 +34,11 @@ INTERACT_SETTLE_STEP_FRAMES = 10
 INTERACT_SETTLE_MAX_POLLS = 15
 EMPTY_TRANSITION_STEP_FRAMES = 20
 EMPTY_TRANSITION_MAX_POLLS = 30
+SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES = 20
+SCRIPTED_DIALOGUE_DRAIN_MAX_POLLS = 25
+SPRITES_UPDATE_SUSPENDED = 0xFF
+HEALING_MACHINE_OAM_HIDDEN_Y = 0xA0
+HEALING_MACHINE_MONITOR_TILE = 0x7C
 POST_DIALOGUE_CLOSE_SETTLE_STEP_FRAMES = 10
 POST_DIALOGUE_CLOSE_SETTLE_POLLS = 2
 DEFAULT_WAIT_FRAMES = 30
@@ -406,6 +411,109 @@ def _settle_dialogue_text_fn(
     return state, status
 
 
+def _is_healing_machine_active(pk_dict: Mapping[str, Any]) -> bool:
+    sprites_enabled = pk_dict.get("sprites_enabled")
+    if (
+        not isinstance(sprites_enabled, int)
+        or sprites_enabled != SPRITES_UPDATE_SUSPENDED
+    ):
+        return False
+    oam_y = pk_dict.get("heal_oam_y")
+    oam_tile = pk_dict.get("heal_oam_tile")
+    return (
+        isinstance(oam_y, int)
+        and 0 < oam_y < HEALING_MACHINE_OAM_HIDDEN_Y
+        and isinstance(oam_tile, int)
+        and oam_tile == HEALING_MACHINE_MONITOR_TILE
+    )
+
+
+def _is_scripted_dialogue_animation(
+    state: Mapping[str, Any],
+    st_dict: Mapping[str, Any],
+    pk_dict: Mapping[str, Any],
+) -> bool:
+    ctrl, text = _extract_control_and_text(st_dict, pk_dict)
+    if not text.strip() or "▼" in text:
+        return False
+    if _is_in_battle_state(st_dict, pk_dict):
+        return False
+    if _has_active_menu_cursor(state, st_dict, pk_dict, text):
+        return False
+    if ctrl != "DIALOGUE":
+        return False
+    return script_holds_movement(pk_dict) or _is_healing_machine_active(pk_dict)
+
+
+def _drain_scripted_dialogue_fn(
+    state_fn: Callable[[], dict[str, Any]],
+    status_fn: Callable[[], dict[str, Any]],
+    sequence_fn: Callable[[list[dict[str, Any]]], Any],
+    should_stop_fn: Callable[[], bool],
+    state: dict[str, Any],
+    status: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    pokemon_raw = state.get("pokemon")
+    pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+    if should_stop_fn() or not _is_scripted_dialogue_animation(state, status, pk):
+        return state, status
+
+    _ctrl, raw_initial = _extract_control_and_text(status, pk)
+    initial_text = raw_initial.strip()
+    prev_frame = _extract_frame(state, status)
+    no_frame_polls = 0
+    unlocked_grace = False
+    for _ in range(SCRIPTED_DIALOGUE_DRAIN_MAX_POLLS):
+        if should_stop_fn():
+            break
+        sequence_fn([{"type": "wait", "frames": SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES}])
+        state = state_fn()
+        status_raw = state.get("status")
+        status = (
+            dict(status_raw)
+            if isinstance(status_raw, Mapping)
+            else status_fn()
+        )
+        pokemon_raw = state.get("pokemon")
+        pk = dict(pokemon_raw) if isinstance(pokemon_raw, Mapping) else {}
+        ctrl, cur_text = _extract_control_and_text(status, pk)
+        if "▼" in cur_text:
+            break
+        if _is_in_battle_state(status, pk):
+            break
+        if _has_active_menu_cursor(state, status, pk, cur_text):
+            break
+        if ctrl != "DIALOGUE":
+            break
+        if cur_text.strip() != initial_text:
+            break
+        if not _is_scripted_dialogue_animation(state, status, pk):
+            if unlocked_grace:
+                break
+            unlocked_grace = True
+        else:
+            unlocked_grace = False
+        cur_frame = _extract_frame(state, status)
+        if cur_frame is not None:
+            if prev_frame is not None and cur_frame == prev_frame:
+                break
+            prev_frame = cur_frame
+            no_frame_polls = 0
+        else:
+            no_frame_polls += 1
+            if no_frame_polls >= 2:
+                break
+
+    if _is_empty_transition(state, status):
+        state, status, _exhausted = _drain_empty_transition_tracked_fn(
+            state_fn, status_fn, sequence_fn, should_stop_fn, state, status
+        )
+    state, status = _settle_dialogue_text_fn(
+        state_fn, status_fn, sequence_fn, should_stop_fn, state, status
+    )
+    return state, status
+
+
 def drain_and_settle_wait_only(
     state_fn: Callable[[], dict[str, Any]],
     status_fn: Callable[[], dict[str, Any]],
@@ -436,6 +544,9 @@ def drain_and_settle_wait_only(
         state, status = _settle_dialogue_text_fn(
             state_fn, status_fn, sequence_fn, should_stop_fn, state, status
         )
+    state, status = _drain_scripted_dialogue_fn(
+        state_fn, status_fn, sequence_fn, should_stop_fn, state, status
+    )
     return state, status
 
 
