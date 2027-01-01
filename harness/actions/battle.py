@@ -47,6 +47,7 @@ MAX_BATTLE_RESOLVE_POLLS = 32
 MAX_BATTLE_PARTY_CURSOR_STEPS = 12
 MAX_PARTY_CANCEL_B_PRESSES = 3
 MAX_PARTY_CANCEL_SETTLE_POLLS = 16
+MAX_PARTY_CANCEL_STATIC_POLLS = 8
 MAX_PARTY_CANCEL_A_PRESSES = 4
 MAX_BATTLE_ITEM_SCROLL_STEPS = 48
 MAX_BATTLE_ITEM_CONFIRM_POLLS = 8
@@ -2258,20 +2259,34 @@ class BattleController:
     ) -> bool:
         if phase in BATTLE_CHOICE_PHASES:
             return False
-        if phase == "action_menu" and not self._battle_message_box_up(pokemon):
+        action_menu_live = (
+            not self._battle_message_box_up(pokemon)
+            or (isinstance(menu, Mapping) and menu.get("kind") == "battle_action")
+        )
+        if phase == "action_menu" and action_menu_live:
             return False
-        if phase == "party_menu":
-            return True
-        if _is_battle_party_roster(
-            pokemon, menu, two_option_ready=self._env.two_option_menu_ready
-        ):
-            return True
-        if _battle_party_switch_submenu_index(pokemon, menu) is not None:
-            return True
-        if isinstance(menu, Mapping) and menu.get("kind") == "party":
-            return True
         norm_text = _normalize_screen_text(status.get("screen_text"))
-        return bool(norm_text and _SWITCH_REJECT_RE.search(norm_text))
+        if norm_text and _SWITCH_REJECT_RE.search(norm_text):
+            return True
+        if "menu" in status:
+            if isinstance(menu, Mapping) and menu:
+                if menu.get("kind") == "party":
+                    return True
+                items = menu.get("items")
+                if isinstance(items, list) and any(
+                    isinstance(item, str) and item.strip().upper() == "SWITCH"
+                    for item in items
+                ):
+                    return True
+            return False
+        if self._battle_message_box_up(pokemon):
+            return False
+        return (
+            _is_battle_party_roster(
+                pokemon, None, two_option_ready=self._env.two_option_menu_ready
+            )
+            or _battle_party_switch_submenu_index(pokemon, None) is not None
+        )
 
     def _cancel_optional_battle_party_menu(
         self,
@@ -2353,7 +2368,11 @@ class BattleController:
                     continue
                 break
             dialogue = self._battle_message_box_up(pokemon)
-            if phase == "action_menu" and not dialogue:
+            action_menu_live = (
+                not dialogue
+                or (isinstance(menu, Mapping) and menu.get("kind") == "battle_action")
+            )
+            if phase == "action_menu" and action_menu_live:
                 break
             if phase in BATTLE_CHOICE_PHASES:
                 break
@@ -2381,7 +2400,7 @@ class BattleController:
             )
             if prev_snapshot == snapshot:
                 static_polls += 1
-                if static_polls >= 2:
+                if static_polls >= MAX_PARTY_CANCEL_STATIC_POLLS:
                     break
             else:
                 prev_snapshot = snapshot

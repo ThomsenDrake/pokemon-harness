@@ -330,6 +330,88 @@ def test_fix1_battle_switch_active_slot_cancels_shift_party_menu_and_settles() -
     assert sim.presses == ["B"]
 
 
+def test_fix1_battle_switch_shift_cancel_handles_stale_wram_and_sendout_cry_static_polls() -> None:
+    wait_calls = 0
+
+    def _stale_sendout_state() -> dict[str, Any]:
+        st = _gen1_battle_state(
+            phase_kind="party",
+            active_hp=80,
+            top_y=BATTLE_PARTY_MENU_Y,
+            top_x=BATTLE_PARTY_MENU_X,
+            text_state=TEXT_BOX_MESSAGE,
+            screen_text="SAILOR sent out VOLTORB!",
+        )
+        st["status"]["menu"] = None
+        return st
+
+    def on_button(btn: str, _cur: dict[str, Any], _n: int) -> dict[str, Any] | None:
+        assert btn == "B"
+        return _stale_sendout_state()
+
+    def on_wait(_frames: int, cur: dict[str, Any], _n: int) -> dict[str, Any] | None:
+        nonlocal wait_calls
+        wait_calls += 1
+        if wait_calls >= 7:
+            return _gen1_battle_state(
+                phase_kind="action",
+                active_hp=80,
+                top_y=BATTLE_ACTION_MENU_Y,
+                top_x=BATTLE_ACTION_MENU_LEFT_X,
+                text_state=0,
+                screen_text="",
+            )
+        return cur
+
+    sim = _ScriptedBattleSim(
+        _gen1_battle_state(phase_kind="party", active_hp=80),
+        on_button=on_button,
+        on_wait=on_wait,
+    )
+    res = _battle_ctrl(sim, eval_mode=True).battle_switch(1)
+    assert sim.presses == ["B"]
+    assert res["ok"] is True
+    assert res["switched"] is False
+    assert res["kept_active"] is True
+    assert res["via"] == "cancel_party_menu"
+    assert res["phase"] == "action_menu"
+    assert res["battle_ended"] is False
+    assert wait_calls >= 7
+
+
+def test_fix1_battle_switch_active_slot_legacy_mock_without_menu_key_and_stale_wram_guard() -> None:
+    legacy_party = _gen1_battle_state(phase_kind="party", active_hp=80)
+    del legacy_party["status"]["menu"]
+
+    def on_legacy_b(btn: str, _cur: dict[str, Any], _n: int) -> dict[str, Any] | None:
+        assert btn == "B"
+        nxt = _gen1_battle_state(phase_kind="action", active_hp=80, screen_text="")
+        del nxt["status"]["menu"]
+        return nxt
+
+    legacy_sim = _ScriptedBattleSim(legacy_party, on_button=on_legacy_b)
+    legacy_res = _battle_ctrl(legacy_sim).battle_switch(1)
+    assert legacy_sim.presses == ["B"]
+    assert legacy_res["ok"] is True
+    assert legacy_res["kept_active"] is True
+    assert legacy_res["phase"] == "action_menu"
+
+    stale_sendout = _gen1_battle_state(
+        phase_kind="party",
+        active_hp=80,
+        top_y=BATTLE_PARTY_MENU_Y,
+        top_x=BATTLE_PARTY_MENU_X,
+        text_state=TEXT_BOX_MESSAGE,
+        screen_text="SAILOR sent out VOLTORB!",
+    )
+    stale_sendout["status"]["menu"] = None
+    stale_sim = _ScriptedBattleSim(stale_sendout)
+    stale_res = _battle_ctrl(stale_sim).battle_switch(1)
+    assert stale_sim.presses == []
+    assert stale_res["ok"] is False
+    assert "is already the active Pokemon" in stale_res["error"]
+
+
 def test_fix1_battle_switch_active_slot_cancels_manual_pkmn_menu_immediately() -> None:
     def on_button(btn: str, _cur: dict[str, Any], _n: int) -> dict[str, Any] | None:
         assert btn == "B"
