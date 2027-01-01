@@ -6,6 +6,8 @@ from typing import Any
 from unittest.mock import patch
 
 from harness.actions.raw import (
+    HEALING_MACHINE_MONITOR_TILE,
+    HEALING_MACHINE_OAM_HIDDEN_Y,
     SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES,
     SPRITES_UPDATE_SUSPENDED,
 )
@@ -409,6 +411,8 @@ class _PokecenterHealSim:
 
     def state(self) -> dict[str, Any]:
         sprites_enabled = 1
+        heal_oam_y: int | None = HEALING_MACHINE_OAM_HIDDEN_Y
+        heal_oam_tile: int | None = 0x00
         joy_ignore = 0
         status_flags5 = 0
         if self.phase == "heal_menu":
@@ -441,8 +445,22 @@ class _PokecenterHealSim:
             in_battle = 0
             battle = None
             if self.jingle_elapsed < self.jingle_frames:
-                if self.lock_mode == "sprites_ff":
+                if self.lock_mode == "healing_machine":
                     sprites_enabled = SPRITES_UPDATE_SUSPENDED
+                    heal_oam_y = 0x34
+                    heal_oam_tile = HEALING_MACHINE_MONITOR_TILE
+                elif self.lock_mode == "sprites_ff_hidden_oam":
+                    sprites_enabled = SPRITES_UPDATE_SUSPENDED
+                    heal_oam_y = HEALING_MACHINE_OAM_HIDDEN_Y
+                    heal_oam_tile = HEALING_MACHINE_MONITOR_TILE
+                elif self.lock_mode == "sprites_ff_missing_oam":
+                    sprites_enabled = SPRITES_UPDATE_SUSPENDED
+                    heal_oam_y = None
+                    heal_oam_tile = None
+                elif self.lock_mode == "sprites_ff_wrong_tile":
+                    sprites_enabled = SPRITES_UPDATE_SUSPENDED
+                    heal_oam_y = 0x34
+                    heal_oam_tile = 0x12
                 elif self.lock_mode == "joy_ignore":
                     joy_ignore = 0xFF
                 elif self.lock_mode == "scripted_npc":
@@ -535,6 +553,8 @@ class _PokecenterHealSim:
                 "status_flags5": status_flags5,
                 "status_flags7": 0,
                 "sprites_enabled": sprites_enabled,
+                "heal_oam_y": heal_oam_y,
+                "heal_oam_tile": heal_oam_tile,
             },
             "status": {
                 "game_started": True,
@@ -581,8 +601,8 @@ class _PokecenterHealSim:
                 self.phase = "thank_you_arrow"
 
 
-def test_fix3_wait_only_heal_jingle_drains_sprites_ff_and_script_holds_movement() -> None:
-    for lock_mode in ("sprites_ff", "joy_ignore", "scripted_npc", "scripted_movement"):
+def test_fix3_wait_only_heal_jingle_drains_healing_oam_and_script_holds_movement() -> None:
+    for lock_mode in ("healing_machine", "joy_ignore", "scripted_npc", "scripted_movement"):
         sim = _PokecenterHealSim(lock_mode=lock_mode, jingle_frames=320, grace_gap_frames=10)
         eval_agent = _make_agent(HarnessConfig.eval_preset())
         with patch.object(eval_agent, "state", side_effect=sim.state), patch.object(
@@ -594,6 +614,124 @@ def test_fix3_wait_only_heal_jingle_drains_sprites_ff_and_script_holds_movement(
         assert sim.presses == ["A"], f"extra presses leaked for lock_mode={lock_mode}"
         assert sim.phase == "thank_you_arrow", f"did not drain jingle for lock_mode={lock_mode}"
         assert SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES in sim.waits
+
+
+def test_fix3_stats_screen_and_overworld_medicine_with_sprites_ff_never_stall() -> None:
+    cases = [
+        (
+            "stats_page_1",
+            "BULBASAUR\nLv7 HP 20/20\nATTACK 13 DEFENSE 13",
+            HEALING_MACHINE_OAM_HIDDEN_Y,
+            0x00,
+        ),
+        (
+            "stats_page_2",
+            "TACKLE 35/35\nGROWL 40/40",
+            HEALING_MACHINE_OAM_HIDDEN_Y,
+            0x00,
+        ),
+        (
+            "potion_medicine",
+            "BULBASAUR\nrecovered by 15!",
+            HEALING_MACHINE_OAM_HIDDEN_Y,
+            0x00,
+        ),
+        (
+            "antidote_medicine",
+            "BULBASAUR was\ncured of poison!",
+            None,
+            None,
+        ),
+        (
+            "wrong_tile_oam",
+            "BULBASAUR\nrecovered by 15!",
+            0x34,
+            0x12,
+        ),
+    ]
+    for label, screen_text, oam_y, oam_tile in cases:
+        frame = {"n": 500}
+        waits: list[int] = []
+        presses: list[str] = []
+
+        def fake_state(
+            _text: str = screen_text,
+            _oam_y: int | None = oam_y,
+            _oam_tile: int | None = oam_tile,
+        ) -> dict[str, Any]:
+            return {
+                "frame": frame["n"],
+                "rom": {"filename": "pokeblue.gb"},
+                "pokemon": {
+                    "x": 3,
+                    "y": 3,
+                    "facing": 0x04,
+                    "in_battle": 0,
+                    "font_loaded": 1,
+                    "window_y": 0x00,
+                    "text_state": 0x01,
+                    "max_menu_item": 0,
+                    "menu_state": 0,
+                    "menu_watched_keys": 0,
+                    "menu_exit_method": 1,
+                    "joy_ignore": 0,
+                    "status_flags5": 0,
+                    "status_flags7": 0,
+                    "sprites_enabled": SPRITES_UPDATE_SUSPENDED,
+                    "heal_oam_y": _oam_y,
+                    "heal_oam_tile": _oam_tile,
+                },
+                "status": {
+                    "game_started": True,
+                    "map_id": 12,
+                    "map_name": "Route 1",
+                    "control": "DIALOGUE",
+                    "screen_text": _text,
+                    "menu": None,
+                    "party": [_mon(hp=20, max_hp=20)],
+                    "money": 1500,
+                    "badges": [],
+                    "battle": None,
+                    "objects": [],
+                },
+            }
+
+        def fake_press(btn: str) -> None:
+            presses.append(btn)
+            frame["n"] += 8
+
+        def fake_sequence(steps: list[dict[str, Any]]) -> None:
+            for step in steps:
+                if step.get("type") == "wait":
+                    f = int(step.get("frames") or 0)
+                    waits.append(f)
+                    frame["n"] += f
+
+        eval_agent = _make_agent(HarnessConfig.eval_preset())
+        with patch.object(eval_agent, "state", side_effect=fake_state), patch.object(
+            eval_agent, "press", side_effect=fake_press
+        ), patch.object(eval_agent, "sequence", side_effect=fake_sequence):
+            res = eval_agent._tool_press(["A"])
+
+        assert res["pressed"] == ["A"], label
+        assert presses == ["A"], label
+        assert SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES not in waits, (
+            f"stalled on {label} with waits={waits}"
+        )
+        assert sum(waits) <= 60, f"unexpected wait frames on {label}: {waits}"
+
+    for lock_mode in (
+        "sprites_ff_hidden_oam",
+        "sprites_ff_missing_oam",
+        "sprites_ff_wrong_tile",
+    ):
+        sim = _PokecenterHealSim(lock_mode=lock_mode, jingle_frames=9999)
+        eval_agent = _make_agent(HarnessConfig.eval_preset())
+        with patch.object(eval_agent, "state", side_effect=sim.state), patch.object(
+            eval_agent, "press", side_effect=sim.press
+        ), patch.object(eval_agent, "sequence", side_effect=sim.sequence):
+            eval_agent._tool_press(["A"])
+        assert SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES not in sim.waits, lock_mode
 
 
 def test_fix3_wait_only_drain_stops_on_overworld_menu_and_battle() -> None:
@@ -627,7 +765,7 @@ def test_fix3_normal_non_scripted_dialogue_without_arrow_does_not_stall() -> Non
 
 
 def test_fix3_stream_preset_untouched_and_static_frame_and_stop_guarded() -> None:
-    stream_sim = _PokecenterHealSim(lock_mode="sprites_ff", jingle_frames=320)
+    stream_sim = _PokecenterHealSim(lock_mode="healing_machine", jingle_frames=320)
     stream_agent = _make_agent(HarnessConfig.stream_preset())
     with patch.object(stream_agent, "state", side_effect=stream_sim.state), patch.object(
         stream_agent, "press", side_effect=stream_sim.press
@@ -639,7 +777,7 @@ def test_fix3_stream_preset_untouched_and_static_frame_and_stop_guarded() -> Non
     assert stream_sim.waits == [30]
     assert stream_sim.phase == "jingle"
 
-    static_sim = _PokecenterHealSim(lock_mode="sprites_ff", jingle_frames=9999, static_frame=True)
+    static_sim = _PokecenterHealSim(lock_mode="healing_machine", jingle_frames=9999, static_frame=True)
     eval_agent = _make_agent(HarnessConfig.eval_preset())
     with patch.object(eval_agent, "state", side_effect=static_sim.state), patch.object(
         eval_agent, "press", side_effect=static_sim.press
@@ -647,14 +785,14 @@ def test_fix3_stream_preset_untouched_and_static_frame_and_stop_guarded() -> Non
         eval_agent._tool_press(["A"])
     assert static_sim.waits.count(SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES) == 1
 
-    no_frame_sim = _PokecenterHealSim(lock_mode="sprites_ff", jingle_frames=9999, omit_frame=True)
+    no_frame_sim = _PokecenterHealSim(lock_mode="healing_machine", jingle_frames=9999, omit_frame=True)
     with patch.object(eval_agent, "state", side_effect=no_frame_sim.state), patch.object(
         eval_agent, "press", side_effect=no_frame_sim.press
     ), patch.object(eval_agent, "sequence", side_effect=no_frame_sim.sequence):
         eval_agent._tool_press(["A"])
     assert no_frame_sim.waits.count(SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES) == 2
 
-    stop_sim = _PokecenterHealSim(lock_mode="sprites_ff", jingle_frames=9999)
+    stop_sim = _PokecenterHealSim(lock_mode="healing_machine", jingle_frames=9999)
     with patch.object(eval_agent, "state", side_effect=stop_sim.state), patch.object(
         eval_agent, "press", side_effect=stop_sim.press
     ), patch.object(eval_agent, "sequence", side_effect=stop_sim.sequence), patch.object(

@@ -37,6 +37,8 @@ EMPTY_TRANSITION_MAX_POLLS = 30
 SCRIPTED_DIALOGUE_DRAIN_STEP_FRAMES = 20
 SCRIPTED_DIALOGUE_DRAIN_MAX_POLLS = 25
 SPRITES_UPDATE_SUSPENDED = 0xFF
+HEALING_MACHINE_OAM_HIDDEN_Y = 0xA0
+HEALING_MACHINE_MONITOR_TILE = 0x7C
 POST_DIALOGUE_CLOSE_SETTLE_STEP_FRAMES = 10
 POST_DIALOGUE_CLOSE_SETTLE_POLLS = 2
 DEFAULT_WAIT_FRAMES = 30
@@ -409,6 +411,23 @@ def _settle_dialogue_text_fn(
     return state, status
 
 
+def _is_healing_machine_active(pk_dict: Mapping[str, Any]) -> bool:
+    sprites_enabled = pk_dict.get("sprites_enabled")
+    if (
+        not isinstance(sprites_enabled, int)
+        or sprites_enabled != SPRITES_UPDATE_SUSPENDED
+    ):
+        return False
+    oam_y = pk_dict.get("heal_oam_y")
+    oam_tile = pk_dict.get("heal_oam_tile")
+    return (
+        isinstance(oam_y, int)
+        and 0 < oam_y < HEALING_MACHINE_OAM_HIDDEN_Y
+        and isinstance(oam_tile, int)
+        and oam_tile == HEALING_MACHINE_MONITOR_TILE
+    )
+
+
 def _is_scripted_dialogue_animation(
     state: Mapping[str, Any],
     st_dict: Mapping[str, Any],
@@ -423,13 +442,7 @@ def _is_scripted_dialogue_animation(
         return False
     if ctrl != "DIALOGUE":
         return False
-    if script_holds_movement(pk_dict):
-        return True
-    sprites_enabled = pk_dict.get("sprites_enabled")
-    return (
-        isinstance(sprites_enabled, int)
-        and sprites_enabled == SPRITES_UPDATE_SUSPENDED
-    )
+    return script_holds_movement(pk_dict) or _is_healing_machine_active(pk_dict)
 
 
 def _drain_scripted_dialogue_fn(

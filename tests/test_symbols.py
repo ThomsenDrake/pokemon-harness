@@ -79,3 +79,34 @@ def test_symbol_parser_reads_idle_sprite_facing(tmp_path: Path) -> None:
     assert labels["direction"] == 0
     assert labels["facing"] == 0x0C
 
+
+def test_symbol_parser_reads_healing_machine_oam_direct_and_fallback(tmp_path: Path) -> None:
+    direct_sym = tmp_path / "pokeblue.sym"
+    direct_sym.write_text(
+        "\n".join(
+            [
+                "00:C384 wShadowOAMSprite33YCoord",
+                "00:C386 wShadowOAMSprite33TileID",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    direct_labels = read_pokemon_labels(
+        parse_sym_file(direct_sym),
+        lambda address: {0xC384: 0x34, 0xC386: 0x7C}.get(address, 0),
+    )
+    assert direct_labels["heal_oam_y"] == 0x34
+    assert direct_labels["heal_oam_tile"] == 0x7C
+
+    base_sym = tmp_path / "legacy.sym"
+    base_sym.write_text("00:C300 wShadowOAM\n", encoding="utf-8")
+    base_labels = read_pokemon_labels(
+        parse_sym_file(base_sym),
+        lambda address: {0xC300 + 33 * 4: 0x34, 0xC300 + 33 * 4 + 2: 0x7C}.get(
+            address, 0
+        ),
+    )
+    assert base_labels["heal_oam_y"] == 0x34
+    assert base_labels["heal_oam_tile"] == 0x7C
+
