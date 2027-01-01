@@ -57,6 +57,18 @@ fi
 export POKEMON_SAV_PATH="${POKEMON_SAV_PATH:-}"
 export POKEMON_SAV_WRITEBACK_PATH="${POKEMON_SAV_WRITEBACK_PATH:-}"
 export POKEMON_SAV_WRITEBACK_INTERVAL_SEC="${POKEMON_SAV_WRITEBACK_INTERVAL_SEC:-60}"
+POKEMON_HOLD_AT_TITLE="${POKEMON_HOLD_AT_TITLE:-0}"
+
+_is_truthy() {
+  local val="${1:-}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  val="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
+  case "$val" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 if [[ -n "$POKEMON_SAV_PATH" && ! -f "$POKEMON_SAV_PATH" ]]; then
   echo "battery save not found: $POKEMON_SAV_PATH" >&2
@@ -187,11 +199,25 @@ PY
   fi
 done
 
-# Empty body: backend uses POKEMON_ROM_PATH. Do not log secrets.
-if ! curl -sf -X POST "$BACKEND_URL/api/harness/${harness_id}/play" \
-  -H "Content-Type: application/json" -d '{}' >/dev/null; then
-  echo "failed to start gym agent play" >&2
-  exit 1
+if _is_truthy "$POKEMON_HOLD_AT_TITLE"; then
+  start_payload="$("$PYTHON" -c 'import json, sys; print(json.dumps({"harness_id": sys.argv[1]}))' "$harness_id")"
+  if ! curl -sf -X POST "$BACKEND_URL/api/run/start" \
+    -H "Content-Type: application/json" -d "$start_payload" >/dev/null; then
+    echo "failed to start emulator run for title hold" >&2
+    exit 1
+  fi
+  if ! curl -sf -X POST "$BACKEND_URL/api/speed" \
+    -H "Content-Type: application/json" -d '{"mode":"1x"}' >/dev/null; then
+    echo "failed to set emulator speed to 1x for title hold" >&2
+    exit 1
+  fi
+else
+  # Empty body: backend uses POKEMON_ROM_PATH. Do not log secrets.
+  if ! curl -sf -X POST "$BACKEND_URL/api/harness/${harness_id}/play" \
+    -H "Content-Type: application/json" -d '{}' >/dev/null; then
+    echo "failed to start gym agent play" >&2
+    exit 1
+  fi
 fi
 
 deadline=$((SECONDS + 30))
@@ -207,7 +233,11 @@ until "$PYTHON" -c 'import json,urllib.request; h=json.load(urllib.request.urlop
   sleep 0.2
 done
 
-echo "chonk-harness ready (gym agent playing)"
+if _is_truthy "$POKEMON_HOLD_AT_TITLE"; then
+  echo "chonk-harness ready (holding at Title Screen; GymAgent idle with 0 LLM calls; POST $BACKEND_URL/api/harness/${harness_id}/play to adopt emulator and start agent)"
+else
+  echo "chonk-harness ready (gym agent playing)"
+fi
 
 # Exit if either child dies so systemd can restart the whole unit.
 while true; do

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2027-01-01
+
+### Added
+- `deploy/chonk-harness-start.sh`, `harness/config.py`, `harness/eval/isolate.py`, `tests/test_live_eval_deploy_config.py` — added opt-in `POKEMON_HOLD_AT_TITLE` (`0` default; `1`/`true`/`yes`/`on` case-insensitive) to `deploy/chonk-harness-start.sh` so startup registers `Gym Agent`, boots the emulator at `1x` speed via `POST /api/run/start` + `POST /api/speed` onto the Title Screen with `0` LLM calls, and waits for `POST /api/harness/<id>/play` to adopt the running session; added opt-in `POKEMON_BATTERY_SAVE_AUTOPLAY` and `POKEMON_DURABLE_MEMORY` boolean env overrides in `HarnessConfig.from_env()` (defaulting to the selected preset's values) while stripping both env vars in `harness/eval/isolate.py` (`build_trial_config`) so offline eval benchmarks always preserve `eval_preset()` defaults and `comparability_hash` verbatim.
+
 ## 2026-12-31
 
 ### Fixed

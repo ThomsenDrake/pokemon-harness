@@ -153,6 +153,8 @@ def build_trial_config(
             "POKEMON_STALL_TURNS",
             "POKEMON_STOP_AFTER_BADGE",
             "POKEMON_HARNESS_PRESET",
+            "POKEMON_BATTERY_SAVE_AUTOPLAY",
+            "POKEMON_DURABLE_MEMORY",
         }
     }
     overrides: dict[str, Any] = {
