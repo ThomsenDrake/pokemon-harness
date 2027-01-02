@@ -471,21 +471,24 @@ def test_eval_exits_and_goto_distinguish_cuttable_tree_from_rock_wall() -> None:
         goto_behind_rock = eval_agent._tool_goto(10, 2)
 
     assert "(2,2) -> unknown reachable" in obs
-    assert "(6,2) -> unknown not reachable from here (behind cuttable tree)" in obs
+    assert "(6,2) -> unknown not reachable from here (behind cuttable tree at (4,3))" in obs
     assert "(10,2) -> unknown not reachable from here" in obs
-    assert "(10,2) -> unknown not reachable from here (behind cuttable tree)" not in obs
+    assert "(10,2) -> unknown not reachable from here (behind cuttable tree" not in obs
 
     assert goto_behind_tree["no_path"] is True
     assert goto_behind_tree.get("behind_cut_tree") is True
-    assert "blocked by cuttable tree" in str(goto_behind_tree.get("message") or "")
-    assert goto_history_outcome(goto_behind_tree) == "no_path (blocked by cuttable tree)"
+    assert goto_behind_tree.get("blocking_cut_tree") == {"x": 4, "y": 3}
+    assert "blocked by cuttable tree at (4,3)" in str(goto_behind_tree.get("message") or "")
+    assert goto_history_outcome(goto_behind_tree) == "no_path (blocked by cuttable tree at (4,3))"
 
     assert goto_solid_behind_tree["no_path"] is True
     assert goto_solid_behind_tree.get("behind_cut_tree") is True
-    assert "blocked by cuttable tree" in str(goto_solid_behind_tree.get("message") or "")
+    assert goto_solid_behind_tree.get("blocking_cut_tree") == {"x": 4, "y": 3}
+    assert "blocked by cuttable tree at (4,3)" in str(goto_solid_behind_tree.get("message") or "")
 
     assert goto_behind_rock["no_path"] is True
     assert "behind_cut_tree" not in goto_behind_rock
+    assert "blocking_cut_tree" not in goto_behind_rock
     assert goto_history_outcome(goto_behind_rock) == "no_path"
 
     cleared_status = _cut_tree_town_status(tree_cut=True)
@@ -494,14 +497,15 @@ def test_eval_exits_and_goto_distinguish_cuttable_tree_from_rock_wall() -> None:
     with patch.object(eval_agent, "state", return_value=cleared_state):
         cleared_obs = eval_agent._observation_text(cleared_status)
     assert "(6,2) -> unknown reachable" in cleared_obs
-    assert "(behind cuttable tree)" not in cleared_obs
+    assert "(behind cuttable tree" not in cleared_obs
 
     stream_agent = _make_agent(HarnessConfig.stream_preset())
     with patch.object(stream_agent, "state", return_value=state):
         stream_obs = stream_agent._observation_text(status)
         stream_goto = stream_agent._tool_goto(6, 2)
-    assert "(behind cuttable tree)" not in stream_obs
+    assert "(behind cuttable tree" not in stream_obs
     assert "behind_cut_tree" not in stream_goto
+    assert "blocking_cut_tree" not in stream_goto
 
 
 def test_eval_goto_wandering_npc_mid_walk_does_not_false_positive_behind_cut_tree() -> None:

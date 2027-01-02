@@ -327,7 +327,7 @@ def test_h1_non_exit_landing_skips_inferred_return_and_durable_json_compat(
 def test_h1_eval_format_exits_sorts_reachable_before_unreachable_before_cap() -> None:
     agent = _make_agent(HarnessConfig.eval_preset())
     blocked = [[5, y] for y in range(20)]
-    exits = [{"x": 10 + i, "y": 2, "to": f"Far {i}"} for i in range(11)]
+    exits = [{"x": 10 + i, "y": 2, "to": f"Far {i}"} for i in range(25)]
     exits.append({"x": 2, "y": 2, "to": "Local Ladder"})
     status: dict[str, Any] = {
         "game_started": True,
@@ -339,12 +339,12 @@ def test_h1_eval_format_exits_sorts_reachable_before_unreachable_before_cap() ->
         "money": 0,
         "exits": exits,
         "connections": {},
-        "collision": {"width": 25, "height": 20, "impassable": blocked, "hops": []},
+        "collision": {"width": 40, "height": 20, "impassable": blocked, "hops": []},
     }
     state = {"pokemon": {"x": 2, "y": 3, "facing": 0x04}, "status": status}
     with patch.object(agent, "state", return_value=state):
         lines = agent._format_exits(status, 2, 3, exits)
-    assert len(lines) == 10
+    assert len(lines) == 24
     assert lines[0].startswith("(2,2) -> unknown reachable")
     assert all("not reachable from here" in line for line in lines[1:])
 
