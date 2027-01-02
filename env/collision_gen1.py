@@ -62,6 +62,26 @@ _LEDGE_HOPS: tuple[tuple[int, int, str], ...] = (
 )
 _DELTA = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
 
+SPINNER_TABLE_SYMBOLS: dict[int, tuple[str, ...]] = {
+    45: ("ViridianGymArrowTilePlayerMovement",),
+    200: (
+        "RocketHideout2ArrowTilePlayerMovement",
+        "RocketHideoutB2FArrowTilePlayerMovement",
+    ),
+    201: (
+        "RocketHideout3ArrowTilePlayerMovement",
+        "RocketHideoutB3FArrowTilePlayerMovement",
+    ),
+}
+MAX_SPINNER_TABLE_ENTRIES = 128
+MAX_SPINNER_RLE_PAIRS = 64
+_SPINNER_PAD_DELTA: dict[int, tuple[int, int]] = {
+    0x10: (1, 0),
+    0x20: (-1, 0),
+    0x40: (0, -1),
+    0x80: (0, 1),
+}
+
 
 def read_collision_gen1(
     symbols: SymbolMap,
@@ -186,13 +206,30 @@ def read_collision_gen1(
                         }
                     )
 
+    blocked = {(x, y) for x, y in impassable}
     pair_table = _read_land_pair_table(symbols, rom_byte)
     pair_edges = land_pair_edges(
         tile_ids,
-        {(x, y) for x, y in impassable},
+        blocked,
         tileset,
         pair_table,
     )
+    spinner_hops = _read_spinner_hops_gen1(
+        symbols,
+        read_byte,
+        read_rom_byte,
+        width,
+        height,
+        blocked,
+        pair_edges,
+    )
+    if spinner_hops:
+        existing_hop_keys = {(h["x"], h["y"], h["dir"]) for h in hops}
+        for hop in spinner_hops:
+            key = (hop["x"], hop["y"], hop["dir"])
+            if key not in existing_hop_keys:
+                existing_hop_keys.add(key)
+                hops.append(hop)
 
     payload: dict[str, Any] = {
         "width": width,
@@ -208,13 +245,137 @@ def read_collision_gen1(
         read_byte,
         read_rom_byte,
         tile_ids,
-        {(x, y) for x, y in impassable},
+        blocked,
         tileset,
         pair_table,
     )
     if crossings is not None:
         payload["crossings"] = crossings
     return payload
+
+
+def _read_spinner_hops_gen1(
+    symbols: SymbolMap,
+    read_byte: ReadByte,
+    read_rom_byte: ReadRomByte | None,
+    width: int,
+    height: int,
+    impassable: set[tuple[int, int]],
+    pair_edges: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if read_rom_byte is None:
+        return []
+    cur_map_addr = symbols.address("wCurMap")
+    if cur_map_addr is None:
+        return []
+    try:
+        map_id = int(read_byte(cur_map_addr))
+    except Exception:
+        return []
+    symbol_names = SPINNER_TABLE_SYMBOLS.get(map_id)
+    if symbol_names is None:
+        return []
+    bank_addr = symbols.bank_addr(*symbol_names)
+    if bank_addr is None:
+        return []
+    bank, table_addr = bank_addr
+    if 0x4000 <= table_addr < 0x8000:
+        min_ptr, max_ptr = 0x4000, 0x8000
+    elif bank == 0 and 0 <= table_addr < 0x4000:
+        min_ptr, max_ptr = 0x0000, 0x4000
+    else:
+        return []
+
+    pair_blocked = {
+        (int(edge["x"]), int(edge["y"]), str(edge["dir"]))
+        for edge in pair_edges
+    }
+    spinner_hops: list[dict[str, Any]] = []
+    seen_hops: set[tuple[int, int, str]] = set()
+    seen_triggers: set[tuple[int, int]] = set()
+
+    try:
+        for entry_idx in range(MAX_SPINNER_TABLE_ENTRIES):
+            entry_addr = table_addr + entry_idx * 4
+            if entry_addr >= max_ptr:
+                break
+            sy = int(read_rom_byte(bank, entry_addr))
+            if sy == 0xFF:
+                break
+            if entry_addr + 3 >= max_ptr:
+                break
+            sx = int(read_rom_byte(bank, entry_addr + 1))
+            rle_ptr = int(read_rom_byte(bank, entry_addr + 2)) | (
+                int(read_rom_byte(bank, entry_addr + 3)) << 8
+            )
+            if not (min_ptr <= rle_ptr < max_ptr):
+                continue
+            if not (0 <= sx < width and 0 <= sy < height) or (sx, sy) in impassable:
+                continue
+            if (sx, sy) in seen_triggers:
+                continue
+
+            pairs: list[tuple[int, int, int]] = []
+            terminated = False
+            valid = True
+            for pair_idx in range(MAX_SPINNER_RLE_PAIRS):
+                p_addr = rle_ptr + pair_idx * 2
+                if p_addr >= max_ptr:
+                    valid = False
+                    break
+                pad_dir = int(read_rom_byte(bank, p_addr))
+                if pad_dir == 0xFF:
+                    terminated = True
+                    break
+                delta = _SPINNER_PAD_DELTA.get(pad_dir)
+                if delta is None or p_addr + 1 >= max_ptr:
+                    valid = False
+                    break
+                count = int(read_rom_byte(bank, p_addr + 1))
+                if count <= 0:
+                    valid = False
+                    break
+                pairs.append((delta[0], delta[1], count))
+
+            if not (valid and terminated and pairs):
+                continue
+
+            lx, ly = sx, sy
+            for dx, dy, count in reversed(pairs):
+                lx += dx * count
+                ly += dy * count
+            if not (0 <= lx < width and 0 <= ly < height):
+                continue
+            if (lx, ly) in impassable or (lx, ly) == (sx, sy):
+                continue
+
+            seen_triggers.add((sx, sy))
+            for direction, (dx, dy) in _DELTA.items():
+                px, py = sx - dx, sy - dy
+                if not (0 <= px < width and 0 <= py < height):
+                    continue
+                if (px, py) in impassable:
+                    continue
+                if (px, py, direction) in pair_blocked:
+                    continue
+                key = (px, py, direction)
+                if key in seen_hops:
+                    continue
+                seen_hops.add(key)
+                spinner_hops.append(
+                    {
+                        "x": px,
+                        "y": py,
+                        "dir": direction,
+                        "land_x": lx,
+                        "land_y": ly,
+                        "kind": "spinner",
+                    }
+                )
+    except Exception:
+        return []
+
+    return spinner_hops
 
 
 def land_pair_edges(
