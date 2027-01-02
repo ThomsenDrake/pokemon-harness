@@ -140,6 +140,64 @@ def reachable_tiles_with_status(
     return found, bool(complete_flag and complete_flag[0])
 
 
+def cut_tree_first_blockers(
+    start: tuple[int, int],
+    walls: set[str],
+    trees: set[tuple[int, int]],
+    avoid: frozenset[tuple[int, int]] = frozenset(),
+    pad: int = 8,
+    hops: dict[tuple[int, int, str], tuple[int, int]] | None = None,
+    bounds: tuple[int, int] | None = None,
+    max_nodes: int | None = None,
+) -> dict[tuple[int, int], tuple[tuple[int, int, int, int], tuple[int, int] | None]]:
+    """Reachable tiles with cut trees passable, minimizing (trees_crossed, steps)."""
+    hop_map = hops or {}
+    box = search_box(start, (), bounds, pad)
+    start_cost = (0, 0, -1, -1)
+    best_cost: dict[tuple[int, int], tuple[int, int, int, int]] = {start: start_cost}
+    first_tree_of: dict[tuple[int, int], tuple[int, int] | None] = {start: None}
+    heap: list[tuple[tuple[int, int, int, int], tuple[int, int]]] = [
+        (start_cost, start)
+    ]
+    settled: set[tuple[int, int]] = set()
+    while heap:
+        cost, (cx, cy) = heapq.heappop(heap)
+        if (cx, cy) in settled:
+            continue
+        if max_nodes is not None and len(settled) >= max_nodes:
+            break
+        settled.add((cx, cy))
+        if (cx, cy) != start and (cx, cy) in avoid:
+            continue
+        cur_trees, cur_steps, cur_fy, cur_fx = cost
+        cur_first = first_tree_of[(cx, cy)]
+        for _direction, nx, ny in walk_steps(cx, cy, walls, hop_map, box):
+            nxt = (nx, ny)
+            if nxt in settled:
+                continue
+            if nxt in trees:
+                if abs(nx - cx) + abs(ny - cy) != 1:
+                    continue
+                next_trees = cur_trees + 1
+                if cur_first is None:
+                    next_first: tuple[int, int] | None = nxt
+                    next_fy, next_fx = ny, nx
+                else:
+                    next_first = cur_first
+                    next_fy, next_fx = cur_fy, cur_fx
+            else:
+                next_trees = cur_trees
+                next_first = cur_first
+                next_fy, next_fx = cur_fy, cur_fx
+            next_cost = (next_trees, cur_steps + 1, next_fy, next_fx)
+            prev_cost = best_cost.get(nxt)
+            if prev_cost is None or next_cost < prev_cost:
+                best_cost[nxt] = next_cost
+                first_tree_of[nxt] = next_first
+                heapq.heappush(heap, (next_cost, nxt))
+    return {tile: (best_cost[tile], first_tree_of[tile]) for tile in settled}
+
+
 def unexplored_edges(
     reachable: set[tuple[int, int]],
     visited: set[tuple[int, int]],
@@ -869,6 +927,7 @@ __all__ = [
     "choose_goto_approach_tile",
     "collision_constraints",
     "connection_edge_tiles",
+    "cut_tree_first_blockers",
     "cut_tree_tile",
     "cut_tree_tiles",
     "destination_from_hops",

@@ -612,6 +612,15 @@ def goto_history_outcome(result: dict[str, Any]) -> str:
         return "arrived adjacent"
     if result.get("no_path"):
         if result.get("behind_cut_tree"):
+            tree = result.get("blocking_cut_tree")
+            if (
+                isinstance(tree, Mapping)
+                and isinstance(tree.get("x"), int)
+                and not isinstance(tree.get("x"), bool)
+                and isinstance(tree.get("y"), int)
+                and not isinstance(tree.get("y"), bool)
+            ):
+                return f"no_path (blocked by cuttable tree at ({tree['x']},{tree['y']}))"
             return "no_path (blocked by cuttable tree)"
         return "no_path"
     interrupted = result.get("interrupted")

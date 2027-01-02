@@ -2094,10 +2094,11 @@ class WorldMemory:
         clock: int,
         same_pocket: Callable[[int, int, int, int], bool],
         planner_succeeds: Callable[[int, int, int, int], bool],
+        exit_cap: int = 10,
     ) -> str:
         listed = {
             (exit_tile["x"], exit_tile["y"])
-            for exit_tile in (status.get("exits") or [])[:10]
+            for exit_tile in (status.get("exits") or [])[:exit_cap]
             if isinstance(exit_tile, dict)
             and isinstance(exit_tile.get("x"), int)
             and isinstance(exit_tile.get("y"), int)
