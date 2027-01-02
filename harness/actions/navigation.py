@@ -43,6 +43,7 @@ from harness.actions.pathfinding import (
     snapshot_status,
     solid_goto_tile,
     source_warp_tile,
+    spinner_hop_at,
     sprite_occupied_edges,
     tall_grass_tiles,
     unexplored_edges,
@@ -70,6 +71,9 @@ from harness.runtime.autoplay import (
 )
 
 MOVE_SETTLE_FRAMES = 24
+SPIN_SETTLE_POLL_FRAMES = 16
+MAX_SPIN_SETTLE_POLLS = 64
+SPIN_SETTLE_FROZEN_LIMIT = 3
 TURN_FRAMES = 8
 WARP_SETTLE_POLL_FRAMES = 8
 MAX_WARP_SETTLE_POLLS = 24
@@ -80,6 +84,7 @@ MAX_TRAVEL_CONNECTION_ATTEMPTS = 2
 MAX_DISPLAY_EXITS = 10
 EVAL_MAX_DISPLAY_EXITS = 24
 BIT_TRAINER_BATTLE = 1 << 3
+BIT_SPINNING = 1 << 7
 
 
 def text_box_holds_control(pokemon: Mapping[str, Any]) -> bool:
@@ -96,7 +101,7 @@ def script_holds_movement(
     *,
     input_locked_fn: Callable[[Mapping[str, Any]], bool] = is_input_locked,
 ) -> bool:
-    """True when a script, trainer sight, or joypad lock owns movement."""
+    """True when a script, trainer sight, spinner slide, or joypad lock owns movement."""
     if input_locked_fn(pokemon):
         return True
     flags5 = pokemon.get("status_flags5")
@@ -104,6 +109,12 @@ def script_holds_movement(
         BIT_SCRIPTED_NPC_MOVEMENT
         | BIT_SCRIPTED_MOVEMENT_STATE
     ):
+        return True
+    movement = pokemon.get("movement_flags")
+    if isinstance(movement, int) and (movement & BIT_SPINNING):
+        return True
+    sim_idx = pokemon.get("simulated_joypad_index")
+    if isinstance(sim_idx, int) and not isinstance(sim_idx, bool) and sim_idx > 0:
         return True
     flags7 = pokemon.get("status_flags7")
     return bool(isinstance(flags7, int) and flags7 & BIT_TRAINER_BATTLE)
@@ -251,6 +262,7 @@ class NavigationController:
         self._reach_cache_key: tuple[Any, ...] | None = None
         self._reach_cache: tuple[set[tuple[int, int]], bool] | None = None
         self._reach_max_nodes: int | None = None
+        self._last_step_slid_on_spinner: bool = False
 
     def _pokemon_labels(
         self, snapshot: dict[str, Any] | None = None
@@ -1041,14 +1053,77 @@ class NavigationController:
         )
         self._world.remember_tile(src_map, src_tile[0], src_tile[1])
 
-    def wait_move_settle(self) -> None:
-        """Wait out a walk or ledge hop. Hops set wJoyIgnore and take two tiles."""
+    def wait_move_settle(self, before_map: Any = None) -> bool:
+        """Wait out a walk, ledge hop, or arrow-tile spin slide.
+
+        Returns True when spinner-slide WRAM flags were observed during settle.
+        """
         self._env.sequence([{"type": "wait", "frames": MOVE_SETTLE_FRAMES}])
-        for _ in range(12):
-            pokemon = self._env.state().get("pokemon") or {}
-            if not pokemon.get("walk_counter") and not pokemon.get("joy_ignore"):
-                return
-            self._env.sequence([{"type": "wait", "frames": 8}])
+        slid_on_spinner = False
+        spin_mode = False
+        last_motion: tuple[Any, Any, Any, Any] | None = None
+        frozen_polls = 0
+        polls = 0
+        max_polls = 12
+        while polls < max_polls:
+            if self._env.should_stop():
+                break
+            state = self._env.state()
+            pokemon = state.get("pokemon") or {}
+            status = state.get("status") or {}
+            if status.get("battle") or pokemon.get("in_battle"):
+                break
+            if self._call_text_box_holds_control(dict(pokemon)):
+                break
+            cur_map = status.get("map_id")
+            if before_map is not None and cur_map is not None and cur_map != before_map:
+                break
+            movement_flags = pokemon.get("movement_flags")
+            flags5 = pokemon.get("status_flags5")
+            sim_idx = pokemon.get("simulated_joypad_index")
+            spinning = (
+                (isinstance(movement_flags, int) and bool(movement_flags & BIT_SPINNING))
+                or (
+                    isinstance(sim_idx, int)
+                    and not isinstance(sim_idx, bool)
+                    and sim_idx > 0
+                )
+            )
+            scripted = isinstance(flags5, int) and bool(
+                flags5 & BIT_SCRIPTED_MOVEMENT_STATE
+            )
+            if spinning:
+                slid_on_spinner = True
+            if (spinning or scripted) and not spin_mode:
+                spin_mode = True
+                max_polls = MAX_SPIN_SETTLE_POLLS
+            walk_counter = pokemon.get("walk_counter")
+            joy_ignore = pokemon.get("joy_ignore")
+            still_moving = (
+                spinning or scripted or bool(walk_counter) or bool(joy_ignore)
+            )
+            if not still_moving:
+                return slid_on_spinner
+            if spin_mode:
+                motion = (
+                    pokemon.get("x"),
+                    pokemon.get("y"),
+                    walk_counter,
+                    sim_idx,
+                )
+                if motion == last_motion:
+                    frozen_polls += 1
+                    if frozen_polls >= SPIN_SETTLE_FROZEN_LIMIT:
+                        break
+                else:
+                    last_motion = motion
+                    frozen_polls = 0
+                wait_frames = SPIN_SETTLE_POLL_FRAMES
+            else:
+                wait_frames = 8
+            self._env.sequence([{"type": "wait", "frames": wait_frames}])
+            polls += 1
+        return slid_on_spinner
 
     def single_step(
         self,
@@ -1057,25 +1132,65 @@ class NavigationController:
         *,
         interrupt_check: Callable[[], str | None] | None = None,
     ) -> bool:
-        """One tile in `direction`. Returns True if position or map changed."""
+        """One tile in `direction`. Returns True if position/map changed or spinner slid."""
+        self._last_step_slid_on_spinner = False
         if interrupt_check is not None and interrupt_check() is not None:
             return False
         src_status = self._call_snapshot_status()
         px, py = self._position(src_status)
+        planned_spinner = spinner_hop_at(src_status, px, py, direction)
+        before_facing = (
+            self._call_facing_direction() if planned_spinner == (px, py) else None
+        )
         self._env.press(direction)
-        self.wait_move_settle()
+        slid = self.wait_move_settle(before_map=before_map)
         status = self._env.status()
         nx, ny = self._position(status)
-        if (nx, ny) == (px, py) and status.get("map_id") == before_map:
+        if (
+            not slid
+            and planned_spinner is not None
+            and status.get("map_id") == before_map
+            and (nx, ny) == planned_spinner
+            and not status.get("battle")
+            and not self._call_text_box_holds_control()
+            and not self.script_holds_movement()
+            and (interrupt_check is None or interrupt_check() is None)
+        ):
+            after_facing = (
+                self._call_facing_direction() if (nx, ny) == (px, py) else None
+            )
+            turned_only = (
+                (nx, ny) == (px, py)
+                and before_facing is not None
+                and before_facing != direction
+                and after_facing == direction
+            )
+            if not turned_only:
+                slid = True
+        if not slid and (nx, ny) == (px, py) and status.get("map_id") == before_map:
             if interrupt_check is not None and interrupt_check() is not None:
                 return False
             src_status = self._call_snapshot_status()
             px, py = self._position(src_status)
+            planned_spinner = spinner_hop_at(src_status, px, py, direction)
             self._env.press(direction)
-            self.wait_move_settle()
+            slid = self.wait_move_settle(before_map=before_map)
             status = self._env.status()
             nx, ny = self._position(status)
-        if (nx, ny) == (px, py) and status.get("map_id") == before_map:
+            if (
+                not slid
+                and planned_spinner is not None
+                and status.get("map_id") == before_map
+                and (nx, ny) == planned_spinner
+                and not status.get("battle")
+                and not self._call_text_box_holds_control()
+                and not self.script_holds_movement()
+                and (interrupt_check is None or interrupt_check() is None)
+            ):
+                slid = True
+        if slid:
+            self._last_step_slid_on_spinner = True
+        if not slid and (nx, ny) == (px, py) and status.get("map_id") == before_map:
             if interrupt_check is not None and interrupt_check() is not None:
                 return False
             self.record_wall(before_map, px, py, direction, before_status=src_status)
@@ -1164,12 +1279,17 @@ class NavigationController:
                 "in_battle": True,
             }
         walked = 0
+        slid_on_spinner = False
         interrupted_reason: str | None = None
+        step_status = status
         for _ in range(steps):
             if interrupt_check is not None:
                 interrupted_reason = interrupt_check()
                 if interrupted_reason is not None:
                     break
+            sx, sy = self._position(step_status)
+            matched_spinner = spinner_hop_at(step_status, sx, sy, direction)
+            self._last_step_slid_on_spinner = False
             if not self._call_single_step(
                 direction, before_map, interrupt_check=interrupt_check
             ):
@@ -1177,7 +1297,13 @@ class NavigationController:
                     interrupted_reason = interrupt_check()
                 break
             walked += 1
-            if self._env.status().get("map_id") != before_map:
+            step_status = self._env.status()
+            if self._last_step_slid_on_spinner or matched_spinner is not None:
+                slid_on_spinner = True
+                if interrupt_check is not None:
+                    interrupted_reason = interrupt_check()
+                break
+            if step_status.get("map_id") != before_map:
                 break
             if interrupt_check is not None:
                 interrupted_reason = interrupt_check()
@@ -1199,6 +1325,10 @@ class NavigationController:
             "entered_new_map": after.get("map_id") != before_map,
             "in_battle": bool(after.get("battle")),
         }
+        if slid_on_spinner:
+            out["slid_on_spinner"] = True
+            if isinstance(ax, int) and isinstance(ay, int):
+                out["landed"] = [ax, ay]
         if interrupted_reason is not None:
             out["interrupted"] = interrupted_reason
         return out
@@ -1292,8 +1422,10 @@ class NavigationController:
                     interrupted_reason = interrupt_check()
                     if interrupted_reason is not None:
                         break
-                if self._position(self._env.status()) == (path_tx, path_ty):
+                cur_pos = self._position(self._env.status())
+                if cur_pos == (path_tx, path_ty):
                     break
+                self._last_step_slid_on_spinner = False
                 if self._call_single_step(
                     direction, before_map, interrupt_check=interrupt_check
                 ):
@@ -1302,6 +1434,17 @@ class NavigationController:
                     if interrupt_check is not None:
                         interrupted_reason = interrupt_check()
                         if interrupted_reason is not None:
+                            break
+                    if (
+                        self._last_step_slid_on_spinner
+                        and isinstance(cur_pos[0], int)
+                        and isinstance(cur_pos[1], int)
+                    ):
+                        expected_land = hops.get((cur_pos[0], cur_pos[1], direction))
+                        if (
+                            expected_land is None
+                            or self._position(self._env.status()) != expected_land
+                        ):
                             break
                 else:
                     if interrupt_check is not None:

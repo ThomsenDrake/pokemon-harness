@@ -688,8 +688,20 @@ def last_input_result_bits(
         blocked = result.get("blocked_by_object")
         if blocked is not None:
             bits.append(f"blocked by object {blocked}")
-    elif name == "move" and result.get("moved") is False:
-        bits.append("blocked")
+    elif name == "move":
+        if result.get("slid_on_spinner"):
+            landed = result.get("landed")
+            if (
+                isinstance(landed, (list, tuple))
+                and len(landed) >= 2
+                and isinstance(landed[0], int)
+                and isinstance(landed[1], int)
+            ):
+                bits.append(f"slid on spinner to ({landed[0]},{landed[1]})")
+            else:
+                bits.append("slid on spinner")
+        elif result.get("moved") is False:
+            bits.append("blocked")
     elif name == "press":
         dialogue_bit = _format_dialogue_seen_bit(result.get("dialogue_seen"))
         if dialogue_bit:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -14,6 +14,7 @@ SYMBOL_GBA_RE = re.compile(r"^(?P<addr>[0-9A-Fa-f]{8})\s+(?P<label>[A-Za-z0-9_.$
 class SymbolMap:
     labels: dict[str, int]
     source: str | None = None
+    banks: dict[str, int] = field(default_factory=dict)
 
     def address(self, *names: str) -> int | None:
         for name in names:
@@ -21,22 +22,42 @@ class SymbolMap:
                 return self.labels[name]
         return None
 
+    def bank_addr(self, *names: str) -> tuple[int, int] | None:
+        for name in names:
+            if name in self.labels and name in self.banks:
+                return (self.banks[name], self.labels[name])
+        return None
+
+    def rom_offset(self, *names: str) -> int | None:
+        pair = self.bank_addr(*names)
+        if pair is None:
+            return None
+        bank, addr = pair
+        if bank == 0 and 0 <= addr < 0x4000:
+            return addr
+        if 0x4000 <= addr < 0x8000:
+            return bank * 0x4000 + (addr - 0x4000)
+        return None
+
 
 def parse_sym_file(path: Path | None) -> SymbolMap:
     if path is None or not path.exists():
-        return SymbolMap(labels={}, source=None)
+        return SymbolMap(labels={}, source=None, banks={})
 
     labels: dict[str, int] = {}
+    banks: dict[str, int] = {}
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         stripped = line.strip()
         match = SYMBOL_RE.match(stripped)
         if match:
-            labels[match.group("label")] = int(match.group("addr"), 16)
+            label = match.group("label")
+            labels[label] = int(match.group("addr"), 16)
+            banks[label] = int(match.group("bank"), 16)
             continue
         gba_match = SYMBOL_GBA_RE.match(stripped)
         if gba_match:
             labels[gba_match.group("label")] = int(gba_match.group("addr"), 16)
-    return SymbolMap(labels=labels, source=str(path))
+    return SymbolMap(labels=labels, source=str(path), banks=banks)
 
 
 POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
@@ -80,6 +101,7 @@ POKEMON_LABEL_CANDIDATES: dict[str, tuple[str, ...]] = {
     "status_flags6": ("wStatusFlags6",),
     "status_flags7": ("wStatusFlags7",),
     "movement_flags": ("wMovementFlags",),
+    "simulated_joypad_index": ("wSimulatedJoypadStatesIndex",),
     "window_y": ("hWY",),
     "save_file_status": ("wSaveFileStatus",),
     "current_box_num": ("wCurrentBoxNum",),

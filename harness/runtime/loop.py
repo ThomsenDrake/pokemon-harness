@@ -1982,8 +1982,8 @@ class PokemonRunner(PokemonAgent):
 
     # ── tools ──────────────────────────────────────────────────────────
 
-    def _wait_move_settle(self) -> None:
-        self._nav.wait_move_settle()
+    def _wait_move_settle(self) -> bool:
+        return self._nav.wait_move_settle()
 
     def _single_step(self, direction: str, before_map: Any) -> bool:
         return self._nav.single_step(direction, before_map)

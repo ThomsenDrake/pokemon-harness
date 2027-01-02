@@ -171,12 +171,12 @@ def cut_tree_first_blockers(
             continue
         cur_trees, cur_steps, cur_fy, cur_fx = cost
         cur_first = first_tree_of[(cx, cy)]
-        for _direction, nx, ny in walk_steps(cx, cy, walls, hop_map, box):
+        for direction, nx, ny in walk_steps(cx, cy, walls, hop_map, box):
             nxt = (nx, ny)
             if nxt in settled:
                 continue
             if nxt in trees:
-                if abs(nx - cx) + abs(ny - cy) != 1:
+                if (cx, cy, direction) in hop_map or abs(nx - cx) + abs(ny - cy) != 1:
                     continue
                 next_trees = cur_trees + 1
                 if cur_first is None:
@@ -248,10 +248,24 @@ def astar(
     hop_map = hops or {}
     box = search_box(start, (target,), bounds, pad)
 
+    max_hop_span = (
+        max(
+            (
+                abs(lx - hx) + abs(ly - hy)
+                for (hx, hy, _), (lx, ly) in hop_map.items()
+            ),
+            default=2,
+        )
+        if hop_map
+        else 1
+    )
+    if hop_map and max_hop_span < 2:
+        max_hop_span = 2
+
     def h(x: int, y: int) -> int:
         dist = abs(x - tx) + abs(y - ty)
         if hop_map:
-            return (dist + 1) // 2
+            return (dist + max_hop_span - 1) // max_hop_span
         return dist
 
     open_heap: list[tuple[int, int, tuple[int, int]]] = [
@@ -298,7 +312,9 @@ def collision_constraints(
     }
     if ignore_cut_trees:
         impassable -= cut_tree_tiles(status)
+    occupied = occupied_object_tiles(status) or set()
     hops: dict[tuple[int, int, str], tuple[int, int]] = {}
+    spinner_blocked: set[str] = set()
     for hop in collision.get("hops") or []:
         if not isinstance(hop, dict):
             continue
@@ -313,8 +329,19 @@ def collision_constraints(
             or not isinstance(land_y, int)
         ):
             continue
+        if hop.get("kind") == "spinner":
+            dx, dy = DELTA[direction]
+            trigger = (hx + dx, hy + dy)
+            if (
+                trigger in occupied
+                or (land_x, land_y) in occupied
+                or trigger in impassable
+                or (land_x, land_y) in impassable
+            ):
+                spinner_blocked.add(f"{hx},{hy},{direction}")
+                continue
         hops[(hx, hy, direction)] = (land_x, land_y)
-    walls: set[str] = set()
+    walls: set[str] = set(spinner_blocked)
     for y in range(height):
         for x in range(width):
             if (x, y) in impassable:
@@ -339,6 +366,42 @@ def collision_constraints(
             continue
         walls.add(f"{ex},{ey},{direction}")
     return walls, hops, (width, height)
+
+
+def spinner_hop_at(
+    status: Mapping[str, Any],
+    x: Any,
+    y: Any,
+    direction: str,
+) -> tuple[int, int] | None:
+    """Return landing `(land_x, land_y)` when `(x, y, direction)` triggers an unobstructed spinner hop."""
+    if not (isinstance(x, int) and isinstance(y, int)) or direction not in DELTA:
+        return None
+    collision = status.get("collision")
+    if not isinstance(collision, Mapping):
+        return None
+    occupied = occupied_object_tiles(status) or set()
+    impassable = {
+        (int(tile[0]), int(tile[1]))
+        for tile in (collision.get("impassable") or [])
+        if isinstance(tile, (list, tuple)) and len(tile) >= 2
+    }
+    dx, dy = DELTA[direction]
+    trigger = (x + dx, y + dy)
+    if trigger in occupied or trigger in impassable:
+        return None
+    for hop in collision.get("hops") or []:
+        if not isinstance(hop, Mapping) or hop.get("kind") != "spinner":
+            continue
+        if hop.get("x") != x or hop.get("y") != y or hop.get("dir") != direction:
+            continue
+        land_x, land_y = hop.get("land_x"), hop.get("land_y")
+        if not (isinstance(land_x, int) and isinstance(land_y, int)):
+            continue
+        if (land_x, land_y) in occupied or (land_x, land_y) in impassable:
+            return None
+        return (land_x, land_y)
+    return None
 
 
 def move_destination(
@@ -948,6 +1011,7 @@ __all__ = [
     "snapshot_status",
     "solid_goto_tile",
     "source_warp_tile",
+    "spinner_hop_at",
     "sprite_occupied_edges",
     "step_destination",
     "tall_grass_tiles",
