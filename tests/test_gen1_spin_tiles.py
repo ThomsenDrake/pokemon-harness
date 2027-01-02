@@ -421,7 +421,7 @@ class _SpinnerSlideSim:
         spin_steps: list[tuple[int, int]],
         trigger_dir: str,
         trigger_from: tuple[int, int],
-        frames_per_tile: int = 18,
+        frames_per_tile: int = 48,
         hops: list[dict[str, Any]] | None = None,
         impassable: list[list[int]] | None = None,
         width: int = 24,
@@ -446,6 +446,7 @@ class _SpinnerSlideSim:
 
     def _active_pokemon(self) -> dict[str, Any]:
         remaining = len(self.spin_steps) - self._slide_index if self._spinning else 0
+        substep_frames = max(1, self.frames_per_tile // 8)
         return {
             "x": self.x,
             "y": self.y,
@@ -454,7 +455,9 @@ class _SpinnerSlideSim:
             "window_y": 0x90,
             "in_battle": 0,
             "walk_counter": (
-                max(1, 8 - (self._slide_frame_budget % 8)) if self._spinning else 0
+                max(1, 8 - (self._slide_frame_budget // substep_frames))
+                if self._spinning
+                else 0
             ),
             "joy_ignore": 0xFF if self._spinning else 0,
             "status_flags5": BIT_SCRIPTED_MOVEMENT_STATE if self._spinning else 0,
@@ -550,7 +553,7 @@ def test_wait_move_settle_and_goto_complete_17_tile_spinner_slide_without_timeou
         spin_steps=spin_steps,
         trigger_dir="DOWN",
         trigger_from=(10, 5),
-        frames_per_tile=18,
+        frames_per_tile=48,
         hops=[
             {
                 "x": 10,
@@ -571,7 +574,7 @@ def test_wait_move_settle_and_goto_complete_17_tile_spinner_slide_without_timeou
     assert result["arrived"] is True
     assert (sim.x, sim.y) == (12, 22)
     assert sim.presses == ["DOWN", "RIGHT", "RIGHT"]
-    assert sim.total_waited_frames >= 306
+    assert sim.total_waited_frames >= 814
     assert sim._spinning is False
 
 
@@ -620,7 +623,7 @@ def test_tool_move_and_last_input_report_backward_flinging_spinner_truthfully() 
         spin_steps=[(17, 15), (17, 16)],
         trigger_dir="UP",
         trigger_from=(17, 16),
-        frames_per_tile=18,
+        frames_per_tile=48,
         hops=[
             {
                 "x": 17,
@@ -677,7 +680,7 @@ def test_tool_move_stops_remaining_steps_after_forward_spinner_slide() -> None:
         spin_steps=spin_steps,
         trigger_dir="DOWN",
         trigger_from=(10, 5),
-        frames_per_tile=18,
+        frames_per_tile=48,
         hops=[
             {
                 "x": 10,
@@ -760,6 +763,94 @@ def test_tool_move_detects_short_backward_spinner_hop_even_when_flags_clear_earl
     assert result["walked"] == 1
     assert presses == ["UP"]
     assert agent._walls.get(201, set()) == set()
+
+
+def test_self_loop_spinner_does_not_falsely_report_slide_when_input_swallowed() -> None:
+    base_status: dict[str, Any] = {
+        "game_started": True,
+        "battle": None,
+        "control": "OVERWORLD",
+        "map_id": 201,
+        "map_name": "Rocket Hideout B3F",
+        "exits": [],
+        "connections": {},
+        "objects": [],
+        "collision": {
+            "width": 24,
+            "height": 24,
+            "impassable": [],
+            "hops": [
+                {
+                    "x": 17,
+                    "y": 16,
+                    "dir": "UP",
+                    "land_x": 17,
+                    "land_y": 16,
+                    "kind": "spinner",
+                }
+            ],
+            "pair_edges": [],
+        },
+    }
+    cases = [
+        (
+            "dialogue",
+            {"font_loaded": 1, "window_y": 0x60, "joy_ignore": 0, "status_flags5": 0},
+            None,
+        ),
+        (
+            "battle",
+            {"font_loaded": 0, "window_y": 0x90, "joy_ignore": 0, "status_flags5": 0, "in_battle": 1},
+            {"kind": "trainer"},
+        ),
+        (
+            "script_lock",
+            {"font_loaded": 0, "window_y": 0x90, "joy_ignore": 0xFF, "status_flags5": BIT_SCRIPTED_MOVEMENT_STATE},
+            None,
+        ),
+    ]
+    for _label, pk_overrides, battle_after_press in cases:
+        pressed = False
+
+        def make_state(
+            overrides: dict[str, Any] = pk_overrides,
+            battle_obj: dict[str, Any] | None = battle_after_press,
+        ) -> dict[str, Any]:
+            st = dict(base_status)
+            pk: dict[str, Any] = {
+                "x": 17,
+                "y": 16,
+                "facing": 0x04,
+                "font_loaded": 0,
+                "window_y": 0x90,
+                "walk_counter": 0,
+                "joy_ignore": 0,
+                "movement_flags": 0,
+                "status_flags5": 0,
+                "status_flags7": 0,
+                "simulated_joypad_index": 0,
+                "in_battle": 0,
+            }
+            if pressed:
+                pk.update(overrides)
+                if battle_obj is not None:
+                    st["battle"] = battle_obj
+            return {"pokemon": pk, "status": st}
+
+        def do_press(_btn: str) -> None:
+            nonlocal pressed
+            pressed = True
+
+        agent = _make_agent(HarnessConfig.eval_preset())
+        with patch.object(agent, "state", side_effect=make_state), patch.object(
+            agent, "press", side_effect=do_press
+        ), patch.object(agent, "sequence", side_effect=lambda _cmds: None):
+            result = agent._tool_move("UP", 1)
+
+        assert result["moved"] is False
+        assert result["walked"] == 0
+        assert not result.get("slid_on_spinner")
+        assert agent._walls.get(201, set()) == set()
 
 
 def test_exits_formatting_marks_exits_behind_backward_spinners_unreachable() -> None:

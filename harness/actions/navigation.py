@@ -72,7 +72,7 @@ from harness.runtime.autoplay import (
 
 MOVE_SETTLE_FRAMES = 24
 SPIN_SETTLE_POLL_FRAMES = 16
-MAX_SPIN_SETTLE_POLLS = 30
+MAX_SPIN_SETTLE_POLLS = 64
 SPIN_SETTLE_FROZEN_LIMIT = 3
 TURN_FRAMES = 8
 WARP_SETTLE_POLL_FRAMES = 8
@@ -1151,6 +1151,10 @@ class NavigationController:
             and planned_spinner is not None
             and status.get("map_id") == before_map
             and (nx, ny) == planned_spinner
+            and not status.get("battle")
+            and not self._call_text_box_holds_control()
+            and not self.script_holds_movement()
+            and (interrupt_check is None or interrupt_check() is None)
         ):
             after_facing = (
                 self._call_facing_direction() if (nx, ny) == (px, py) else None
@@ -1178,6 +1182,10 @@ class NavigationController:
                 and planned_spinner is not None
                 and status.get("map_id") == before_map
                 and (nx, ny) == planned_spinner
+                and not status.get("battle")
+                and not self._call_text_box_holds_control()
+                and not self.script_holds_movement()
+                and (interrupt_check is None or interrupt_check() is None)
             ):
                 slid = True
         if slid:
